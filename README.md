@@ -34,18 +34,33 @@ Built with the [Blood programming language](https://blood-lang.org), CrimsonPath
 
 **macOS 15+ · Apple silicon (`arm64`)** — **[DMG download (v0.1.0, unsigned preview)](https://github.com/scdozier/crimsonpath/releases/download/v0.1.0/CrimsonPath-0.1.0-macos-arm64-unsigned.dmg)** · [Release notes &amp; checksums](https://github.com/scdozier/crimsonpath/releases/tag/v0.1.0)
 
-To install with Homebrew, review the [cask](https://github.com/scdozier/homebrew-tap/blob/main/Casks/crimsonpath.rb) first. If Homebrew asks for explicit trust, run `brew trust --cask scdozier/tap/crimsonpath` after tapping.
+### Homebrew (unsigned preview)
+
+Review the [cask](https://github.com/scdozier/homebrew-tap/blob/main/Casks/crimsonpath.rb) first, then tap and install (accept the tap-trust prompt, or run `brew trust --cask scdozier/tap/crimsonpath`):
 
 ```bash
 brew tap scdozier/tap
 brew install --cask scdozier/tap/crimsonpath
 ```
 
-Or install manually from the DMG:
+Because `v0.1.0` is an ad-hoc signed preview (not Apple-notarized) and Homebrew applies `com.apple.quarantine` to cask installs, macOS Gatekeeper will block the first launch. After Homebrew finishes (and verifies the DMG SHA-256), allow this verified install using either option:
+
+- **Terminal (before opening):** Verify the bundle signature and clear the quarantine attribute:
+
+  ```bash
+  codesign --verify --deep --strict /Applications/CrimsonPath.app
+  xattr -dr com.apple.quarantine /Applications/CrimsonPath.app
+  ```
+
+- **System Settings:** Try opening **CrimsonPath.app**, click **Done** (do **not** click **Move to Trash**, which deletes the app) on the `"CrimsonPath" Not Opened` prompt, then open **System Settings → Privacy & Security → Open Anyway**.
+
+If you prefer not to bypass Gatekeeper for an unnotarized binary, [build from source](#build--test-from-source) below.
+
+### Manual DMG install
 
 1. Download the DMG and `SHA256SUMS.txt` from the same release. From that folder, run `shasum -a 256 -c SHA256SUMS.txt`. Stop if verification fails.
 2. Open the DMG, drag **CrimsonPath.app** to **Applications**, then eject the disk image.
-3. Try opening the app. This preview is ad-hoc signed, not notarized. If macOS blocks it and you trust the verified download, go to **System Settings → Privacy & Security → Open Anyway**. If you prefer not to make an exception, build from source below.
+3. Try opening the app. This preview is ad-hoc signed, not notarized. If macOS blocks it and you trust the verified download, click **Done** (not **Move to Trash**), then go to **System Settings → Privacy & Security → Open Anyway**. If you prefer not to make an exception, [build from source](#build--test-from-source) below.
 
 See the [user guide](docs/user-guide.md) for first-run workflows, permissions, and profile data.
 

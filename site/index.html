@@ -3,7 +3,6 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="cp-version" content="">
   <title>CrimsonPath | Native macOS file manager for Apple silicon</title>
   <meta name="description" content="CrimsonPath is a native macOS file manager written in Blood for Apple silicon. Browse with Quick Look and Git context, tidy Downloads with one-step undo, edit Markdown in Split view, and review local AI agent activity.">
   <link rel="icon" href="./assets/app-icon.png" type="image/png">
@@ -61,12 +60,12 @@
           <li class="meta-chip" data-cp-ver>Latest release</li>
           <li class="meta-chip">Apple silicon (arm64)</li>
           <li class="meta-chip">macOS 15+</li>
-          <li class="meta-chip" data-cp-signing-chip>Unsigned preview</li>
+          <li class="meta-chip" data-cp-signing-chip>See release for signing details</li>
           <li class="meta-link-item">
             <a class="meta-link" data-cp-release-link href="https://github.com/scdozier/crimsonpath/releases/latest">Release notes</a>
           </li>
           <li class="meta-link-item">
-            <a class="meta-link" data-cp-sha-link href="https://github.com/scdozier/crimsonpath/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a>
+            <a class="meta-link" data-cp-sha-link href="https://github.com/scdozier/crimsonpath/releases/latest">Release assets</a>
           </li>
         </ul>
       </div>
@@ -275,7 +274,7 @@
         <div class="section-head">
           <div class="section-head-main">
             <p class="eyebrow"><span class="dot" aria-hidden="true"></span><span data-cp-release-eyebrow>Current release</span></p>
-            <h2 id="download-heading">Install via Homebrew, clear quarantine, and launch.</h2>
+            <h2 id="download-heading">Install with Homebrew or download the DMG.</h2>
           </div>
           <p class="section-intro">
             Built for Apple silicon (<code>arm64</code>) Macs running macOS 15 or newer. macOS 26+ enables the native Liquid Glass toolbar.
@@ -286,27 +285,25 @@
           <div class="download-summary">
             <div class="release-card">
               <p class="release-note">
-                Homebrew (Step 1) is the preferred way to install and upgrade CrimsonPath. Or grab the direct release image and checksums below:
+                Homebrew is the preferred way to install and upgrade CrimsonPath. For a manual install, get the disk image and checksum from the same GitHub release.
               </p>
               <div class="download-actions">
                 <a class="button button-primary" data-cp-dmg-link href="https://github.com/scdozier/crimsonpath/releases/latest">
-                  <span data-cp-dmg-label>Download latest DMG</span>
+                  <span data-cp-dmg-label>View latest release</span>
                 </a>
-                <a class="button button-ghost" data-cp-sha-link href="https://github.com/scdozier/crimsonpath/releases/latest/download/SHA256SUMS.txt">
-                  SHA256SUMS.txt
-                </a>
+                <a class="button button-ghost" data-cp-sha-link href="https://github.com/scdozier/crimsonpath/releases/latest">Release assets</a>
               </div>
               <p class="release-link-row">
                 <a class="inline-link" data-cp-release-link href="https://github.com/scdozier/crimsonpath/releases/latest"><span data-cp-release-link-label>Latest release on GitHub</span> ↗</a>
               </p>
             </div>
 
-            <aside class="preview-notice" aria-label="Unsigned preview notice">
+            <aside class="preview-notice" aria-label="Signing notice">
               <span class="status-dot" aria-hidden="true"></span>
               <div class="preview-notice-body">
-                <h3>Unsigned preview build</h3>
+                <h3>Check the release’s signing status</h3>
                 <p>
-                  Current CrimsonPath preview releases are ad-hoc signed and not yet notarized with an Apple Developer ID. After installing with Homebrew or verifying the DMG checksum, remove the quarantine flag in Step 2 or build locally from source.
+                  Preview builds may be ad-hoc signed and not notarized. If macOS blocks the app, use a notarized release when available or build locally from source.
                 </p>
               </div>
             </aside>
@@ -314,7 +311,7 @@
             <dl class="spec-ledger">
               <div class="spec-row">
                 <dt>Release</dt>
-                <dd data-cp-release-dd>Current unsigned preview</dd>
+                <dd data-cp-release-dd>See latest release</dd>
               </div>
               <div class="spec-row">
                 <dt>Preferred</dt>
@@ -330,7 +327,7 @@
               </div>
               <div class="spec-row">
                 <dt>Signing</dt>
-                <dd data-cp-signing-dd>Ad-hoc signed, not notarized</dd>
+                <dd data-cp-signing-dd>See release notes</dd>
               </div>
               <div class="spec-row">
                 <dt>Runtime</dt>
@@ -366,32 +363,10 @@ brew trust --cask scdozier/tap/crimsonpath</code></pre>
               </div>
             </div>
 
-            <div id="remove-quarantine" class="install-card">
-              <h3>2. Clear the macOS quarantine flag before first launch</h3>
-              <p>
-                Because current preview releases are ad-hoc signed and not notarized, macOS Gatekeeper marks the downloaded app with <code>com.apple.quarantine</code> and blocks first launch after Homebrew or DMG installation. Once you trust the verified release, clear the quarantine attribute from Terminal:
-              </p>
-              <div class="terminal-block">
-                <div class="terminal-head">
-                  <span class="terminal-label">terminal · remove quarantine flag</span>
-                  <span class="copy-wrap">
-                    <button type="button" class="copy-button" command="--copy" commandfor="cmd-quarantine">
-                      Copy<span class="sr-only"> quarantine removal command</span>
-                    </button>
-                    <span class="copy-tip" role="status"></span>
-                  </span>
-                </div>
-                <pre role="region" aria-label="Quarantine removal command" tabindex="0"><code id="cmd-quarantine">xattr -dr com.apple.quarantine /Applications/CrimsonPath.app</code></pre>
-              </div>
-              <p class="install-subnote">
-                Adjust the path if you keep <strong>CrimsonPath.app</strong> outside <code>/Applications</code>. Prefer GUI approval instead? Try opening CrimsonPath once, then approve it in <code>System Settings → Privacy &amp; Security → Open Anyway</code>.
-              </p>
-            </div>
-
             <div id="install-dmg" class="install-card">
-              <h3>3. Or install from DMG and verify SHA-256</h3>
+              <h3>2. Or install from DMG and verify SHA-256</h3>
               <p>
-                Download both the DMG and <code>SHA256SUMS.txt</code> from the <a class="inline-link" data-cp-release-link href="https://github.com/scdozier/crimsonpath/releases/latest">current release</a> into <code>~/Downloads</code>, then verify the digest before mounting the disk image. Stop if verification fails. Once verified, open the DMG, drag <strong>CrimsonPath.app</strong> into <strong>Applications</strong>, eject the image, and run Step 2 above.
+                Download both the DMG and <code>SHA256SUMS.txt</code> from the <a class="inline-link" data-cp-release-link href="https://github.com/scdozier/crimsonpath/releases/latest">current release</a> into <code>~/Downloads</code>, then verify the digest before mounting the disk image. Stop if the checksum is missing or verification fails. Once verified, open the DMG, drag <strong>CrimsonPath.app</strong> into <strong>Applications</strong>, and eject the image.
               </p>
               <div class="terminal-block">
                 <div class="terminal-head">
@@ -409,7 +384,7 @@ shasum -a 256 -c SHA256SUMS.txt</code></pre>
             </div>
 
             <div id="install-source" class="install-card">
-              <h3>4. Or build locally from source</h3>
+              <h3>3. Or build locally from source</h3>
               <p>
                 Requires Xcode Command Line Tools on Apple silicon. <code>mac/setup.sh</code> downloads and SHA-256-verifies the pinned Blood compiler, compiles CrimsonPath, verifies its local ad-hoc signature, and installs to <code>/Applications</code> or <code>~/Applications</code> with no quarantine flag:
               </p>

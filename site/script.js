@@ -8,13 +8,8 @@
     return typeof url === 'string' && url.startsWith(ALLOWED_URL_PREFIX) ? url : null;
   }
 
-  function applyReleaseMetadata(meta) {
-    if (!meta || !meta.version) return;
-    const tag = meta.tag || `v${meta.version.replace(/^v/, '')}`;
-    const unsigned = meta.unsigned !== false;
-
-    const metaEl = document.querySelector('meta[name="cp-version"]');
-    if (metaEl) metaEl.setAttribute('content', tag);
+  function applyReleaseMetadata({ tag, unsigned, releaseUrl, dmgUrl, shaUrl }) {
+    const hasDownloads = Boolean(dmgUrl && shaUrl);
 
     for (const el of document.querySelectorAll('[data-cp-ver]')) {
       el.textContent = tag;
@@ -29,82 +24,59 @@
     }
 
     for (const el of document.querySelectorAll('[data-cp-signing-chip]')) {
-      el.textContent = unsigned ? 'Unsigned preview' : 'Signed & notarized';
+      el.textContent = unsigned === null ? 'See release for signing details' : unsigned ? 'Unsigned preview' : 'Signed & notarized';
     }
 
     for (const el of document.querySelectorAll('[data-cp-signing-dd]')) {
-      el.textContent = unsigned ? 'Ad-hoc signed, not notarized' : 'Developer ID signed & notarized';
+      el.textContent = unsigned === null ? 'See release notes' : unsigned ? 'Ad-hoc signed, not notarized' : 'Developer ID signed & notarized';
     }
 
     for (const el of document.querySelectorAll('[data-cp-dmg-label]')) {
-      el.textContent = `Download ${tag} DMG`;
+      el.textContent = hasDownloads ? `Download ${tag} DMG` : `View release ${tag}`;
     }
 
     for (const el of document.querySelectorAll('[data-cp-release-link-label]')) {
       el.textContent = `Release ${tag} on GitHub`;
     }
 
-    const releaseUrl = safeRepoUrl(meta.releaseUrl);
-    if (releaseUrl) {
-      for (const el of document.querySelectorAll('[data-cp-release-link]')) {
-        el.href = releaseUrl;
-      }
+    for (const el of document.querySelectorAll('[data-cp-release-link]')) {
+      el.href = releaseUrl;
     }
 
-    const dmgUrl = safeRepoUrl(meta.dmgUrl);
-    if (dmgUrl) {
-      for (const el of document.querySelectorAll('[data-cp-dmg-link]')) {
-        el.href = dmgUrl;
-      }
+    for (const el of document.querySelectorAll('[data-cp-dmg-link]')) {
+      el.href = hasDownloads ? dmgUrl : releaseUrl;
     }
 
-    const shaUrl = safeRepoUrl(meta.shaUrl);
-    if (shaUrl) {
-      for (const el of document.querySelectorAll('[data-cp-sha-link]')) {
-        el.href = shaUrl;
-      }
+    for (const el of document.querySelectorAll('[data-cp-sha-link]')) {
+      el.href = hasDownloads ? shaUrl : releaseUrl;
+      el.textContent = hasDownloads ? 'SHA256SUMS.txt' : 'Release assets';
     }
   }
 
   async function syncCurrentVersion() {
-    // Try live latest GitHub release first so local preview and deployed Pages stay current
-    // without hardcoding versions in HTML; fall back to deploy-time ./version.json if offline.
     try {
       const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
         headers: { Accept: 'application/vnd.github+json' },
       });
-      if (res.ok) {
-        const rel = await res.json();
-        const tag = typeof rel.tag_name === 'string' ? rel.tag_name : '';
-        if (tag) {
-          const assets = Array.isArray(rel.assets) ? rel.assets : [];
-          const dmg = assets.find((a) => typeof a.name === 'string' && a.name.endsWith('.dmg'));
-          const sha = assets.find((a) => a.name === 'SHA256SUMS.txt');
-          applyReleaseMetadata({
-            version: tag.replace(/^v/, ''),
-            tag,
-            unsigned: dmg ? dmg.name.includes('unsigned') : true,
-            releaseUrl: rel.html_url,
-            dmgUrl: dmg ? dmg.browser_download_url : rel.html_url,
-            shaUrl: sha ? sha.browser_download_url : undefined,
-          });
-          return;
-        }
-      }
-    } catch {
-      // Offline or rate-limited: fall back to deploy-time version.json below.
-    }
+      if (!res.ok) return;
+      const rel = await res.json();
+      const tag = rel.tag_name;
+      const releaseUrl = safeRepoUrl(rel.html_url);
+      if (typeof tag !== 'string' || !tag || !releaseUrl) return;
 
-    const stamped = document.querySelector('meta[name="cp-version"]')?.getAttribute('content');
-    if (stamped) return;
-
-    try {
-      const res = await fetch('./version.json');
-      if (res.ok) {
-        applyReleaseMetadata(await res.json());
-      }
+      const assets = rel.assets ?? [];
+      const dmg = assets.find((a) => a.name.endsWith('.dmg'));
+      const sha = assets.find((a) => a.name === 'SHA256SUMS.txt');
+      const dmgUrl = safeRepoUrl(dmg?.browser_download_url);
+      applyReleaseMetadata({
+        tag,
+        unsigned: dmgUrl ? dmg.name.includes('unsigned') : null,
+        releaseUrl,
+        dmgUrl,
+        shaUrl: safeRepoUrl(sha?.browser_download_url),
+      });
     } catch {
-      // Keep clean /releases/latest HTML defaults when neither endpoint is reachable.
+      // Keep the staged HTML if GitHub is unreachable.
     }
   }
 

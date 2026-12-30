@@ -34,22 +34,13 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           python3 - <<'PY'
-          import html, json, os, pathlib, plistlib, re, shutil, urllib.request
+          import html, json, os, pathlib, re, shutil, urllib.request
 
           repo = os.environ["GITHUB_REPOSITORY"]
           token = os.environ.get("GH_TOKEN", "")
           out = pathlib.Path("_site")
           shutil.rmtree(out, ignore_errors=True)
           shutil.copytree("site", out)
-
-          with open("mac/Info.plist", "rb") as f:
-              plist = plistlib.load(f)
-          version = str(plist["CFBundleShortVersionString"]).strip()
-          tag = f"v{version}"
-          unsigned = True
-          release_url = f"https://github.com/{repo}/releases/latest"
-          dmg_url = release_url
-          sha_url = f"https://github.com/{repo}/releases/latest/download/SHA256SUMS.txt"
 
           try:
               req = urllib.request.Request(
@@ -61,39 +52,29 @@ jobs:
               )
               with urllib.request.urlopen(req, timeout=10) as resp:
                   rel = json.loads(resp.read().decode("utf-8"))
-              if rel.get("tag_name"):
-                  tag = str(rel["tag_name"]).strip()
-                  version = tag.lstrip("v")
-                  release_url = rel.get("html_url") or f"https://github.com/{repo}/releases/tag/{tag}"
-                  assets = rel.get("assets") or []
-                  dmg = next((a for a in assets if str(a.get("name", "")).endswith(".dmg")), None)
-                  sha = next((a for a in assets if a.get("name") == "SHA256SUMS.txt"), None)
-                  if dmg and dmg.get("browser_download_url"):
-                      dmg_url = dmg["browser_download_url"]
-                      unsigned = "unsigned" in dmg.get("name", "")
-                  else:
-                      dmg_url = release_url
-                  if sha and sha.get("browser_download_url"):
-                      sha_url = sha["browser_download_url"]
-          except Exception as exc:
-              print(f"Note: could not query latest GitHub release ({exc}); using mac/Info.plist version {version}.")
+          except (OSError, ValueError) as exc:
+              print(f"Note: could not query latest GitHub release ({exc}); keeping generic release links.")
+              raise SystemExit(0)
 
-          meta = {
-              "version": version,
-              "tag": tag,
-              "unsigned": unsigned,
-              "releaseUrl": release_url,
-              "dmgUrl": dmg_url,
-              "shaUrl": sha_url,
-          }
-          (out / "version.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+          tag = rel.get("tag_name")
+          release_url = rel.get("html_url")
+          if not tag or not release_url:
+              raise SystemExit(0)
+
+          assets = rel.get("assets") or []
+          dmg = next((a for a in assets if a["name"].endswith(".dmg")), {})
+          sha = next((a for a in assets if a["name"] == "SHA256SUMS.txt"), {})
+          dmg_url = dmg.get("browser_download_url")
+          sha_url = sha.get("browser_download_url")
+          has_downloads = bool(dmg_url and sha_url)
+          unsigned = "unsigned" in dmg["name"] if dmg_url else None
 
           index_path = out / "index.html"
           text = index_path.read_text(encoding="utf-8")
           esc_tag = html.escape(tag)
           esc_rel = html.escape(release_url, quote=True)
-          esc_dmg = html.escape(dmg_url, quote=True)
-          esc_sha = html.escape(sha_url, quote=True)
+          esc_dmg = html.escape(dmg_url if has_downloads else release_url, quote=True)
+          esc_sha = html.escape(sha_url if has_downloads else release_url, quote=True)
 
           def replace_inner(doc, attr, value):
               pattern = rf'(<([a-z0-9]+)\b[^>]*\b{attr}\b[^>]*>)(.*?)(</\2>)'
@@ -103,28 +84,25 @@ jobs:
               pattern = rf'(<a\b[^>]*\b{attr}\b[^>]*\bhref=")[^"]*(")'
               return re.sub(pattern, rf'\g<1>{value}\g<2>', doc, flags=re.IGNORECASE)
 
-          text = re.sub(
-              r'(<meta\s+name="cp-version"\s+content=")[^"]*(")',
-              rf'\g<1>{esc_tag}\g<2>',
-              text,
-              flags=re.IGNORECASE,
-          )
           text = replace_inner(text, "data-cp-ver", esc_tag)
           text = replace_inner(text, "data-cp-release-eyebrow", f"Release {esc_tag}")
           text = replace_inner(text, "data-cp-release-dd", f"{esc_tag} unsigned preview" if unsigned else esc_tag)
-          text = replace_inner(text, "data-cp-signing-chip", "Unsigned preview" if unsigned else "Signed & notarized")
-          text = replace_inner(
-              text,
-              "data-cp-signing-dd",
-              "Ad-hoc signed, not notarized" if unsigned else "Developer ID signed & notarized",
-          )
-          text = replace_inner(text, "data-cp-dmg-label", f"Download {esc_tag} DMG")
+          if unsigned is not None:
+              text = replace_inner(text, "data-cp-signing-chip", "Unsigned preview" if unsigned else "Signed &amp; notarized")
+              text = replace_inner(
+                  text,
+                  "data-cp-signing-dd",
+                  "Ad-hoc signed, not notarized" if unsigned else "Developer ID signed &amp; notarized",
+              )
+          text = replace_inner(text, "data-cp-dmg-label", f"Download {esc_tag} DMG" if has_downloads else f"View release {esc_tag}")
+          if has_downloads:
+              text = replace_inner(text, "data-cp-sha-link", "SHA256SUMS.txt")
           text = replace_inner(text, "data-cp-release-link-label", f"Release {esc_tag} on GitHub")
           text = replace_href(text, "data-cp-release-link", esc_rel)
           text = replace_href(text, "data-cp-dmg-link", esc_dmg)
           text = replace_href(text, "data-cp-sha-link", esc_sha)
           index_path.write_text(text, encoding="utf-8")
-          print(f"Staged site for {tag} (dmg={dmg_url})")
+          print(f"Staged site for {tag}")
           PY
 
       - name: Setup Pages

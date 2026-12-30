@@ -906,10 +906,6 @@
     font-weight: 600;
   }
 
-  .install-subnote {
-    margin-block-start: 1.15rem;
-  }
-
   .terminal-block {
     margin-block-start: 0.9rem;
     border: 1px solid var(--border-subtle);

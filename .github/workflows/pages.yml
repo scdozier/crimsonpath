@@ -1,0 +1,118 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and deploy site
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Stage site with current release version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import html, json, os, pathlib, re, shutil, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ.get("GH_TOKEN", "")
+          out = pathlib.Path("_site")
+          shutil.rmtree(out, ignore_errors=True)
+          shutil.copytree("site", out)
+
+          try:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/releases/latest",
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      **({"Authorization": f"Bearer {token}"} if token else {}),
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  rel = json.loads(resp.read().decode("utf-8"))
+          except (OSError, ValueError) as exc:
+              print(f"Note: could not query latest GitHub release ({exc}); keeping generic release links.")
+              raise SystemExit(0)
+
+          tag = rel.get("tag_name")
+          release_url = rel.get("html_url")
+          if not tag or not release_url:
+              raise SystemExit(0)
+
+          assets = rel.get("assets") or []
+          dmg = next((a for a in assets if a["name"].endswith(".dmg")), {})
+          sha = next((a for a in assets if a["name"] == "SHA256SUMS.txt"), {})
+          dmg_url = dmg.get("browser_download_url")
+          sha_url = sha.get("browser_download_url")
+          has_downloads = bool(dmg_url and sha_url)
+          unsigned = "unsigned" in dmg["name"] if dmg_url else None
+
+          index_path = out / "index.html"
+          text = index_path.read_text(encoding="utf-8")
+          esc_tag = html.escape(tag)
+          esc_rel = html.escape(release_url, quote=True)
+          esc_dmg = html.escape(dmg_url if has_downloads else release_url, quote=True)
+          esc_sha = html.escape(sha_url if has_downloads else release_url, quote=True)
+
+          def replace_inner(doc, attr, value):
+              pattern = rf'(<([a-z0-9]+)\b[^>]*\b{attr}\b[^>]*>)(.*?)(</\2>)'
+              return re.sub(pattern, rf'\g<1>{value}\g<4>', doc, flags=re.IGNORECASE | re.DOTALL)
+
+          def replace_href(doc, attr, value):
+              pattern = rf'(<a\b[^>]*\b{attr}\b[^>]*\bhref=")[^"]*(")'
+              return re.sub(pattern, rf'\g<1>{value}\g<2>', doc, flags=re.IGNORECASE)
+
+          text = replace_inner(text, "data-cp-ver", esc_tag)
+          text = replace_inner(text, "data-cp-release-eyebrow", f"Release {esc_tag}")
+          text = replace_inner(text, "data-cp-release-dd", f"{esc_tag} unsigned preview" if unsigned else esc_tag)
+          if unsigned is not None:
+              text = replace_inner(text, "data-cp-signing-chip", "Unsigned preview" if unsigned else "Signed &amp; notarized")
+              text = replace_inner(
+                  text,
+                  "data-cp-signing-dd",
+                  "Ad-hoc signed, not notarized" if unsigned else "Developer ID signed &amp; notarized",
+              )
+          text = replace_inner(text, "data-cp-dmg-label", f"Download {esc_tag} DMG" if has_downloads else f"View release {esc_tag}")
+          if has_downloads:
+              text = replace_inner(text, "data-cp-sha-link", "SHA256SUMS.txt")
+          text = replace_inner(text, "data-cp-release-link-label", f"Release {esc_tag} on GitHub")
+          text = replace_href(text, "data-cp-release-link", esc_rel)
+          text = replace_href(text, "data-cp-dmg-link", esc_dmg)
+          text = replace_href(text, "data-cp-sha-link", esc_sha)
+          index_path.write_text(text, encoding="utf-8")
+          print(f"Staged site for {tag}")
+          PY
+
+      - name: Setup Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Upload site artifact
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

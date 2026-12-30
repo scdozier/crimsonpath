@@ -22,7 +22,7 @@ CrimsonPath is a native Mac file manager that helps you organize downloads, edit
 Built with the [Blood programming language](https://blood-lang.org), CrimsonPath runs natively on Apple silicon without Electron or a webview.
 
 <p align="center">
-  <img src="assets/screenshot-browser.png" alt="CrimsonPath Light Mode — List view with Liquid Glass toolbar, Finder tags, Git status badge, and Info inspector" width="100%" />
+  <img src="site/assets/browse.png" alt="CrimsonPath Light Mode — List view with Liquid Glass toolbar, Finder tags, Git status badge, and Info inspector" width="100%" />
 </p>
 
 <p align="center">

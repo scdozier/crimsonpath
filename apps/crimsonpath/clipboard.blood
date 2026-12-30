@@ -17,7 +17,7 @@ pub struct CopyProgressC {
 extern service CpCopy {
     fn init(qa_mode: i32) -> i32 = "cp_copy_init"
     fn use_private_pb(name: [u8]) -> i32 = "cp_copy_use_private_pb"
-    fn pb_write_files(paths_nl: [u8]) -> i64 = "cp_copy_pb_write_files"
+    fn pb_write_files(escaped_paths_nl: [u8]) -> i64 = "cp_copy_pb_write_files"
     fn pb_write_urls_only(paths_nl: [u8]) -> i64 = "cp_copy_pb_write_urls_only"
     fn pb_write_text(text: [u8]) -> i64 = "cp_copy_pb_write_text"
     fn pb_read_files(mut out_buf: [u8], mut out_change_count: i64) -> i32 = "cp_copy_pb_read_files"
@@ -119,9 +119,8 @@ pub fn clipboard_read_native_files() -> (Vec<str>, i64) needs { CpCopy } {
     let paths: Vec<str> = []
     if n > 0 {
         for line in std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()]).split("\n") {
-            let trimmed = line.trim()
-            if !trimmed.is_empty() {
-                paths.push(trimmed)
+            if !line.is_empty() {
+                paths.push(copy_unescape_field(line))
             }
         }
     }
@@ -138,8 +137,9 @@ pub fn clipboard_read_native_text() -> (str, i64) needs { CpCopy } {
 
 pub fn clipboard_write_native_files(paths: Vec<str>) -> i64 needs { CpCopy } {
     if paths.is_empty() { return -1i64 }
-    let joined = std.text.join(paths, "\n")
-    let bytes = std.bytes.of_str(joined)
+    let escaped: Vec<str> = []
+    for path in paths { escaped.push(copy_escape_field(path)) }
+    let bytes = std.bytes.of_str(std.text.join(escaped, "\n"))
     CpCopy.pb_write_files(bytes.view_of())
 }
 
@@ -197,7 +197,7 @@ test "private NSPasteboard writes file URLs and plain-text paths and tracks chan
 
         let tmp = std.r#test.TempDir.with_prefix("cp2test_pb")?
         defer { tmp.close_quiet() }
-        let a = cp.core.join_path(tmp.path(), "one.txt")
+        let a = cp.core.join_path(tmp.path(), "one%0A\twith\na newline.txt ")
         let b = cp.core.join_path(tmp.path(), "two with space.txt")
         std.sys.write_text(a, "1")?
         std.sys.write_text(b, "2")?

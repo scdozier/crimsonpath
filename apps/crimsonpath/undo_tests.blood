@@ -223,6 +223,49 @@ test "batch rename handles replace, add, format, and overlapping swaps as one un
     }
 }
 
+test "failed batch rename restores original paths in both execution modes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_batch_rollback")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let first = cp.core.join_path(root, "first")
+        let long_name = "x"
+        for _ in 0u64..7u64 { long_name = "${long_name}${long_name}" }
+        let second = cp.core.join_path(root, long_name)
+        std.sys.write_text(first, "one")?
+        std.sys.write_text(second, "two")?
+
+        let s = make_undo_test_state(root, "")
+        let cmds = ui.Cmds.new<AppMsg>()
+        s.panes[0u64].selected_paths = [first.clone(), second.clone()]
+        update(mut s, .Undo(.OpenBatchRename), mut cmds)
+        update(mut s, .Undo(.SetBatchMode(.AddBefore)), mut cmds)
+        update(mut s, .Undo(.SetBatchAdd(long_name.clone())), mut cmds)
+        update(mut s, .Undo(.ConfirmBatchRename), mut cmds)
+        assert s.status_toast.starts_with("Batch rename failed:")
+        assert s.undo_stack.is_empty()
+        assert std.sys.Fs.read_text(first)? == "one"
+        assert std.sys.Fs.read_text(second)? == "two"
+        assert std.sys.Fs.list(root)?.len() == 2u64
+
+        let too_long = cp.core.join_path(root, "${long_name}${long_name}")
+        assert execute_batch_rename_pairs([(first.clone(), second.clone()), (second.clone(), too_long)], 99i64) is .Err(_)
+        assert std.sys.Fs.read_text(first)? == "one"
+        assert std.sys.Fs.read_text(second)? == "two"
+        assert std.sys.Fs.list(root)?.len() == 2u64
+
+        let folder = cp.core.join_path(root, "folder")
+        let child = cp.core.join_path(folder, "child")
+        let unused = cp.core.join_path(root, "unused")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(child, "child")?
+        assert execute_batch_rename_pairs([(folder.clone(), first.clone()), (child.clone(), unused), (first.clone(), folder)], 100i64) is .Err(_)
+        assert std.sys.Fs.read_text(child)? == "child"
+        assert std.sys.Fs.read_text(first)? == "one"
+        assert std.sys.Fs.list(root)?.len() == 3u64
+    }
+}
+
 test "conflicts: never overwrite existing files, never delete modified copies, handle missing parents and emptied trash" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("cp2test_conflicts")?

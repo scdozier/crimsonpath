@@ -32,7 +32,7 @@ bash mac/audit-dylibs.sh build/CrimsonPath.app
 codesign --verify --deep --strict build/CrimsonPath.app
 
 # Verify shell script syntax and documentation links
-for script in bin/app bin/qa-agent mac/*.sh; do
+for script in bin/app mac/*.sh; do
   bash -n "$script" || exit 1
 done
 node docs/check-links.mjs

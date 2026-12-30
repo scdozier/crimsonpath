@@ -20,79 +20,46 @@ priv fn persist_settings(s: AppState) needs { std.sys.Fs } {
     }
 }
 
-priv fn store_upsert_workspace(db_path: str, move ws: cp.core.WorkspaceDef) -> cp.core.WorkspaceDef needs { std.sys.Fs } {
-    if db_path.trim().is_empty() {
-        return move ws
-    }
-    let fb = ws.clone()
-    try {
-        let st = cp.store.CrimsonStore.open(db_path)?
-        defer { st.close() }
-        st.upsert_workspace(move ws)?
-    } catch {
-        cp.store.StoreError { .. } => move fb
-    }
+priv fn store_upsert_workspace(db_path: str, move ws: cp.core.WorkspaceDef) -> cp.core.WorkspaceDef needs { std.sys.Fs } fails { cp.store.StoreError } {
+    if db_path.trim().is_empty() { return move ws }
+    let st = cp.store.CrimsonStore.open(db_path)?
+    defer { st.close() }
+    st.upsert_workspace(move ws)?
 }
 
-priv fn store_delete_workspace(db_path: str, id: u64) needs { std.sys.Fs } {
+priv fn store_delete_workspace(db_path: str, id: u64) needs { std.sys.Fs } fails { cp.store.StoreError } {
     if db_path.trim().is_empty() { return }
-    try {
-        let st = cp.store.CrimsonStore.open(db_path)?
-        defer { st.close() }
-        st.delete_workspace(id)?
-    } catch {
-        cp.store.StoreError { .. } => ()
-    }
+    let st = cp.store.CrimsonStore.open(db_path)?
+    defer { st.close() }
+    st.delete_workspace(id)?
 }
 
-priv fn store_upsert_bookmark(db_path: str, move b: cp.core.BookmarkEntry) -> cp.core.BookmarkEntry needs { std.sys.Fs } {
-    if db_path.trim().is_empty() {
-        return move b
-    }
-    let fb = b.clone()
-    try {
-        let st = cp.store.CrimsonStore.open(db_path)?
-        defer { st.close() }
-        st.upsert_bookmark(move b)?
-    } catch {
-        cp.store.StoreError { .. } => move fb
-    }
+priv fn store_upsert_bookmark(db_path: str, move b: cp.core.BookmarkEntry) -> cp.core.BookmarkEntry needs { std.sys.Fs } fails { cp.store.StoreError } {
+    if db_path.trim().is_empty() { return move b }
+    let st = cp.store.CrimsonStore.open(db_path)?
+    defer { st.close() }
+    st.upsert_bookmark(move b)?
 }
 
-priv fn store_delete_bookmark(db_path: str, id: u64) needs { std.sys.Fs } {
+priv fn store_delete_bookmark(db_path: str, id: u64) needs { std.sys.Fs } fails { cp.store.StoreError } {
     if db_path.trim().is_empty() { return }
-    try {
-        let st = cp.store.CrimsonStore.open(db_path)?
-        defer { st.close() }
-        st.delete_bookmark(id)?
-    } catch {
-        cp.store.StoreError { .. } => ()
-    }
+    let st = cp.store.CrimsonStore.open(db_path)?
+    defer { st.close() }
+    st.delete_bookmark(id)?
 }
 
-priv fn store_upsert_layout(db_path: str, move lay: cp.core.SavedLayout) -> cp.core.SavedLayout needs { std.sys.Fs } {
-    if db_path.trim().is_empty() {
-        return move lay
-    }
-    let fb = lay.clone()
-    try {
-        let st = cp.store.CrimsonStore.open(db_path)?
-        defer { st.close() }
-        st.upsert_layout(move lay)?
-    } catch {
-        cp.store.StoreError { .. } => move fb
-    }
+priv fn store_upsert_layout(db_path: str, move lay: cp.core.SavedLayout) -> cp.core.SavedLayout needs { std.sys.Fs } fails { cp.store.StoreError } {
+    if db_path.trim().is_empty() { return move lay }
+    let st = cp.store.CrimsonStore.open(db_path)?
+    defer { st.close() }
+    st.upsert_layout(move lay)?
 }
 
-priv fn store_delete_layout(db_path: str, id: u64) needs { std.sys.Fs } {
+priv fn store_delete_layout(db_path: str, id: u64) needs { std.sys.Fs } fails { cp.store.StoreError } {
     if db_path.trim().is_empty() { return }
-    try {
-        let st = cp.store.CrimsonStore.open(db_path)?
-        defer { st.close() }
-        st.delete_layout(id)?
-    } catch {
-        cp.store.StoreError { .. } => ()
-    }
+    let st = cp.store.CrimsonStore.open(db_path)?
+    defer { st.close() }
+    st.delete_layout(id)?
 }
 
 priv fn local_trash_dir(s: AppState) -> str {
@@ -1303,10 +1270,14 @@ priv fn add_bookmark_from_text(mut s: AppState, raw_text: str) needs { std.sys.F
         accent_hex: "#8B7CF6",
         added_ns: s.now_ns,
     }
-    let saved = store_upsert_bookmark(s.db_path, move entry)
-    let _ = try s.bookmarks.insert(0u64, saved.clone())
-    recompute_bookmark_collections(mut s)
-    push_toast(mut s, "Added bookmark for ${saved.domain}", false)
+    match try store_upsert_bookmark(s.db_path, move entry) {
+        .Ok(saved) => {
+            let _ = try s.bookmarks.insert(0u64, saved.clone())
+            recompute_bookmark_collections(mut s)
+            push_toast(mut s, "Added bookmark for ${saved.domain}", false)
+        }
+        .Err(e) => push_toast(mut s, "Could not save bookmark: ${e.message}", false)
+    }
 }
 
 // ---------- Main TEA Update Loop ----------
@@ -1670,19 +1641,27 @@ pub fn update(
                     arrangement: s.layout_kind,
                     pane_paths: paths,
                 }
-                let saved = store_upsert_layout(s.db_path, move lay)
-                s.saved_layouts.push(saved.clone())
-                s.layout_save_modal_open = false
-                push_toast(mut s, "Saved layout '${saved.name}'", false)
+                match try store_upsert_layout(s.db_path, move lay) {
+                    .Ok(saved) => {
+                        s.saved_layouts.push(saved.clone())
+                        s.layout_save_modal_open = false
+                        push_toast(mut s, "Saved layout '${saved.name}'", false)
+                    }
+                    .Err(e) => push_toast(mut s, "Could not save layout: ${e.message}", false)
+                }
             }
         }
         .DeleteSavedLayout(id) => {
-            store_delete_layout(s.db_path, id)
-            let next: Vec<cp.core.SavedLayout> = []
-            for l in s.saved_layouts {
-                if l.id != id { next.push(l.clone()) }
+            match try store_delete_layout(s.db_path, id) {
+                .Ok(_) => {
+                    let next: Vec<cp.core.SavedLayout> = []
+                    for l in s.saved_layouts {
+                        if l.id != id { next.push(l.clone()) }
+                    }
+                    s.saved_layouts = next
+                }
+                .Err(e) => push_toast(mut s, "Could not delete layout: ${e.message}", false)
             }
-            s.saved_layouts = next
         }
 
         // Pane view controls & entry interaction
@@ -2455,11 +2434,15 @@ pub fn update(
                     items: ws_items,
                     updated_ns: s.now_ns,
                 }
-                let saved = store_upsert_workspace(s.db_path, move ws)
-                s.workspaces.push(saved.clone())
-                s.ws_modal_open = false
-                s.active_tab = .Workspace(saved.id)
-                push_toast(mut s, "Created workspace '${saved.name}'", false)
+                match try store_upsert_workspace(s.db_path, move ws) {
+                    .Ok(saved) => {
+                        s.workspaces.push(saved.clone())
+                        s.ws_modal_open = false
+                        s.active_tab = .Workspace(saved.id)
+                        push_toast(mut s, "Created workspace '${saved.name}'", false)
+                    }
+                    .Err(e) => push_toast(mut s, "Could not save workspace: ${e.message}", false)
+                }
             }
         }
         .AddSelectedToWorkspace(ws_id) => {
@@ -2472,23 +2455,30 @@ pub fn update(
                     for it in s.workspaces[wi].items {
                         if it.path != path { next.push(it.clone()) }
                     }
-                    s.workspaces[wi].items = next
                     let updated = s.workspaces[wi].clone()
-                    let _ = store_upsert_workspace(s.db_path, move updated)
+                    updated.items = next
+                    match try store_upsert_workspace(s.db_path, move updated) {
+                        .Ok(saved) => s.workspaces[wi] = saved
+                        .Err(e) => push_toast(mut s, "Could not save workspace: ${e.message}", false)
+                    }
                     break
                 }
             }
         }
         .DeleteWorkspace(ws_id) => {
             close_transient_menus(mut s)
-            store_delete_workspace(s.db_path, ws_id)
-            let next: Vec<cp.core.WorkspaceDef> = []
-            for w in s.workspaces {
-                if w.id != ws_id { next.push(w.clone()) }
-            }
-            s.workspaces = next
-            if s.active_tab == .Workspace(ws_id) {
-                s.active_tab = .Folder
+            match try store_delete_workspace(s.db_path, ws_id) {
+                .Ok(_) => {
+                    let next: Vec<cp.core.WorkspaceDef> = []
+                    for w in s.workspaces {
+                        if w.id != ws_id { next.push(w.clone()) }
+                    }
+                    s.workspaces = next
+                    if s.active_tab == .Workspace(ws_id) {
+                        s.active_tab = .Folder
+                    }
+                }
+                .Err(e) => push_toast(mut s, "Could not delete workspace: ${e.message}", false)
             }
         }
 
@@ -2512,9 +2502,12 @@ pub fn update(
         .ToggleBookmarkFavorite(id) => {
             for i in 0u64..s.bookmarks.len() {
                 if s.bookmarks[i].id == id {
-                    s.bookmarks[i].favorite = !s.bookmarks[i].favorite
                     let updated = s.bookmarks[i].clone()
-                    let _ = store_upsert_bookmark(s.db_path, move updated)
+                    updated.favorite = !updated.favorite
+                    match try store_upsert_bookmark(s.db_path, move updated) {
+                        .Ok(saved) => s.bookmarks[i] = saved
+                        .Err(e) => push_toast(mut s, "Could not save bookmark: ${e.message}", false)
+                    }
                     break
                 }
             }
@@ -2560,11 +2553,15 @@ pub fn update(
                     accent_hex: "#8B7CF6",
                     added_ns: s.now_ns,
                 }
-                let saved = store_upsert_bookmark(s.db_path, move bm)
-                let _ = try s.bookmarks.insert(0u64, saved.clone())
-                recompute_bookmark_collections(mut s)
-                s.bm_modal_open = false
-                push_toast(mut s, "Added bookmark '${saved.title}'", false)
+                match try store_upsert_bookmark(s.db_path, move bm) {
+                    .Ok(saved) => {
+                        let _ = try s.bookmarks.insert(0u64, saved.clone())
+                        recompute_bookmark_collections(mut s)
+                        s.bm_modal_open = false
+                        push_toast(mut s, "Added bookmark '${saved.title}'", false)
+                    }
+                    .Err(e) => push_toast(mut s, "Could not save bookmark: ${e.message}", false)
+                }
             }
         }
         .PasteUrlAsBookmark => {
@@ -2574,13 +2571,17 @@ pub fn update(
             add_bookmark_from_text(mut s, txt)
         }
         .DeleteBookmark(id) => {
-            store_delete_bookmark(s.db_path, id)
-            let next: Vec<cp.core.BookmarkEntry> = []
-            for b in s.bookmarks {
-                if b.id != id { next.push(b.clone()) }
+            match try store_delete_bookmark(s.db_path, id) {
+                .Ok(_) => {
+                    let next: Vec<cp.core.BookmarkEntry> = []
+                    for b in s.bookmarks {
+                        if b.id != id { next.push(b.clone()) }
+                    }
+                    s.bookmarks = next
+                    recompute_bookmark_collections(mut s)
+                }
+                .Err(e) => push_toast(mut s, "Could not delete bookmark: ${e.message}", false)
             }
-            s.bookmarks = next
-            recompute_bookmark_collections(mut s)
         }
 
         // Smart Clean

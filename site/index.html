@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CrimsonPath | Native macOS file manager for Apple silicon</title>
+  <meta name="description" content="CrimsonPath is a native macOS file manager written in Blood for Apple silicon. Browse with Quick Look and Git context, tidy Downloads with one-step undo, edit Markdown in Split view, and review local AI agent activity.">
+  <link rel="icon" href="./assets/app-icon.png" type="image/png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body id="top">
+  <a class="skip-link" href="#hero-heading">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-icon" src="./assets/app-icon.png" width="128" height="128" alt="">
+        <span class="brand-name">CrimsonPath</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <ul class="nav-list">
+          <li><a href="#features">Features</a></li>
+          <li><a href="#how-to">How to</a></li>
+          <li><a href="#download">Download</a></li>
+          <li><a href="https://github.com/scdozier/crimsonpath">GitHub</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-heading">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow">Native macOS file manager · Written in Blood</p>
+          <h1 id="hero-heading" tabindex="-1">Your files, in working order.</h1>
+          <p class="lead">
+            CrimsonPath is a fast, native Mac file browser built for Apple silicon without Electron or webviews. Keep familiar Mac navigation while tidying Downloads with one-step undo, editing Markdown in Split view, and tracking local coding projects in one window.
+          </p>
+
+          <div class="hero-actions">
+            <a class="button button-primary" href="#download">Download for Mac</a>
+            <a class="button-link" href="#how-to">See how it works</a>
+          </div>
+
+          <p class="hero-meta">
+            <span>v0.1.0 · Apple silicon · macOS 15+ · Unsigned preview</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <a href="https://github.com/scdozier/crimsonpath/releases/tag/v0.1.0">Release notes</a>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <a href="https://github.com/scdozier/crimsonpath/releases/download/v0.1.0/SHA256SUMS.txt">SHA256SUMS.txt</a>
+          </p>
+        </div>
+
+        <figure class="plate hero-plate">
+          <div class="plate-frame">
+            <img
+              src="./assets/browse.png"
+              width="2720"
+              height="1720"
+              fetchpriority="high"
+              alt="CrimsonPath List view open to a Git repository showing main branch with 2 changes, a Liquid Glass toolbar, Finder tags, and the inline Info inspector."
+            >
+          </div>
+          <figcaption class="plate-caption">
+            <span>List view in a Git repository (<code>main · 2 changes</code>) with the Liquid Glass toolbar, Finder tags, and inline Info inspector.</span>
+            <a class="plate-link" href="./assets/browse.png">Open full size</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="features" class="section features-section" aria-labelledby="features-heading">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Shipped in v0.1.0</p>
+          <h2 id="features-heading">Six tools that stay out of your way.</h2>
+          <p class="section-intro">
+            Built natively for Apple silicon (<code>arm64</code>) on macOS 15+ with native Liquid Glass toolbar support on macOS 26+, MIT-licensed and free of Electron or webviews.
+          </p>
+        </div>
+
+        <ol class="feature-grid" role="list">
+          <li class="feature-item">
+            <span class="feature-index" aria-hidden="true">01</span>
+            <h3>Familiar Mac browsing and search</h3>
+            <p>
+              Switch cleanly between Icons (<kbd>⌘1</kbd>), List (<kbd>⌘2</kbd>), Group by Kind (<kbd>⌘3</kbd>), and Group by Date (<kbd>⌘4</kbd>). Inspect files with Quick Look Peek (<kbd>Space</kbd> or <kbd>⌘Y</kbd>), native Get Info (<kbd>⌘I</kbd>), or the in-window Info inspector (<kbd>⌥⌘I</kbd>), and run Global Search (<kbd>⌘F</kbd>) by name or indexed contents.
+            </p>
+          </li>
+
+          <li class="feature-item">
+            <span class="feature-index" aria-hidden="true">02</span>
+            <h3>Tidy Downloads with instant undo</h3>
+            <p>
+              Break down Downloads by category and storage share, spot duplicates and redundant installers, and review every planned move in the Tidy Downloads preview (<kbd>⌥⌘T</kbd>) before anything shifts. One <kbd>⌘Z</kbd> restores every file move or rename.
+            </p>
+          </li>
+
+          <li class="feature-item">
+            <span class="feature-index" aria-hidden="true">03</span>
+            <h3>Built-in Split Markdown and text editor</h3>
+            <p>
+              Open Markdown, code, and plain text right inside CrimsonPath. Edit alongside a rendered preview featuring YAML frontmatter properties, callouts, checklists, tables, and a live Outline. Drafts autosave as you type, and <kbd>⌘S</kbd> writes an explicit save to disk.
+            </p>
+          </li>
+
+          <li class="feature-item">
+            <span class="feature-index" aria-hidden="true">04</span>
+            <h3>Dual Pane, workspaces, and developer context</h3>
+            <p>
+              Compare folders side by side in Dual Pane (<kbd>⌘D</kbd>) with <kbd>F5</kbd> to copy and <kbd>F6</kbd> to move, and save recurring arrangements as a New Workspace (<kbd>⌥⌘N</kbd>). Read repository Git status inline, or jump straight to your terminal (<kbd>⌥⇧⌘T</kbd>) or external editor (<kbd>⌥⇧⌘E</kbd>).
+            </p>
+          </li>
+
+          <li class="feature-item">
+            <span class="feature-index" aria-hidden="true">05</span>
+            <h3>Local, read-only AI Agents telemetry</h3>
+            <p>
+              Inspect local coding sessions, usage, and detected projects across Augment, Codex, Claude Code, Cursor, Grok, OpenCode, and Gemini from one view. Telemetry stays local and read-only: it never sends prompts or manages remote accounts.
+            </p>
+          </li>
+
+          <li class="feature-item">
+            <span class="feature-index" aria-hidden="true">06</span>
+            <h3>Free Up Space with clear boundaries</h3>
+            <p>
+              Surface reclaimable caches, logs, and stale <code>node_modules</code> folders and stage selected items safely to Trash. Optional Docker and OrbStack cleanup only runs when a daemon is already running, protects Volumes, and deletes unused containers, images, and cache permanently.
+            </p>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section id="how-to" class="section walkthrough-section" aria-labelledby="how-to-heading">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Field walkthroughs</p>
+          <h2 id="how-to-heading">Three everyday workflows, step by step.</h2>
+          <p class="section-intro">
+            Every workflow stays keyboard-first, previews destructive changes up front, and keeps macOS conventions intact.
+          </p>
+        </div>
+
+        <ol class="walkthrough-list" role="list">
+          <li class="walkthrough-stop">
+            <div class="stop-badge" aria-hidden="true">01</div>
+            <div class="stop-copy">
+              <h3><span class="sr-only">Step 01: </span>Browse, search, and Quick Look</h3>
+              <p>
+                Jump across views with <kbd>⌘1</kbd>–<kbd>⌘4</kbd> or press <kbd>⌘F</kbd> for Global Search by filename or indexed contents. Highlight any document and press <kbd>Space</kbd> or <kbd>⌘Y</kbd> to open Quick Look Peek directly over the browser.
+              </p>
+              <p>
+                From the Peek overlay, toggle inline Info without closing the preview, open the file externally, or return to the file list to inspect metadata in the in-window Info pane <kbd>⌥⌘I</kbd> or native Get Info <kbd>⌘I</kbd>.
+              </p>
+            </div>
+            <figure class="plate stop-media">
+              <div class="plate-frame">
+                <img
+                  src="./assets/quick-look.png"
+                  width="2720"
+                  height="1720"
+                  loading="lazy"
+                  alt="Quick Look Peek overlay displaying Design Spec.pdf inside CrimsonPath with an inline Info toggle and an Open Externally button."
+                >
+              </div>
+              <figcaption class="plate-caption">
+                <span>Quick Look Peek on <code>Design Spec.pdf</code> with the inline Info toggle and Open Externally action.</span>
+                <a class="plate-link" href="./assets/quick-look.png">Open full size</a>
+              </figcaption>
+            </figure>
+          </li>
+
+          <li class="walkthrough-stop walkthrough-stop--reverse">
+            <div class="stop-badge" aria-hidden="true">02</div>
+            <div class="stop-copy">
+              <h3><span class="sr-only">Step 02: </span>Preview and undo a Downloads tidy</h3>
+              <p>
+                Open your Downloads folder to review the Categories strip and Storage Overview. When the folder gets crowded, press <kbd>⌥⌘T</kbd> to launch the Tidy Downloads preview modal before moving a single file.
+              </p>
+              <p>
+                CrimsonPath groups destination folders automatically, flags duplicate files and redundant installers for review, and records the batch so one <kbd>⌘Z</kbd> restores every move if you change your mind.
+              </p>
+            </div>
+            <figure class="plate stop-media">
+              <div class="plate-frame">
+                <img
+                  src="./assets/tidy-downloads.png"
+                  width="2720"
+                  height="1720"
+                  loading="lazy"
+                  alt="Tidy Downloads preview modal layered over Downloads Categories and Storage Overview, highlighting duplicate and redundant-installer detection and the note One Command-Z restores every move."
+                >
+              </div>
+              <figcaption class="plate-caption">
+                <span>Tidy Downloads preview showing duplicate and redundant-installer detection with <em>One ⌘Z restores every move</em>.</span>
+                <a class="plate-link" href="./assets/tidy-downloads.png">Open full size</a>
+              </figcaption>
+            </figure>
+          </li>
+
+          <li class="walkthrough-stop">
+            <div class="stop-badge" aria-hidden="true">03</div>
+            <div class="stop-copy">
+              <h3><span class="sr-only">Step 03: </span>Edit Markdown in Split view</h3>
+              <p>
+                Open notes, READMEs, or specs directly in the built-in Editor. Split view pairs raw Markdown source with a live rendered preview showing YAML frontmatter properties, callouts, checklists, and tables.
+              </p>
+              <p>
+                Use the live Outline rail to jump between headings as a document grows. CrimsonPath autosaves working drafts automatically while waiting for an explicit <kbd>⌘S</kbd> to write changes back to disk.
+              </p>
+            </div>
+            <figure class="plate stop-media">
+              <div class="plate-frame">
+                <img
+                  src="./assets/markdown-split.png"
+                  width="2720"
+                  height="1720"
+                  loading="lazy"
+                  alt="Built-in Editor Split view showing Markdown source next to a rendered preview with YAML frontmatter properties, callout, checklist, table, and a live Outline sidebar."
+                >
+              </div>
+              <figcaption class="plate-caption">
+                <span>Editor Split view with YAML frontmatter properties, callout, checklist, table, and live Outline navigation.</span>
+                <a class="plate-link" href="./assets/markdown-split.png">Open full size</a>
+              </figcaption>
+            </figure>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section id="download" class="download-band" aria-labelledby="download-heading">
+      <div class="container download-grid">
+        <div class="download-summary">
+          <p class="eyebrow eyebrow-ink">Release v0.1.0</p>
+          <h2 id="download-heading">Download, verify, and first launch.</h2>
+          <p class="download-lead">
+            Built for Apple silicon (<code>arm64</code>) Macs running macOS 15 or newer (macOS 26+ enables the native Liquid Glass toolbar).
+          </p>
+
+          <div class="download-actions">
+            <a class="button button-primary" href="https://github.com/scdozier/crimsonpath/releases/download/v0.1.0/CrimsonPath-0.1.0-macos-arm64-unsigned.dmg">
+              Download v0.1.0 DMG
+            </a>
+            <a class="ink-link" href="https://github.com/scdozier/crimsonpath/releases/download/v0.1.0/SHA256SUMS.txt">
+              SHA256SUMS.txt
+            </a>
+            <a class="ink-link" href="https://github.com/scdozier/crimsonpath/releases/tag/v0.1.0">
+              Release v0.1.0 on GitHub
+            </a>
+          </div>
+
+          <aside class="preview-notice" aria-label="Unsigned preview notice">
+            <h3>Unsigned preview build</h3>
+            <p>
+              CrimsonPath v0.1.0 is ad-hoc signed and not yet notarized with an Apple Developer ID. Verify the SHA-256 checksum before installing, or build locally from source if you prefer not to allow an unsigned binary through Gatekeeper.
+            </p>
+          </aside>
+        </div>
+
+        <div class="install-steps">
+          <div class="install-block">
+            <h3>1. Verify SHA-256 and install to Applications</h3>
+            <p>
+              Download both the DMG and <code>SHA256SUMS.txt</code> from v0.1.0 into the same folder, then verify the digest before opening the disk image. Stop if verification fails. Once verified, open the DMG, drag <strong>CrimsonPath.app</strong> into <strong>Applications</strong>, and eject the image.
+            </p>
+            <pre role="region" aria-label="SHA-256 verification commands" tabindex="0"><code>cd ~/Downloads
+shasum -a 256 -c SHA256SUMS.txt</code></pre>
+          </div>
+
+          <div class="install-block">
+            <h3>2. Gatekeeper first launch</h3>
+            <p>
+              On first launch, macOS Gatekeeper will block the unsigned preview. If your checksum matched and you trust the release, approve the app once in System Settings:
+            </p>
+            <pre role="region" aria-label="Gatekeeper approval path in System Settings" tabindex="0"><code>System Settings → Privacy &amp; Security → Open Anyway</code></pre>
+          </div>
+
+          <div class="install-block">
+            <h3>3. Homebrew or build from source</h3>
+            <p>
+              Inspect the <a class="ink-link" href="https://github.com/scdozier/homebrew-tap/blob/main/Casks/crimsonpath.rb">Homebrew cask definition</a> first. If Homebrew asks for explicit trust after tapping, run <code>brew trust --cask scdozier/tap/crimsonpath</code>.
+            </p>
+            <pre role="region" aria-label="Homebrew installation commands" tabindex="0"><code>brew tap scdozier/tap &amp;&amp; brew install --cask scdozier/tap/crimsonpath
+# If Homebrew prompts for explicit trust:
+brew trust --cask scdozier/tap/crimsonpath</code></pre>
+            <p class="install-subnote">
+              Or clone and build natively on Apple silicon (requires Xcode Command Line Tools; <code>mac/setup.sh</code> fetches and SHA-256-verifies Blood, builds, and installs to <code>/Applications</code> or <code>~/Applications</code>):
+            </p>
+            <pre role="region" aria-label="Build from source commands" tabindex="0"><code>git clone https://github.com/scdozier/crimsonpath.git
+cd crimsonpath &amp;&amp; bash mac/setup.sh</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p class="footer-brand">CrimsonPath</p>
+      <ul class="footer-links" role="list">
+        <li><a href="https://github.com/scdozier/crimsonpath/blob/main/LICENSE">MIT License</a></li>
+        <li><a href="https://github.com/scdozier/crimsonpath/blob/main/docs/user-guide.md">User Guide</a></li>
+        <li><a href="https://github.com/scdozier/crimsonpath/blob/main/ARCHITECTURE.md">Architecture</a></li>
+        <li><a href="https://github.com/scdozier/crimsonpath/blob/main/SECURITY.md">Security</a></li>
+        <li><a href="https://github.com/scdozier/crimsonpath">GitHub</a></li>
+      </ul>
+    </div>
+  </footer>
+</body>
+</html>

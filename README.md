@@ -7,6 +7,7 @@
 CrimsonPath is a native Mac file manager that helps you organize downloads, edit files, and keep track of your coding projects without leaving the file browser.
 
 <p align="center">
+  <a href="https://scdozier.github.io/crimsonpath/"><b>Website</b></a> &middot;
   <a href="#install"><b>Install</b></a> &middot;
   <a href="docs/user-guide.md">User Guide</a> &middot;
   <a href="#features">Features</a> &middot;
@@ -55,11 +56,11 @@ See the [user guide](docs/user-guide.md) for first-run workflows, permissions, a
 
 - **Tidy Downloads.** See which file types take up the most space, jump to the largest items, and filter by category. Preview where files will go before moving them, and undo the moves if you change your mind.
 - **Edit without switching apps.** Open Markdown, code, and plain text in the built-in editor. Preview Markdown alongside the source, jump between headings, and come back to autosaved drafts.
-- **See your AI coding activity in one place.** The read-only AI Agents dashboard brings local sessions, usage, and project configuration from Augment, Codex, Claude Code, Cursor, Grok, OpenCode, and Gemini into one view.
-- **Save your workspace.** Pin related files and folders together, browse side by side, and save layouts you can reopen. See a repository’s Git status while browsing, or open the current folder in your preferred terminal or editor.
-- **Find space you can reclaim.** Free Up Space shows cleanup candidates such as caches, logs, and old `node_modules` folders. Review what to remove, including unused Docker or OrbStack data.
+- **See your AI coding activity in one place.** The **AI Agents** view surfaces local, read-only coding telemetry—sessions, usage, and detected projects—across Augment, Codex, Claude Code, Cursor, Grok, OpenCode, and Gemini. It never sends prompts or manages remote accounts, and asks confirmation before adding a detected project to your profile or stopping a local server.
+- **Save your workspace.** Pin related files and folders together, browse side by side (`⌘D`), copy or move across panes (`F5` / `F6`), and save layouts (`⌥⌘N`). See a repository’s Git status while browsing, or open the current folder in your preferred terminal (`⌥⇧⌘T`) or editor (`⌥⇧⌘E`).
+- **Find space you can reclaim.** Free Up Space shows cleanup candidates such as caches, logs, and old `node_modules` folders. Review what to remove, including optional cleanup for unused Docker or OrbStack data when a daemon is already running (Volumes are protected and container/image removals are permanent).
 
-Familiar Mac features include List, Icon, Column, and Gallery views, tabs and windows, Quick Look, Spotlight search by name or contents, Finder tags, Get Info (`⌘I`), and a native Liquid Glass toolbar on supported macOS versions.
+Familiar Mac features include **Icons** (`⌘1`), **List** (`⌘2`), **Group by Kind** (`⌘3`), and **Group by Date** (`⌘4`) views, tabs (`⌘T`) and windows (`⌘N`), Quick Look (`Space` or `⌘Y`), Spotlight search by name or contents (`⌘F`), Finder tags, native Get Info (`⌘I`) and the inline **Info** inspector (`⌥⌘I`), and a native Liquid Glass toolbar on supported macOS versions.
 
 ---
 
@@ -123,7 +124,7 @@ See [`mac/PACKAGING.md`](mac/PACKAGING.md) and [`mac/SIGNING.md`](mac/SIGNING.md
 - **Unsigned preview builds.** Local builds and unsigned preview DMGs are ad-hoc signed (`codesign --sign -`) and not notarized until Developer ID secrets are configured in CI (see [`SECURITY.md`](SECURITY.md) and [`mac/SIGNING.md`](mac/SIGNING.md)).
 - **Experimental compiler toolchain.** Pinned to pre-release Blood `0.0.26` (`workspace.blood` + `package.lock`).
 - **Atomic save race window.** Like all POSIX atomic-rename editors, a concurrent external write landing between the pre-publish check and `rename` can still overwrite; see [`SECURITY.md`](SECURITY.md) and [`apps/crimsonpath/safe_save.blood`](apps/crimsonpath/safe_save.blood).
-- **AI Agents dashboard is read-only.** It inspects local tool logs and state directories; it does not send prompts or manage remote agent accounts.
+- **AI Agents telemetry is local and read-only.** It inspects local tool logs and state directories; it never sends prompts or manages remote agent accounts (stopping a detected local server or adding a project to your profile requires explicit action).
 
 ---
 

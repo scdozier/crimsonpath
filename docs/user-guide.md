@@ -1,13 +1,13 @@
 # CrimsonPath user guide
 
-CrimsonPath runs on Apple silicon Macs with macOS 15 or later. See [Install](../README.md#install) for the preview download, checksum verification, and source-build option. You can run it alongside Finder; it does not change the system's default file browser.
+CrimsonPath runs on Apple silicon Macs with macOS 15 or later. See the [CrimsonPath website](https://scdozier.github.io/crimsonpath/) or [Install](../README.md#install) for the preview download, checksum verification, and source-build option. You can run it alongside Finder; it does not change the system's default file browser.
 
 ## Browse and organize
 
-- Open a folder from the sidebar or by double-clicking it in the file list. Use the toolbar's view picker to switch between List, Icon, Column, and Gallery. Select a file and press Space to preview it, or use the toolbar search field to switch between name and contents search.
-- Start with a copy of a small folder when trying file operations. **Move to Trash** moves files out of their current location; **Free Up Space** also offers cleanup actions that should not be treated as reversible. Review destinations and selected items before confirming.
-- To sort Downloads, open **Tidy Downloads**. Review the proposed moves, deselect anything you want to leave in place, then apply the plan. Use Undo to reverse those moves while they are still in the undo history.
-- To edit a Markdown or text file, open **Editor** in the sidebar's **Tools** section and choose the file. Markdown can show source and preview side by side. Save changes to existing files explicitly; new drafts are stored in the profile. If the editor reports that a file changed on disk, keep a copy of your edits before reopening the disk version.
+- Open a folder from the sidebar or by double-clicking it in the file list. Use the toolbar's view picker (or `⌘1`–`⌘4`) to switch between **Icons**, **List**, **Group by Kind**, and **Group by Date**. Select a file and press `Space` (or `⌘Y`) to preview it with Quick Look, `⌥⌘I` for the inline **Info** inspector (`⌘I` for native Get Info), or `⌘F` to switch between filename and indexed contents search.
+- Start with a copy of a small folder when trying file operations. **Move to Trash** moves files out of their current location; **Free Up Space** also offers cleanup actions (including optional Docker/OrbStack container and image cleanup when a daemon is already running) that delete permanently without moving to Trash. Review destinations and selected items before confirming.
+- To sort Downloads, open **Tidy Downloads** (`⌥⌘T`). Review the proposed moves, duplicate warnings, and already-installed DMG notices, deselect anything you want to leave in place, then apply the plan. Press `⌘Z` to undo those moves while they are still in the undo history.
+- To edit a Markdown or text file, open **Editor** in the sidebar's **Tools** section and choose the file. Switch between **Preview**, **Split**, and **Edit** modes, toggle the heading outline, and save changes to existing files explicitly (`⌘S`); new drafts are auto-saved in the profile. If the editor reports that a file changed on disk, keep a copy of your edits before reopening the disk version.
 
 ## Permissions and local data
 

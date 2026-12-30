@@ -21,7 +21,7 @@ Both build paths include the project license and upstream notices under `Crimson
 | --- | --- | --- |
 | `CFBundleExecutable` | `CrimsonPath` | Native Blood `0.0.26` binary built from `apps/crimsonpath` (`crimsonpath.main`). |
 | `CFBundleIdentifier` | `com.scdozier.crimsonpath` | Stable bundle ID for Launch Services, preferences, and Local Network permission. |
-| `CFBundleShortVersionString` | `0.1.0` | Marketing version; also embedded into DMG filename. |
+| `CFBundleShortVersionString` | `0.1.1` | Marketing version; also embedded into DMG filename. |
 | `CFBundleVersion` | `1` | Numeric build number (`CRIMSONPATH_BUILD_NUMBER` overrides per build). |
 | `LSMinimumSystemVersion` | `15.0` | Targets macOS 15+ on Apple silicon (`arm64`); automatically enables Liquid Glass `NSGlassEffectView` / unified toolbar capsules on macOS 26/27. |
 | `NSHighResolutionCapable` | `true` | Retina Metal rendering. |

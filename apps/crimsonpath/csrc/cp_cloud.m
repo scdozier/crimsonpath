@@ -1152,6 +1152,7 @@ static NSData *raster_cgimage_rgba(CGImageRef img, uint32_t max_dim, uint32_t *o
 }
 
 static NSData *render_local_image_thumb(NSURL *url, uint32_t max_dim, uint32_t *out_w, uint32_t *out_h, uint32_t *out_orig_w, uint32_t *out_orig_h) {
+    if (url == nil) return nil;
     NSDictionary *srcOpts = @{ (id)kCGImageSourceShouldCache: @NO };
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, (__bridge CFDictionaryRef)srcOpts);
     if (src == NULL) return nil;
@@ -1227,32 +1228,60 @@ static NSData *render_local_pdf_thumb(NSURL *url, uint32_t max_dim, uint32_t *ou
     return data;
 }
 
+@interface CpQlWaitState : NSObject {
+@public
+    dispatch_semaphore_t sem;
+    _Atomic BOOL abandoned;
+    _Atomic BOOL signaled;
+    NSData *data;
+    uint32_t w;
+    uint32_t h;
+}
+@end
+@implementation CpQlWaitState
+@end
+
 static NSData *render_ql_thumb_sync(NSURL *url, uint32_t max_dim, uint32_t *out_w, uint32_t *out_h) {
     if (@available(macOS 10.15, *)) {
+        if (url == nil || max_dim == 0) return nil;
         QLThumbnailGenerationRequest *req = [[QLThumbnailGenerationRequest alloc]
             initWithFileAtURL:url
                          size:CGSizeMake((CGFloat)max_dim, (CGFloat)max_dim)
                         scale:1.0
           representationTypes:QLThumbnailGenerationRequestRepresentationTypeThumbnail];
+        if (req == nil) return nil;
         req.iconMode = YES;
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        __block NSData *resultData = nil;
-        __block uint32_t rw = 0u, rh = 0u;
+        CpQlWaitState *state = [[CpQlWaitState alloc] init];
+        state->sem = dispatch_semaphore_create(0);
+        atomic_init(&state->abandoned, NO);
+        atomic_init(&state->signaled, NO);
         [[QLThumbnailGenerator sharedGenerator] generateBestRepresentationForRequest:req completionHandler:^(QLThumbnailRepresentation * _Nullable rep, NSError * _Nullable err) {
             (void)err;
-            if (rep != nil && rep.CGImage != NULL) {
-                resultData = raster_cgimage_rgba(rep.CGImage, max_dim, &rw, &rh);
+            @autoreleasepool {
+                NSData *imgData = nil;
+                uint32_t rw = 0u, rh = 0u;
+                if (!atomic_load(&state->abandoned) && rep != nil && rep.CGImage != NULL) {
+                    imgData = raster_cgimage_rgba(rep.CGImage, max_dim, &rw, &rh);
+                }
+                if (atomic_exchange(&state->signaled, YES) == NO) {
+                    if (!atomic_load(&state->abandoned)) {
+                        state->data = imgData;
+                        state->w = rw;
+                        state->h = rh;
+                    }
+                    dispatch_semaphore_signal(state->sem);
+                }
             }
-            dispatch_semaphore_signal(done);
         }];
-        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC))) != 0) {
+        if (dispatch_semaphore_wait(state->sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC))) != 0) {
+            atomic_store(&state->abandoned, YES);
             [[QLThumbnailGenerator sharedGenerator] cancelRequest:req];
             return nil;
         }
-        if (resultData != nil) {
-            if (out_w != NULL) *out_w = rw;
-            if (out_h != NULL) *out_h = rh;
-            return resultData;
+        if (state->data != nil) {
+            if (out_w != NULL) *out_w = state->w;
+            if (out_h != NULL) *out_h = state->h;
+            return state->data;
         }
     }
     return nil;
@@ -1285,9 +1314,13 @@ static BOOL should_render_file_thumbnail(NSString *path) {
     return YES;
 }
 
-static void push_img_item(pthread_mutex_t *mtx, CloudImgItem *ring, int *head, int *tail, uint32_t wakeBit,
+static void push_img_item(pthread_mutex_t *mtx, _Atomic uint64_t *gen_atomic, CloudImgItem *ring, int *head, int *tail, uint32_t wakeBit,
                           uint64_t gen, int32_t status, uint32_t w, uint32_t h, NSString *key, NSData *rgba) {
     pthread_mutex_lock(mtx);
+    if (atomic_load(gen_atomic) != gen) {
+        pthread_mutex_unlock(mtx);
+        return;
+    }
     int next_tail = (*tail + 1) % CLOUD_IMG_RING_CAP;
     if (next_tail == *head) {
         ring[*head].key = nil;
@@ -1327,25 +1360,28 @@ static void purge_img_ring_below_gen(pthread_mutex_t *mtx, CloudImgItem *ring, i
     pthread_mutex_unlock(mtx);
 }
 
-int32_t cp_cloud_thumb_cancel(uint64_t new_gen) {
-    uint64_t prev = atomic_load(&g_thumb_gen);
-    if (new_gen > prev) {
-        atomic_store(&g_thumb_gen, new_gen);
-        purge_img_ring_below_gen(&g_thumb_lock, g_thumb_ring, &g_thumb_head, &g_thumb_tail, new_gen);
+static void advance_img_gen_and_purge(_Atomic uint64_t *gen_atomic, pthread_mutex_t *mtx, CloudImgItem *ring, int *head, int *tail, uint64_t new_gen) {
+    uint64_t prev = atomic_load(gen_atomic);
+    while (new_gen > prev) {
+        if (atomic_compare_exchange_weak(gen_atomic, &prev, new_gen)) {
+            purge_img_ring_below_gen(mtx, ring, head, tail, new_gen);
+            break;
+        }
     }
+}
+
+int32_t cp_cloud_thumb_cancel(uint64_t new_gen) {
+    advance_img_gen_and_purge(&g_thumb_gen, &g_thumb_lock, g_thumb_ring, &g_thumb_head, &g_thumb_tail, new_gen);
     return 1;
 }
 
 int32_t cp_cloud_thumb_request(uint64_t gen, const uint8_t *key_bytes, size_t key_len,
                                    const uint8_t *path_bytes, size_t path_len, uint32_t max_dim) {
     @autoreleasepool {
-        if (!g_cloud_inited) (void)cp_cloud_init();
+        if (!g_cloud_inited && cp_cloud_init() < 0) return 0;
+        if (g_thumb_queue == nil || g_thumb_sem == nil) return 0;
         if (max_dim == 0 || max_dim > 128u) max_dim = 128u;
-        uint64_t prev = atomic_load(&g_thumb_gen);
-        if (gen > prev) {
-            atomic_store(&g_thumb_gen, gen);
-            purge_img_ring_below_gen(&g_thumb_lock, g_thumb_ring, &g_thumb_head, &g_thumb_tail, gen);
-        }
+        advance_img_gen_and_purge(&g_thumb_gen, &g_thumb_lock, g_thumb_ring, &g_thumb_head, &g_thumb_tail, gen);
         if (gen < atomic_load(&g_thumb_gen)) return 0;
 
         NSString *key = [cloud_nsstr(key_bytes, key_len) copy];
@@ -1360,12 +1396,12 @@ int32_t cp_cloud_thumb_request(uint64_t gen, const uint8_t *key_bytes, size_t ke
                     if (atomic_load(&g_thumb_gen) != gen) return;
                     // CRITICAL CLOUD GUARD: never open or thumbnail dataless/cloud-only files!
                     if (!is_path_locally_available(path)) {
-                        push_img_item(&g_thumb_lock, g_thumb_ring, &g_thumb_head, &g_thumb_tail, CLOUD_WAKE_THUMB,
+                        push_img_item(&g_thumb_lock, &g_thumb_gen, g_thumb_ring, &g_thumb_head, &g_thumb_tail, CLOUD_WAKE_THUMB,
                                       gen, 2, 0u, 0u, key, nil);
                         return;
                     }
                     if (!should_render_file_thumbnail(path)) {
-                        push_img_item(&g_thumb_lock, g_thumb_ring, &g_thumb_head, &g_thumb_tail, CLOUD_WAKE_THUMB,
+                        push_img_item(&g_thumb_lock, &g_thumb_gen, g_thumb_ring, &g_thumb_head, &g_thumb_tail, CLOUD_WAKE_THUMB,
                                       gen, -1, 0u, 0u, key, nil);
                         return;
                     }
@@ -1383,10 +1419,10 @@ int32_t cp_cloud_thumb_request(uint64_t gen, const uint8_t *key_bytes, size_t ke
                     }
                     if (atomic_load(&g_thumb_gen) != gen) return;
                     if (rgba != nil && w > 0u && h > 0u) {
-                        push_img_item(&g_thumb_lock, g_thumb_ring, &g_thumb_head, &g_thumb_tail, CLOUD_WAKE_THUMB,
+                        push_img_item(&g_thumb_lock, &g_thumb_gen, g_thumb_ring, &g_thumb_head, &g_thumb_tail, CLOUD_WAKE_THUMB,
                                       gen, 1, w, h, key, rgba);
                     } else {
-                        push_img_item(&g_thumb_lock, g_thumb_ring, &g_thumb_head, &g_thumb_tail, CLOUD_WAKE_THUMB,
+                        push_img_item(&g_thumb_lock, &g_thumb_gen, g_thumb_ring, &g_thumb_head, &g_thumb_tail, CLOUD_WAKE_THUMB,
                                       gen, -1, 0u, 0u, key, nil);
                     }
                 } @finally {
@@ -1468,7 +1504,7 @@ static BOOL is_app_bundle_path(NSString *path) {
 }
 
 static NSData *raster_cgimage_square_rgba(CGImageRef img, uint32_t pixel_size) {
-    if (img == NULL || pixel_size == 0) return nil;
+    if (img == NULL || pixel_size == 0 || pixel_size > 1024u) return nil;
     size_t sw = CGImageGetWidth(img);
     size_t sh = CGImageGetHeight(img);
     if (sw == 0 || sh == 0) return nil;
@@ -1496,6 +1532,7 @@ static NSData *raster_cgimage_square_rgba(CGImageRef img, uint32_t pixel_size) {
 
 static NSData *render_ql_icon_square_rgba(NSString *path, uint32_t pixel_size) {
     if (@available(macOS 10.15, *)) {
+        if (path == nil || path.length == 0 || pixel_size == 0 || pixel_size > 1024u) return nil;
         NSURL *url = [NSURL fileURLWithPath:path];
         if (url == nil) return nil;
         CGFloat pt = fmax(1.0, (CGFloat)pixel_size * 0.5);
@@ -1504,44 +1541,106 @@ static NSData *render_ql_icon_square_rgba(NSString *path, uint32_t pixel_size) {
                          size:CGSizeMake(pt, pt)
                         scale:2.0
           representationTypes:QLThumbnailGenerationRequestRepresentationTypeIcon];
+        if (req == nil) return nil;
         req.iconMode = NO;
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        __block NSData *resultData = nil;
+        CpQlWaitState *state = [[CpQlWaitState alloc] init];
+        state->sem = dispatch_semaphore_create(0);
+        atomic_init(&state->abandoned, NO);
+        atomic_init(&state->signaled, NO);
         [[QLThumbnailGenerator sharedGenerator] generateBestRepresentationForRequest:req
             completionHandler:^(QLThumbnailRepresentation * _Nullable rep, NSError * _Nullable err) {
                 (void)err;
                 @autoreleasepool {
-                    if (rep != nil && rep.CGImage != NULL) {
-                        resultData = raster_cgimage_square_rgba(rep.CGImage, pixel_size);
+                    NSData *imgData = nil;
+                    if (!atomic_load(&state->abandoned) && rep != nil && rep.CGImage != NULL) {
+                        imgData = raster_cgimage_square_rgba(rep.CGImage, pixel_size);
+                    }
+                    if (atomic_exchange(&state->signaled, YES) == NO) {
+                        if (!atomic_load(&state->abandoned)) {
+                            state->data = imgData;
+                        }
+                        dispatch_semaphore_signal(state->sem);
                     }
                 }
-                dispatch_semaphore_signal(done);
             }];
-        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC))) != 0) {
+        if (dispatch_semaphore_wait(state->sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC))) != 0) {
+            atomic_store(&state->abandoned, YES);
             [[QLThumbnailGenerator sharedGenerator] cancelRequest:req];
             return nil;
         }
-        return resultData;
+        return state->data;
     }
     return nil;
 }
 
-static NSData *render_bundle_icns_square_rgba(NSString *path, uint32_t pixel_size) {
-    NSString *resolved = [NSURL fileURLWithPath:path].URLByResolvingSymlinksInPath.path ?: path;
-    NSBundle *bundle = [NSBundle bundleWithPath:resolved];
-    if (bundle == nil) return nil;
-    id iconFileObj = [bundle objectForInfoDictionaryKey:@"CFBundleIconFile"];
-    id iconNameObj = [bundle objectForInfoDictionaryKey:@"CFBundleIconName"];
-    NSString *icnsPath = nil;
-    if ([iconFileObj isKindOfClass:[NSString class]] && ((NSString *)iconFileObj).length > 0) {
-        NSString *iconFile = (NSString *)iconFileObj;
-        icnsPath = [bundle pathForResource:iconFile ofType:nil];
-        if (icnsPath == nil && [[iconFile pathExtension] length] == 0) {
-            icnsPath = [bundle pathForResource:iconFile ofType:@"icns"];
+static NSString *resolve_bundle_icon_path(NSString *resDir, NSString *name, BOOL allowPlain) {
+    if (resDir == nil || name == nil || name.length == 0) return nil;
+    if ([name hasPrefix:@"/"] || [name containsString:@".."]) return nil;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (allowPlain) {
+        NSString *cand = [resDir stringByAppendingPathComponent:name];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:cand isDirectory:&isDir] && !isDir) {
+            return cand;
         }
     }
-    if (icnsPath == nil && [iconNameObj isKindOfClass:[NSString class]] && ((NSString *)iconNameObj).length > 0) {
-        icnsPath = [bundle pathForResource:(NSString *)iconNameObj ofType:@"icns"];
+    if ([[name pathExtension] length] == 0) {
+        NSString *cand = [resDir stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"icns"]];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:cand isDirectory:&isDir] && !isDir) {
+            return cand;
+        }
+    }
+    return nil;
+}
+
+static size_t best_image_source_index(CGImageSourceRef src, uint32_t target_px) {
+    size_t count = CGImageSourceGetCount(src);
+    if (count <= 1u) return 0u;
+    size_t best_ge_idx = SIZE_MAX;
+    uint32_t best_ge_dim = UINT32_MAX;
+    size_t largest_idx = 0u;
+    uint32_t largest_dim = 0u;
+    for (size_t i = 0u; i < count; i++) {
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, i, NULL);
+        if (props == NULL) continue;
+        NSDictionary *d = (__bridge NSDictionary *)props;
+        uint32_t pw = [d[(id)kCGImagePropertyPixelWidth] unsignedIntValue];
+        uint32_t ph = [d[(id)kCGImagePropertyPixelHeight] unsignedIntValue];
+        CFRelease(props);
+        uint32_t dim = (pw > ph) ? pw : ph;
+        if (dim >= target_px && dim < best_ge_dim) {
+            best_ge_dim = dim;
+            best_ge_idx = i;
+        }
+        if (dim > largest_dim) {
+            largest_dim = dim;
+            largest_idx = i;
+        }
+    }
+    return (best_ge_idx != SIZE_MAX) ? best_ge_idx : largest_idx;
+}
+
+static NSData *render_bundle_icns_square_rgba(NSString *path, uint32_t pixel_size) {
+    if (path == nil || path.length == 0 || pixel_size == 0 || pixel_size > 1024u) return nil;
+    NSString *resolved = [NSURL fileURLWithPath:path].URLByResolvingSymlinksInPath.path ?: path;
+    NSString *plistPath = [resolved stringByAppendingPathComponent:@"Contents/Info.plist"];
+    NSString *resDir = [resolved stringByAppendingPathComponent:@"Contents/Resources"];
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+    if (info == nil) {
+        plistPath = [resolved stringByAppendingPathComponent:@"Info.plist"];
+        resDir = resolved;
+        info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+    }
+    if (info == nil) return nil;
+    id iconFileObj = info[@"CFBundleIconFile"];
+    id iconNameObj = info[@"CFBundleIconName"];
+    NSString *icnsPath = nil;
+    if ([iconFileObj isKindOfClass:[NSString class]]) {
+        icnsPath = resolve_bundle_icon_path(resDir, (NSString *)iconFileObj, YES);
+    }
+    if (icnsPath == nil && [iconNameObj isKindOfClass:[NSString class]]) {
+        icnsPath = resolve_bundle_icon_path(resDir, (NSString *)iconNameObj, NO);
     }
     if (icnsPath == nil) return nil;
     NSURL *icnsURL = [NSURL fileURLWithPath:icnsPath];
@@ -1549,6 +1648,7 @@ static NSData *render_bundle_icns_square_rgba(NSString *path, uint32_t pixel_siz
     NSDictionary *srcOpts = @{ (id)kCGImageSourceShouldCache: @NO };
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)icnsURL, (__bridge CFDictionaryRef)srcOpts);
     if (src == NULL) return nil;
+    size_t idx = best_image_source_index(src, pixel_size);
     NSDictionary *thumbOpts = @{
         (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
         (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
@@ -1556,7 +1656,7 @@ static NSData *render_bundle_icns_square_rgba(NSString *path, uint32_t pixel_siz
         (id)kCGImageSourceShouldCache: @NO,
         (id)kCGImageSourceShouldCacheImmediately: @NO,
     };
-    CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)thumbOpts);
+    CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(src, idx, (__bridge CFDictionaryRef)thumbOpts);
     CFRelease(src);
     if (cg == NULL) return nil;
     NSData *data = raster_cgimage_square_rgba(cg, pixel_size);
@@ -1565,42 +1665,51 @@ static NSData *render_bundle_icns_square_rgba(NSString *path, uint32_t pixel_siz
 }
 
 static NSData *render_workspace_icon_square_rgba(NSString *path, uint32_t pixel_size) {
+    if (path == nil || path.length == 0 || pixel_size == 0 || pixel_size > 1024u) return nil;
     pthread_mutex_lock(&g_ws_icon_lock);
     NSData *out = nil;
+    CGContextRef ctx = NULL;
+    BOOL savedGC = NO;
     @autoreleasepool {
-        NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:path];
-        if (icon != nil) {
-            size_t need = (size_t)pixel_size * (size_t)pixel_size * 4u;
-            NSMutableData *data = [NSMutableData dataWithLength:need];
-            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            CGContextRef ctx = (data && cs) ? CGBitmapContextCreate(
-                data.mutableBytes, pixel_size, pixel_size, 8, (size_t)pixel_size * 4u, cs,
-                (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big)
-            ) : NULL;
-            if (cs) CGColorSpaceRelease(cs);
-            if (ctx != NULL) {
-                CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        @try {
+            NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:path];
+            if (icon != nil) {
                 NSRect proposed = NSMakeRect(0.0, 0.0, (CGFloat)pixel_size, (CGFloat)pixel_size);
                 CGImageRef cgImg = [icon CGImageForProposedRect:&proposed context:nil hints:nil];
                 if (cgImg != NULL) {
-                    CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)pixel_size, (CGFloat)pixel_size), cgImg);
+                    out = raster_cgimage_square_rgba(cgImg, pixel_size);
                 } else {
-                    CGContextSaveGState(ctx);
-                    CGContextTranslateCTM(ctx, 0.0, (CGFloat)pixel_size);
-                    CGContextScaleCTM(ctx, 1.0, -1.0);
-                    [NSGraphicsContext saveGraphicsState];
-                    NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
-                    [NSGraphicsContext setCurrentContext:gc];
-                    [icon drawInRect:proposed fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1.0];
-                    [NSGraphicsContext restoreGraphicsState];
-                    CGContextRestoreGState(ctx);
+                    size_t need = (size_t)pixel_size * (size_t)pixel_size * 4u;
+                    NSMutableData *data = [NSMutableData dataWithLength:need];
+                    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                    ctx = (data && cs) ? CGBitmapContextCreate(
+                        data.mutableBytes, pixel_size, pixel_size, 8, (size_t)pixel_size * 4u, cs,
+                        (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big)
+                    ) : NULL;
+                    if (cs) CGColorSpaceRelease(cs);
+                    if (ctx != NULL) {
+                        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+                        CGContextSaveGState(ctx);
+                        CGContextTranslateCTM(ctx, 0.0, (CGFloat)pixel_size);
+                        CGContextScaleCTM(ctx, 1.0, -1.0);
+                        NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
+                        if (gc != nil) {
+                            [NSGraphicsContext saveGraphicsState];
+                            savedGC = YES;
+                            [NSGraphicsContext setCurrentContext:gc];
+                            [icon drawInRect:proposed fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1.0];
+                            out = data;
+                        }
+                        CGContextRestoreGState(ctx);
+                    }
                 }
-                CGContextRelease(ctx);
-                out = data;
             }
+        } @finally {
+            if (savedGC) [NSGraphicsContext restoreGraphicsState];
+            if (ctx != NULL) CGContextRelease(ctx);
+            pthread_mutex_unlock(&g_ws_icon_lock);
         }
     }
-    pthread_mutex_unlock(&g_ws_icon_lock);
     return out;
 }
 
@@ -1609,7 +1718,7 @@ static NSData *render_workspace_icon_square_rgba(NSString *path, uint32_t pixel_
 // icon for most .app bundles; QuickLookThumbnailing's icon pipeline resolves all modern
 // Assets.car / Liquid Glass / .icns bundle icons (including symlinked .app bundles).
 NSData *cp_cloud_render_file_icon_rgba(NSString *path, uint32_t pixel_size) {
-    if (path == nil || path.length == 0 || pixel_size == 0) return nil;
+    if (path == nil || path.length == 0 || pixel_size == 0 || pixel_size > 1024u) return nil;
     if (is_app_bundle_path(path)) {
         NSData *qlData = render_ql_icon_square_rgba(path, pixel_size);
         if (qlData != nil) return qlData;
@@ -1620,24 +1729,17 @@ NSData *cp_cloud_render_file_icon_rgba(NSString *path, uint32_t pixel_size) {
 }
 
 int32_t cp_cloud_icon_cancel(uint64_t new_gen) {
-    uint64_t prev = atomic_load(&g_icon_gen);
-    if (new_gen > prev) {
-        atomic_store(&g_icon_gen, new_gen);
-        purge_img_ring_below_gen(&g_icon_lock, g_icon_ring, &g_icon_head, &g_icon_tail, new_gen);
-    }
+    advance_img_gen_and_purge(&g_icon_gen, &g_icon_lock, g_icon_ring, &g_icon_head, &g_icon_tail, new_gen);
     return 1;
 }
 
 int32_t cp_cloud_icon_request(uint64_t gen, const uint8_t *key_bytes, size_t key_len,
                                   const uint8_t *path_bytes, size_t path_len, uint32_t pixel_size) {
     @autoreleasepool {
-        if (!g_cloud_inited) (void)cp_cloud_init();
+        if (!g_cloud_inited && cp_cloud_init() < 0) return 0;
+        if (g_icon_queue == nil || g_icon_sem == nil) return 0;
         if (pixel_size == 0 || pixel_size > 64u) pixel_size = 64u;
-        uint64_t prev = atomic_load(&g_icon_gen);
-        if (gen > prev) {
-            atomic_store(&g_icon_gen, gen);
-            purge_img_ring_below_gen(&g_icon_lock, g_icon_ring, &g_icon_head, &g_icon_tail, gen);
-        }
+        advance_img_gen_and_purge(&g_icon_gen, &g_icon_lock, g_icon_ring, &g_icon_head, &g_icon_tail, gen);
         if (gen < atomic_load(&g_icon_gen)) return 0;
 
         NSString *key = [cloud_nsstr(key_bytes, key_len) copy];
@@ -1653,18 +1755,18 @@ int32_t cp_cloud_icon_request(uint64_t gen, const uint8_t *key_bytes, size_t key
                 heldSem = YES;
                 if (atomic_load(&g_icon_gen) != gen) return;
                 if (!is_path_locally_available(path)) {
-                    push_img_item(&g_icon_lock, g_icon_ring, &g_icon_head, &g_icon_tail, CLOUD_WAKE_ICON,
+                    push_img_item(&g_icon_lock, &g_icon_gen, g_icon_ring, &g_icon_head, &g_icon_tail, CLOUD_WAKE_ICON,
                                   gen, 2, 0u, 0u, key, nil);
                     return;
                 }
                 NSData *data = cp_cloud_render_file_icon_rgba(path, pixel_size);
                 if (atomic_load(&g_icon_gen) != gen) return;
                 if (data == nil) {
-                    push_img_item(&g_icon_lock, g_icon_ring, &g_icon_head, &g_icon_tail, CLOUD_WAKE_ICON,
+                    push_img_item(&g_icon_lock, &g_icon_gen, g_icon_ring, &g_icon_head, &g_icon_tail, CLOUD_WAKE_ICON,
                                   gen, -1, 0u, 0u, key, nil);
                     return;
                 }
-                push_img_item(&g_icon_lock, g_icon_ring, &g_icon_head, &g_icon_tail, CLOUD_WAKE_ICON,
+                push_img_item(&g_icon_lock, &g_icon_gen, g_icon_ring, &g_icon_head, &g_icon_tail, CLOUD_WAKE_ICON,
                               gen, 1, pixel_size, pixel_size, key, data);
             } @finally {
                 atomic_fetch_sub(&g_icon_pending, 1u);

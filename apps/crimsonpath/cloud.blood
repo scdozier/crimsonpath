@@ -448,7 +448,8 @@ pub fn cloud_upload_image_bounded(
     }
     // Guarantee free slot well below Metal's MAX_IMAGES = 256 and within MemoryCacheState budget
     // (reserve 1 slot so inserting this image never lands at max_entries + 1).
-    if s.image_ids.len() >= MEM_IMAGE_MAX_ENTRIES_NORMAL {
+    let (max_bytes, max_entries) = mem_image_budget(s.mem_cache.pressure_level)
+    if s.image_ids.len() >= max_entries || s.mem_cache.total_bytes >= max_bytes {
         let _ = mem_trim_image_cache_to(mut s, mut sh, false, 1u64)
     }
     if s.image_ids.len() >= CLOUD_MAX_GPU_IMAGES {
@@ -505,6 +506,20 @@ pub fn cloud_trim_status_map_to_live(mut s: AppState) {
     for pi in 0u64..active_pane_count(s) {
         for ent in s.panes[pi].entries {
             live.insert(ent.path.clone())
+        }
+    }
+    if s.win_mgr.initialized {
+        for w in s.win_mgr.windows {
+            if w.id == s.win_mgr.active_win { continue }
+            if w.active_tab_idx < w.tabs.len() {
+                let tab = w.tabs[w.active_tab_idx]
+                let cnt = std.num.min(cp.core.LayoutKind.pane_count(tab.layout_kind), tab.panes.len())
+                for pi in 0u64..cnt {
+                    for ent in tab.panes[pi].entries {
+                        live.insert(ent.path.clone())
+                    }
+                }
+            }
         }
     }
     let next: Map<str, CloudItemState> = Map.new()
@@ -1469,17 +1484,19 @@ pub fn cloud_draw_entry_art(s: AppState, ent: cp.core.FsEntry, w: f32, h: f32, c
             transition: .Snap,
         })
         let (iw, ih) = s.image_dims.lookup(thumb) ?? (1u32, 1u32)
-        let scale = std.num.min(w / std.num.max(1u32, iw).to_f32(), h / std.num.max(1u32, ih).to_f32())
+        let safe_w = std.num.max(1u32, iw).to_f32()
+        let safe_h = std.num.max(1u32, ih).to_f32()
+        let scale = std.num.min(w / safe_w, h / safe_h)
         if compact {
-            let draw_w = std.num.clamp(iw.to_f32() * scale, 2.0, w)
-            let draw_h = std.num.clamp(ih.to_f32() * scale, 2.0, h)
+            let draw_w = std.num.clamp(safe_w * scale, std.num.min(2.0, w), w)
+            let draw_h = std.num.clamp(safe_h * scale, std.num.min(2.0, h), h)
             v.row("thumb_slot", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), align: .Center, justify: .Center }) { mut v =>
                 v.image_styled("thumbnail", ui.Size { w: draw_w, h: draw_h }, image, style)
             }
         } else {
             let frame = v.style(ui.Style { border: .Some(th.field_border), border_w: 1.0, radius: 8.0 })
-            v.row("thumb_card", ui.Box { style: frame, w: ui.Sizing.fixed(iw.to_f32() * scale + 2.0), h: ui.Sizing.fixed(ih.to_f32() * scale + 2.0), align: .Center, justify: .Center, pad: ui.Insets.all(1.0) }) { mut v =>
-                v.image_styled("thumbnail", ui.Size { w: iw.to_f32() * scale, h: ih.to_f32() * scale }, image, style)
+            v.row("thumb_card", ui.Box { style: frame, w: ui.Sizing.fixed(safe_w * scale + 2.0), h: ui.Sizing.fixed(safe_h * scale + 2.0), align: .Center, justify: .Center, pad: ui.Insets.all(1.0) }) { mut v =>
+                v.image_styled("thumbnail", ui.Size { w: safe_w * scale, h: safe_h * scale }, image, style)
             }
         }
         return

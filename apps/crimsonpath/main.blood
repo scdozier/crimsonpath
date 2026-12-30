@@ -975,6 +975,20 @@ priv fn run_desktop_runner(
             if !keep_going {
                 break
             }
+            if state.mem_cache.needs_scene_trim {
+                state.mem_cache.needs_scene_trim = false
+                for si in 0u64..r.open_count() {
+                    if r.slot_id(si) == state.win_mgr.active_win {
+                        let leased = r.take_slot(si)
+                        if move leased is .Some(lw) {
+                            lw.session.scene.trim()
+                            r.restore_slot(si, move lw)
+                        }
+                        break
+                    }
+                }
+                let _ = CpMacOs.malloc_trim()
+            }
             for wi in 0u64..state.win_mgr.windows.len() {
                 if state.win_mgr.windows[wi].cg_wid <= 0 {
                     let h = r.window_handle(state.win_mgr.windows[wi].id)

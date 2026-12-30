@@ -1,6 +1,6 @@
 namespace crimsonpath
 
-pub const CLOUD_MAX_GPU_IMAGES: u64 = 144u64
+pub const CLOUD_MAX_GPU_IMAGES: u64 = 192u64
 pub const CLOUD_DIR_CACHE_MAX: u64 = 24u64
 pub const CLOUD_STATUS_MAP_MAX: u64 = 4096u64
 pub const INSPECTOR_MIN_W: f32 = 216.0
@@ -216,8 +216,10 @@ pub struct CloudRuntime {
     pub pending_meta_start: Option<u64> = .None
 
     pub thumb_gen: u64 = 0u64
+    pub thumb_gen_synced: u64 = 0u64
     pub thumbs_requested: Set<str> = Set.new()
     pub icon_gen: u64 = 0u64
+    pub icon_gen_synced: u64 = 0u64
     pub icons_requested: Set<str> = Set.new()
 
     pub inspector_gen: u64 = 0u64
@@ -424,9 +426,30 @@ pub fn cloud_upload_image_bounded(
             sh.release_image(old_id)
         }
     }
+    // Once a thumbnail is ready, immediately release any superseded per-file custom icon for the same path.
+    if key.starts_with("thumb:") && key.len() > 6u64 {
+        let p_view: view str = key[6u64..]
+        let ckey = "cicon:${p_view}"
+        let _ = s.cloud.icons_requested.remove(ckey.clone())
+        if s.image_ids.remove(ckey.clone()) is .Some(cid) {
+            if cid != ui.ImageId.none() {
+                sh.release_image(cid)
+            }
+            let _ = s.image_dims.remove(ckey.clone())
+            let _ = s.mem_cache.lru_order.remove(ckey.clone())
+            if s.mem_cache.entry_bytes.remove(ckey) is .Some(cb) {
+                if s.mem_cache.total_bytes >= cb {
+                    s.mem_cache.total_bytes -= cb
+                } else {
+                    s.mem_cache.total_bytes = 0u64
+                }
+            }
+        }
+    }
     // Guarantee free slot well below Metal's MAX_IMAGES = 256 and within MemoryCacheState budget
+    // (reserve 1 slot so inserting this image never lands at max_entries + 1).
     if s.image_ids.len() >= MEM_IMAGE_MAX_ENTRIES_NORMAL {
-        let _ = mem_trim_image_cache(mut s, mut sh, false)
+        let _ = mem_trim_image_cache_to(mut s, mut sh, false, 1u64)
     }
     if s.image_ids.len() >= CLOUD_MAX_GPU_IMAGES {
         cloud_evict_gpu_images_to(mut s, mut sh, CLOUD_MAX_GPU_IMAGES - 16u64)
@@ -474,13 +497,13 @@ pub fn cloud_invalidate_all_custom_icons(mut s: AppState, mut sh: ui.Window) nee
     s.cloud.icons_requested.clear()
 }
 
-pub fn cloud_trim_status_map_if_needed(mut s: AppState) {
-    if s.cloud.status_map.len() <= CLOUD_STATUS_MAP_MAX {
+pub fn cloud_trim_status_map_to_live(mut s: AppState) {
+    if s.cloud.status_map.is_empty() {
         return
     }
     let live: Set<str> = Set.new()
-    for p in s.panes {
-        for ent in p.entries {
+    for pi in 0u64..active_pane_count(s) {
+        for ent in s.panes[pi].entries {
             live.insert(ent.path.clone())
         }
     }
@@ -493,6 +516,13 @@ pub fn cloud_trim_status_map_if_needed(mut s: AppState) {
         }
     }
     s.cloud.status_map = next
+}
+
+pub fn cloud_trim_status_map_if_needed(mut s: AppState) {
+    if s.cloud.status_map.len() <= CLOUD_STATUS_MAP_MAX {
+        return
+    }
+    cloud_trim_status_map_to_live(mut s)
 }
 
 // ---------- Request Scheduling (called from sync_pane / update, no CpCloud needed) ----------
@@ -869,14 +899,20 @@ pub fn cloud_thumbnail_eligible(ent: cp.core.FsEntry, cs: CloudItemState) -> boo
     )
 }
 
-priv fn queue_visible_async_thumbs_and_icons(mut s: AppState, pane_idx: u64, mut icon_budget: u64, mut thumb_budget: u64) needs { CpCloud } {
-    if pane_idx >= s.panes.len() { return }
+priv fn queue_visible_async_thumbs_and_icons(
+    mut s: AppState,
+    pane_idx: u64,
+    mut icon_budget: u64,
+    mut thumb_budget: u64,
+    mut live_headroom: u64,
+) needs { CpCloud } {
+    if pane_idx >= active_pane_count(s) || live_headroom == 0u64 { return }
     let total = s.panes[pane_idx].entries.len()
     if total == 0u64 { return }
     let is_list = s.panes[pane_idx].view_mode == .List
     let vis = browser_pane_visible_indices(s, pane_idx)
     for ei in vis {
-        if icon_budget == 0u64 && thumb_budget == 0u64 { break }
+        if live_headroom == 0u64 || (icon_budget == 0u64 && thumb_budget == 0u64) { break }
         if ei >= total { continue }
         let ent = s.panes[pane_idx].entries[ei]
         let cs = cloud_state_for(s, ent.path)
@@ -888,8 +924,10 @@ priv fn queue_visible_async_thumbs_and_icons(mut s: AppState, pane_idx: u64, mut
         } else {
             cloud_thumbnail_eligible(ent, cs)
         }
-        let has_drawn_thumb = allow_thumb && s.image_ids.contains_str(tkey)
-        if icon_budget > 0u64 && !has_drawn_thumb {
+        // Only fetch per-file custom icons when no thumbnail is expected (or after a thumbnail fails).
+        // Thumbnailable files already render an instant UTType icon via the GPU icon atlas until their thumbnail lands.
+        let want_icon = !allow_thumb || s.image_failed.contains_str(tkey)
+        if icon_budget > 0u64 && live_headroom > 0u64 && want_icon {
             let ikey = "cicon:${ent.path}"
             if !s.image_ids.contains_str(ikey) && !s.image_failed.contains_str(ikey) && !s.cloud.icons_requested.contains(ikey) {
                 let kb = std.bytes.of_str(ikey)
@@ -897,13 +935,14 @@ priv fn queue_visible_async_thumbs_and_icons(mut s: AppState, pane_idx: u64, mut
                 if CpCloud.icon_request(s.cloud.icon_gen, kb.view_of(), pb.view_of(), MEM_ICON_MAX_DIM) > 0 {
                     s.cloud.icons_requested.insert(ikey)
                     icon_budget -= 1u64
+                    live_headroom -= 1u64
                 } else {
                     icon_budget = 0u64
                 }
             }
         }
 
-        if thumb_budget > 0u64 && allow_thumb
+        if thumb_budget > 0u64 && live_headroom > 0u64 && allow_thumb
             && !s.image_ids.contains_str(tkey) && !s.image_failed.contains_str(tkey) && !s.cloud.thumbs_requested.contains(tkey)
         {
             let kb = std.bytes.of_str(tkey)
@@ -911,6 +950,7 @@ priv fn queue_visible_async_thumbs_and_icons(mut s: AppState, pane_idx: u64, mut
             if CpCloud.thumb_request(s.cloud.thumb_gen, kb.view_of(), pb.view_of(), MEM_THUMB_MAX_DIM) > 0 {
                 s.cloud.thumbs_requested.insert(tkey)
                 thumb_budget -= 1u64
+                live_headroom -= 1u64
             } else {
                 thumb_budget = 0u64
             }
@@ -1183,20 +1223,17 @@ pub fn flush_cloud_runtime(
         visual = true
     }
 
-    // 7. Share a frame budget across panes, with the active pane first.
-    if s.active_tab == .Folder {
-        let icon_budget: u64 = 12u64
-        let thumb_budget: u64 = 12u64
-        let active = s.active_pane_idx
-        queue_visible_async_thumbs_and_icons(mut s, active, mut icon_budget, mut thumb_budget)
-        for pi in 0u64..s.panes.len() {
-            if pi != s.active_pane_idx {
-                queue_visible_async_thumbs_and_icons(mut s, pi, mut icon_budget, mut thumb_budget)
-            }
-        }
+    // 7. Sync native cancellation generations before polling/queuing so stale-gen ring items are purged immediately.
+    if s.cloud.thumb_gen != s.cloud.thumb_gen_synced {
+        s.cloud.thumb_gen_synced = s.cloud.thumb_gen
+        let _ = CpCloud.thumb_cancel(s.cloud.thumb_gen)
+    }
+    if s.cloud.icon_gen != s.cloud.icon_gen_synced {
+        s.cloud.icon_gen_synced = s.cloud.icon_gen
+        let _ = CpCloud.icon_cancel(s.cloud.icon_gen)
     }
 
-    // 8. Poll ready async thumbnails (up to 16 per frame to avoid multi-frame Metal churn)
+    // 8. Poll ready async thumbnails first (up to 16 per frame) to free ring slots before queuing new work.
     let kbuf = std.Vec.zeroed_u8(4096u64)
     let tbuf = std.Vec.zeroed_u8(MEM_THUMB_MAX_DIM.to_u64() * MEM_THUMB_MAX_DIM.to_u64() * 4u64)
     for _ in 0u64..16u64 {
@@ -1220,7 +1257,7 @@ pub fn flush_cloud_runtime(
         }
     }
 
-    // 9. Poll ready async file-specific custom icons (up to 16 per frame)
+    // 9. Poll ready async file-specific custom icons (up to 16 per frame) before queuing new work.
     let ibuf = std.Vec.zeroed_u8(MEM_ICON_MAX_DIM.to_u64() * MEM_ICON_MAX_DIM.to_u64() * 4u64)
     for _ in 0u64..16u64 {
         let out_gen: u64 = 0u64
@@ -1239,6 +1276,26 @@ pub fn flush_cloud_runtime(
             }
         } else {
             s.image_failed.insert(key, true)
+        }
+    }
+
+    // 9b. Share a frame budget across visible panes only, with the active pane first,
+    // bounded by live cache headroom so we never evict-and-reload live visible images.
+    if s.active_tab == .Folder {
+        let live_headroom = mem_live_image_headroom(s)
+        if live_headroom > 0u64 {
+            let icon_budget: u64 = 12u64
+            let thumb_budget: u64 = 12u64
+            let visible_panes = active_pane_count(s)
+            let active = s.active_pane_idx
+            if active < visible_panes {
+                queue_visible_async_thumbs_and_icons(mut s, active, mut icon_budget, mut thumb_budget, mut live_headroom)
+            }
+            for pi in 0u64..visible_panes {
+                if pi != s.active_pane_idx {
+                    queue_visible_async_thumbs_and_icons(mut s, pi, mut icon_budget, mut thumb_budget, mut live_headroom)
+                }
+            }
         }
     }
 
@@ -1409,12 +1466,15 @@ pub fn cloud_draw_entry_art(s: AppState, ent: cp.core.FsEntry, w: f32, h: f32, c
             border_w: if compact { 0.0 } else { 1.0 },
             radius: if compact { 1.5 } else { 8.0 },
             clip_children: true,
+            transition: .Snap,
         })
         let (iw, ih) = s.image_dims.lookup(thumb) ?? (1u32, 1u32)
         let scale = std.num.min(w / std.num.max(1u32, iw).to_f32(), h / std.num.max(1u32, ih).to_f32())
         if compact {
+            let draw_w = std.num.clamp(iw.to_f32() * scale, 2.0, w)
+            let draw_h = std.num.clamp(ih.to_f32() * scale, 2.0, h)
             v.row("thumb_slot", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), align: .Center, justify: .Center }) { mut v =>
-                v.image_styled("thumbnail", ui.Size { w: iw.to_f32() * scale, h: ih.to_f32() * scale }, image, style)
+                v.image_styled("thumbnail", ui.Size { w: draw_w, h: draw_h }, image, style)
             }
         } else {
             let frame = v.style(ui.Style { border: .Some(th.field_border), border_w: 1.0, radius: 8.0 })

@@ -136,7 +136,7 @@ test "render overlays confirmations and qa dispatch" {
 
         let ping = handle_qa_line(mut s, mut cmds, "{\"cmd\":\"ping\"}")
         assert ping.contains("crimsonpath")
-        assert ping.contains("\"version\":\"0.1.0\"")
+        assert ping.contains("\"version\":\"0.1.1\"")
         let st = handle_qa_line(mut s, mut cmds, "{\"cmd\":\"state\"}")
         assert st.contains("\"ok\":true")
     }
@@ -735,5 +735,93 @@ test "consecutive right-click switches between file, empty folder space, and sid
         ctx_send_host(mut s, mut sess, ui.engine.EV_UP, 0u32, ex, ey)
         ctx_step(mut s, mut sess)
         assert !s.ctx_menu_open && !s.import_state.folder_menu_open
+    }
+}
+
+priv fn rgba_diff_pixels(a: [u8], b: [u8]) -> u64 {
+    let n = std.num.min(a.len(), b.len()) / 4u64
+    let diff: u64 = 0u64
+    for i in 0u64..n {
+        let o = i * 4u64
+        let dr = if a[o] > b[o] { a[o] - b[o] } else { b[o] - a[o] }
+        let dg = if a[o + 1u64] > b[o + 1u64] { a[o + 1u64] - b[o + 1u64] } else { b[o + 1u64] - a[o + 1u64] }
+        let db = if a[o + 2u64] > b[o + 2u64] { a[o + 2u64] - b[o + 2u64] } else { b[o + 2u64] - a[o + 2u64] }
+        let da = if a[o + 3u64] > b[o + 3u64] { a[o + 3u64] - b[o + 3u64] } else { b[o + 3u64] - a[o + 3u64] }
+        if dr > 8u8 || dg > 8u8 || db > 8u8 || da > 8u8 {
+            diff += 1u64
+        }
+    }
+    diff
+}
+
+test "app bundle icons resolve distinct artwork via sync file_icon and async cloud icon worker" {
+    provide { std.sys.Host, CpMacOs, CpCloud } {
+        let p_mail = "/System/Applications/Mail.app"
+        let p_prev = "/System/Applications/Preview.app"
+        let p_free = "/System/Applications/Freeform.app"
+        if !dir_exists(p_mail) || !dir_exists(p_prev) || !dir_exists(p_free) {
+            return
+        }
+
+        // 1. Synchronous CpMacOs.file_icon must resolve distinct icons (not identical generic app icons).
+        let sz: u64 = 64u64 * 64u64 * 4u64
+        let mail_rgba = std.Vec.zeroed_u8(sz)
+        let prev_rgba = std.Vec.zeroed_u8(sz)
+        let w1: u32 = 0u32
+        let h1: u32 = 0u32
+        let w2: u32 = 0u32
+        let h2: u32 = 0u32
+        let mb = std.bytes.of_str(p_mail)
+        let pb = std.bytes.of_str(p_prev)
+        assert CpMacOs.file_icon(mb.view_of(), 64u32, mut mail_rgba.view_of_mut(), mut w1, mut h1) == sz.to_i32()
+        assert CpMacOs.file_icon(pb.view_of(), 64u32, mut prev_rgba.view_of_mut(), mut w2, mut h2) == sz.to_i32()
+        assert w1 == 64u32 && h1 == 64u32 && w2 == 64u32 && h2 == 64u32
+        assert rgba_diff_pixels(mail_rgba.view_of(), prev_rgba.view_of()) > 600u64
+
+        // 2. Async CpCloud.icon_request / icon_poll (drives List & Grid views) must resolve distinct icons.
+        let _ = CpCloud.init()
+        let gen: u64 = 9001u64
+        let _ = CpCloud.icon_cancel(gen)
+        let targets: Vec<str> = [p_mail.clone(), p_prev.clone(), p_free.clone()]
+        if dir_exists("/Applications/Safari.app") {
+            targets.push("/Applications/Safari.app")
+        }
+        for tp in targets {
+            let kb = std.bytes.of_str("cicon:${tp}")
+            let tpb = std.bytes.of_str(tp)
+            assert CpCloud.icon_request(gen, kb.view_of(), tpb.view_of(), 64u32) == 1
+        }
+
+        let got: Map<str, Vec<u8>> = Map.new()
+        let kbuf = std.Vec.zeroed_u8(1024u64)
+        let ibuf = std.Vec.zeroed_u8(sz)
+        let tries: u64 = 0u64
+        while got.len() < targets.len() && tries < 400u64 {
+            let og: u64 = 0u64
+            let ost: i32 = 0
+            let klen: u32 = 0u32
+            let rw: u32 = 0u32
+            let rh: u32 = 0u32
+            let rc = CpCloud.icon_poll(mut og, mut ost, mut kbuf.view_of_mut(), mut klen, mut ibuf.view_of_mut(), mut rw, mut rh)
+            if rc == 0 {
+                std.sys.Clock.sleep(std.time.millis(10))
+                tries += 1u64
+                continue
+            }
+            if og == gen && ost == 1 && rc == sz.to_i32() && rw == 64u32 && rh == 64u32 && klen > 0u32 {
+                let k = std.text.from_utf8_lossy(kbuf.view_of()[..klen.to_u64()])
+                got.insert(k, ibuf.clone())
+            }
+        }
+        assert got.len() == targets.len()
+        let .Some(a_mail) = got.lookup("cicon:${p_mail}") else { assert false; return }
+        let .Some(a_prev) = got.lookup("cicon:${p_prev}") else { assert false; return }
+        let .Some(a_free) = got.lookup("cicon:${p_free}") else { assert false; return }
+        assert rgba_diff_pixels(a_mail.view_of(), a_prev.view_of()) > 600u64
+        assert rgba_diff_pixels(a_mail.view_of(), a_free.view_of()) > 600u64
+        assert rgba_diff_pixels(a_prev.view_of(), a_free.view_of()) > 600u64
+        if got.lookup("cicon:/Applications/Safari.app") is .Some(a_saf) {
+            assert rgba_diff_pixels(a_saf.view_of(), a_mail.view_of()) > 600u64
+        }
     }
 }

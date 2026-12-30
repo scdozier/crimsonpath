@@ -70,7 +70,7 @@ priv fn draw_file_pane(s: AppState, idx: u64, width: f32, mut v: ui.View<AppMsg>
     let .Some(pane) = s.panes.get_view(idx) else { return }
     let th = s.theme
     let focused = idx == s.active_pane_idx
-    let multi_pane = s.panes.len() > 1u64
+    let multi_pane = cp.core.LayoutKind.pane_count(s.layout_kind) > 1u64 && s.panes.len() > 1u64
     let border = if multi_pane {
         v.style(ui.Style { bg: .Some(th.canvas_bg), border_w: 1.0,
             border: .Some(if focused { th.accent } else { chrome_soft_divider(th) }), radius: 8.0, clip_children: true })

@@ -160,7 +160,7 @@ static void enqueue_ipc_path(NSString *path) {
     NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
     NSString *shortVer = [info[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]]
         ? info[@"CFBundleShortVersionString"] : @"";
-    if (shortVer.length == 0) shortVer = @"0.1.0";
+    if (shortVer.length == 0) shortVer = @"0.1.1";
     NSString *buildVer = [info[@"CFBundleVersion"] isKindOfClass:[NSString class]]
         ? info[@"CFBundleVersion"] : @"";
     if (buildVer.length == 0) buildVer = @"1";
@@ -1807,6 +1807,8 @@ int32_t cp_macos_sort_order(
     }
 }
 
+extern NSData *cp_cloud_render_file_icon_rgba(NSString *path, uint32_t pixel_size);
+
 int32_t cp_macos_file_icon(
     const uint8_t *path_bytes,
     size_t         path_len,
@@ -1828,48 +1830,11 @@ int32_t cp_macos_file_icon(
         if (path == nil || [path length] == 0) {
             return -1;
         }
-        NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:path];
-        if (icon == nil) {
+        NSData *rgba = cp_cloud_render_file_icon_rgba(path, pixel_size);
+        if (rgba == nil || rgba.length < need) {
             return -3;
         }
-        memset(out_rgba, 0, need);
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        if (cs == NULL) {
-            return -4;
-        }
-        CGContextRef ctx = CGBitmapContextCreate(
-            out_rgba,
-            pixel_size,
-            pixel_size,
-            8,
-            (size_t)pixel_size * 4u,
-            cs,
-            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
-        );
-        CGColorSpaceRelease(cs);
-        if (ctx == NULL) {
-            return -5;
-        }
-        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-        NSRect proposed = NSMakeRect(0.0, 0.0, (CGFloat)pixel_size, (CGFloat)pixel_size);
-        CGImageRef cgImg = [icon CGImageForProposedRect:&proposed context:nil hints:nil];
-        if (cgImg != NULL) {
-            CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)pixel_size, (CGFloat)pixel_size), cgImg);
-        } else {
-            CGContextSaveGState(ctx);
-            CGContextTranslateCTM(ctx, 0.0, (CGFloat)pixel_size);
-            CGContextScaleCTM(ctx, 1.0, -1.0);
-            [NSGraphicsContext saveGraphicsState];
-            NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
-            [NSGraphicsContext setCurrentContext:gc];
-            [icon drawInRect:proposed
-                    fromRect:NSZeroRect
-                   operation:NSCompositingOperationCopy
-                    fraction:1.0];
-            [NSGraphicsContext restoreGraphicsState];
-            CGContextRestoreGState(ctx);
-        }
-        CGContextRelease(ctx);
+        memcpy(out_rgba, rgba.bytes, need);
         *out_w = pixel_size;
         *out_h = pixel_size;
         return (int32_t)need;

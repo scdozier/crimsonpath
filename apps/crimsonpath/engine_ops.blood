@@ -754,8 +754,34 @@ priv fn ensure_panes_for_layout(mut s: AppState, kind: cp.core.LayoutKind) needs
         next_id += 1u64
         sync_pane(mut s, s.panes.len() - 1u64)
     }
+    let shrunk = false
+    if s.panes.len() > want {
+        shrunk = true
+        while s.panes.len() > want {
+            if (try s.panes.pop()) is .Err(_) { break }
+        }
+        if s.cloud.list_pane_idx >= want {
+            s.cloud.list_gen += 1u64
+            s.cloud.list_inflight_gen = 0u64
+            s.cloud.list_accum.clear()
+            s.cloud.pending_list_start = .None
+        }
+        if s.cloud.meta_pane_idx >= want {
+            s.cloud.meta_gen += 1u64
+            s.cloud.meta_inflight_gen = 0u64
+            s.cloud.meta_paths.clear()
+            s.cloud.pending_meta_start = .None
+        }
+        s.cloud.thumb_gen += 1u64
+        s.cloud.icon_gen += 1u64
+        s.cloud.thumbs_requested.clear()
+        s.cloud.icons_requested.clear()
+    }
     if s.active_pane_idx >= want {
         s.active_pane_idx = want - 1u64
+    }
+    if shrunk {
+        mem_on_layout_shrink(mut s)
     }
 }
 

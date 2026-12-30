@@ -1,7 +1,7 @@
 namespace crimsonpath
 
-pub const MEM_IMAGE_MAX_BYTES_NORMAL: u64 = 6u64 * 1024u64 * 1024u64
-pub const MEM_IMAGE_MAX_ENTRIES_NORMAL: u64 = 96u64
+pub const MEM_IMAGE_MAX_BYTES_NORMAL: u64 = 10u64 * 1024u64 * 1024u64
+pub const MEM_IMAGE_MAX_ENTRIES_NORMAL: u64 = 160u64
 pub const MEM_IMAGE_MAX_BYTES_WARN: u64 = 2u64 * 1024u64 * 1024u64
 pub const MEM_IMAGE_MAX_ENTRIES_WARN: u64 = 32u64
 pub const MEM_IMAGE_MAX_BYTES_CRIT: u64 = 512u64 * 1024u64
@@ -19,7 +19,13 @@ pub struct MemoryCacheState {
     pub total_bytes: u64 = 0u64
     pub needs_trim: bool = false
     pub needs_malloc_trim: bool = false
+    pub needs_scene_trim: bool = false
+    pub needs_native_trim: bool = false
     pub pressure_level: i32 = 0
+}
+
+pub fn active_pane_count(s: AppState) -> u64 {
+    std.num.min(cp.core.LayoutKind.pane_count(s.layout_kind), s.panes.len())
 }
 
 pub fn mem_image_budget(pressure: i32) -> (u64, u64) {
@@ -111,23 +117,39 @@ priv fn has_pending_image_key(s: AppState, key: str) -> bool {
 
 pub fn mem_collect_live_image_keys(s: AppState) -> Map<str, bool> {
     let live: Map<str, bool> = Map.new()
-    for pi in 0u64..s.panes.len() {
+    let visible_panes = active_pane_count(s)
+    for pi in 0u64..visible_panes {
         let p = s.panes[pi]
         let n = p.entries.len()
         if n == 0u64 { continue }
+        let is_list = p.view_mode == .List
         let vis = browser_pane_visible_indices(s, pi)
         for ei in vis {
             if ei >= n { continue }
             let ent = p.entries[ei]
-            live.insert("thumb:${ent.path}", true)
-            live.insert("icon:${ent.path}", true)
-            live.insert("cicon:${ent.path}", true)
+            let tkey = "thumb:${ent.path}"
+            let cs = cloud_state_for(s, ent.path)
+            let thumb_eligible = if is_list {
+                cloud_list_thumbnail_eligible(ent, cs)
+            } else {
+                cloud_thumbnail_eligible(ent, cs)
+            }
+            let has_thumb = thumb_eligible && s.image_ids.contains_str(tkey)
+            live.insert(tkey, true)
+            if !has_thumb {
+                live.insert("icon:${ent.path}", true)
+                live.insert("cicon:${ent.path}", true)
+            }
             live.insert(entry_icon_cache_key(ent), true)
         }
         for sel in p.selected_paths {
-            live.insert("thumb:${sel}", true)
-            live.insert("icon:${sel}", true)
-            live.insert("cicon:${sel}", true)
+            let tkey = "thumb:${sel}"
+            let has_thumb = s.image_ids.contains_str(tkey)
+            live.insert(tkey, true)
+            if !has_thumb {
+                live.insert("icon:${sel}", true)
+                live.insert("cicon:${sel}", true)
+            }
         }
     }
     // Keep visible thumbnails/icons of other open windows' active tabs live.
@@ -136,14 +158,20 @@ pub fn mem_collect_live_image_keys(s: AppState) -> Map<str, bool> {
             if w.id == s.win_mgr.active_win { continue }
             if w.active_tab_idx < w.tabs.len() {
                 let tab = w.tabs[w.active_tab_idx]
-                for pane in tab.panes {
+                let tab_panes = std.num.min(cp.core.LayoutKind.pane_count(tab.layout_kind), tab.panes.len())
+                for pi in 0u64..tab_panes {
+                    let pane = tab.panes[pi]
                     let n = pane.entries.len()
                     if n == 0u64 { continue }
                     let cap = std.num.min(n, 48u64)
                     for ei in 0u64..cap {
                         let ent = pane.entries[ei]
-                        live.insert("thumb:${ent.path}", true)
-                        live.insert("cicon:${ent.path}", true)
+                        let tkey = "thumb:${ent.path}"
+                        let has_thumb = s.image_ids.contains_str(tkey)
+                        live.insert(tkey, true)
+                        if !has_thumb {
+                            live.insert("cicon:${ent.path}", true)
+                        }
                     }
                 }
             }
@@ -179,13 +207,82 @@ pub fn mem_collect_live_image_keys(s: AppState) -> Map<str, bool> {
     live
 }
 
-pub fn mem_select_eviction_keys(
+pub fn mem_live_image_headroom(s: AppState) -> u64 {
+    let (max_bytes, max_entries) = mem_image_budget(s.mem_cache.pressure_level)
+    let live = mem_collect_live_image_keys(s)
+    let live_cached: u64 = 0u64
+    let live_bytes: u64 = 0u64
+    for key in s.image_ids.keys() {
+        if key.starts_with("ring:") || live.contains_str(key) {
+            live_cached += 1u64
+            live_bytes += s.mem_cache.entry_bytes.lookup(key) ?? 16384u64
+        }
+    }
+    let in_flight_thumbs = s.cloud.thumbs_requested.len()
+    let in_flight_icons = s.cloud.icons_requested.len()
+    let used_entries = live_cached + in_flight_thumbs + in_flight_icons
+    let entry_room = if max_entries > used_entries { max_entries - used_entries } else { 0u64 }
+    let est_inflight_bytes = in_flight_thumbs * 65536u64 + in_flight_icons * 16384u64
+    let used_bytes = live_bytes + est_inflight_bytes
+    let byte_room = if max_bytes > used_bytes { (max_bytes - used_bytes) / 65536u64 } else { 0u64 }
+    std.num.min(entry_room, byte_room)
+}
+
+priv fn mem_bump_pane_lru_reverse(mut s: AppState, pi: u64) {
+    if pi >= s.panes.len() { return }
+    let n = s.panes[pi].entries.len()
+    if n == 0u64 { return }
+    let vis = browser_pane_visible_indices(s, pi)
+    let j = vis.len()
+    while j > 0u64 {
+        j -= 1u64
+        let ei = vis[j]
+        if ei >= n { continue }
+        let p = s.panes[pi].entries[ei].path
+        let ck = "cicon:${p}"
+        if s.image_ids.contains_str(ck) {
+            s.mem_cache.lru_tick += 1u64
+            s.mem_cache.lru_order.insert(ck, s.mem_cache.lru_tick)
+        }
+        let tk = "thumb:${p}"
+        if s.image_ids.contains_str(tk) {
+            s.mem_cache.lru_tick += 1u64
+            s.mem_cache.lru_order.insert(tk, s.mem_cache.lru_tick)
+        }
+    }
+}
+
+priv fn mem_refresh_live_lru_prioritized(mut s: AppState, live: Map<str, bool>) {
+    // 1. Lowest live priority: background windows / secondary surfaces.
+    for key in live.keys() {
+        if s.image_ids.contains_str(key) {
+            s.mem_cache.lru_tick += 1u64
+            s.mem_cache.lru_order.insert(key.clone(), s.mem_cache.lru_tick)
+        }
+    }
+    // 2. Non-active visible panes (bottom-to-top so top rows stay hotter).
+    let visible_panes = active_pane_count(s)
+    let pi = visible_panes
+    while pi > 0u64 {
+        pi -= 1u64
+        if pi != s.active_pane_idx {
+            mem_bump_pane_lru_reverse(mut s, pi)
+        }
+    }
+    // 3. Highest live priority: active pane (bottom-to-top so row 0 is protected last).
+    if s.active_pane_idx < visible_panes {
+        mem_bump_pane_lru_reverse(mut s, s.active_pane_idx)
+    }
+}
+
+priv fn mem_select_eviction_keys_with_cap(
     s: AppState,
     live: Map<str, bool>,
+    max_bytes: u64,
+    max_entries: u64,
     pressure: i32,
     evict_non_live: bool,
 ) -> Vec<str> {
-    let (max_bytes, max_entries) = mem_image_budget(pressure)
     let evict: Vec<str> = []
     let kept: Vec<(str, u64, u64, bool)> = []
     let rem_bytes: u64 = 0u64
@@ -239,21 +336,34 @@ pub fn mem_select_eviction_keys(
     evict
 }
 
-pub fn mem_trim_image_cache(
+pub fn mem_select_eviction_keys(
+    s: AppState,
+    live: Map<str, bool>,
+    pressure: i32,
+    evict_non_live: bool,
+) -> Vec<str> {
+    let (max_bytes, max_entries) = mem_image_budget(pressure)
+    mem_select_eviction_keys_with_cap(s, live, max_bytes, max_entries, pressure, evict_non_live)
+}
+
+pub fn mem_trim_image_cache_to(
     mut s: AppState,
     mut sh: ui.Window,
     evict_non_live: bool,
+    reserve_slots: u64,
 ) -> u64 needs { ui.WindowHost } {
     mem_reconcile_image_cache(mut s)
     let live = mem_collect_live_image_keys(s)
-    // Refresh LRU tick for currently visible keys so active icons/thumbs stay hot.
-    for key in live.keys() {
-        if s.image_ids.contains_str(key) {
-            s.mem_cache.lru_tick += 1u64
-            s.mem_cache.lru_order.insert(key.clone(), s.mem_cache.lru_tick)
-        }
+    mem_refresh_live_lru_prioritized(mut s, live)
+    let to_evict = if reserve_slots == 0u64 {
+        mem_select_eviction_keys(s, live, s.mem_cache.pressure_level, evict_non_live)
+    } else {
+        let (max_bytes, raw_entries) = mem_image_budget(s.mem_cache.pressure_level)
+        let max_entries = if raw_entries > reserve_slots { raw_entries - reserve_slots } else { 0u64 }
+        mem_select_eviction_keys_with_cap(
+            s, live, max_bytes, max_entries, s.mem_cache.pressure_level, evict_non_live,
+        )
     }
-    let to_evict = mem_select_eviction_keys(s, live, s.mem_cache.pressure_level, evict_non_live)
     let released: u64 = 0u64
     for key in to_evict {
         if s.image_ids.remove(key.clone()) is .Some(id) {
@@ -279,6 +389,14 @@ pub fn mem_trim_image_cache(
         s.mem_cache.needs_malloc_trim = true
     }
     released
+}
+
+pub fn mem_trim_image_cache(
+    mut s: AppState,
+    mut sh: ui.Window,
+    evict_non_live: bool,
+) -> u64 needs { ui.WindowHost } {
+    mem_trim_image_cache_to(mut s, mut sh, evict_non_live, 0u64)
 }
 
 pub fn mem_cancel_stale_queues(mut s: AppState) {
@@ -376,6 +494,52 @@ pub fn mem_on_navigation_or_close(mut s: AppState) {
     mem_compact_inactive_tabs(mut s, false)
     s.mem_cache.needs_trim = true
     s.mem_cache.needs_malloc_trim = true
+    s.mem_cache.needs_scene_trim = true
+}
+
+pub fn mem_on_layout_shrink(mut s: AppState) {
+    mem_cancel_stale_queues(mut s)
+    mem_bound_undo_stacks(mut s)
+    for pi in 0u64..s.panes.len() {
+        mem_bound_pane_history(mut s.panes[pi])
+    }
+    mem_compact_inactive_tabs(mut s, false)
+    let live_dirs: Set<str> = Set.new()
+    for pi in 0u64..active_pane_count(s) {
+        if !s.panes[pi].path.is_empty() {
+            live_dirs.insert(s.panes[pi].path.clone())
+        }
+    }
+    if s.win_mgr.initialized {
+        for w in s.win_mgr.windows {
+            if w.id == s.win_mgr.active_win { continue }
+            if w.active_tab_idx < w.tabs.len() {
+                let tab = w.tabs[w.active_tab_idx]
+                let cnt = std.num.min(cp.core.LayoutKind.pane_count(tab.layout_kind), tab.panes.len())
+                for pi in 0u64..cnt {
+                    if !tab.panes[pi].path.is_empty() {
+                        live_dirs.insert(tab.panes[pi].path.clone())
+                    }
+                }
+            }
+        }
+    }
+    let ci: u64 = 0u64
+    let kept_n: u64 = 0u64
+    while ci < s.cloud.dir_cache.len() {
+        if live_dirs.contains(s.cloud.dir_cache[ci].path) && kept_n < 4u64 {
+            kept_n += 1u64
+            ci += 1u64
+        } else {
+            if (try s.cloud.dir_cache.remove(ci)) is .Err(_) { break }
+        }
+    }
+    cloud_trim_status_map_to_live(mut s)
+    list_cols_on_memory_pressure(mut s, false)
+    s.mem_cache.needs_trim = true
+    s.mem_cache.needs_malloc_trim = true
+    s.mem_cache.needs_scene_trim = true
+    s.mem_cache.needs_native_trim = true
 }
 
 pub fn mem_on_pressure(mut s: AppState, level: i32) {
@@ -395,6 +559,8 @@ pub fn mem_on_pressure(mut s: AppState, level: i32) {
     }
     s.mem_cache.needs_trim = true
     s.mem_cache.needs_malloc_trim = true
+    s.mem_cache.needs_scene_trim = true
+    s.mem_cache.needs_native_trim = true
 }
 
 pub fn mem_flush_lifecycle(
@@ -405,6 +571,10 @@ pub fn mem_flush_lifecycle(
     if pressure > 0 {
         mem_on_pressure(mut s, pressure)
         let _ = CpMacOs.trim_native_caches(if pressure >= 2 { 1 } else { 0 })
+        s.mem_cache.needs_native_trim = false
+    } else if s.mem_cache.needs_native_trim {
+        s.mem_cache.needs_native_trim = false
+        let _ = CpMacOs.trim_native_caches(0)
     }
 
     let (max_bytes, max_entries) = mem_image_budget(s.mem_cache.pressure_level)

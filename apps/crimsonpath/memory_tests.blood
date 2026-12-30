@@ -72,9 +72,9 @@ test "producer-agnostic LRU image cache enforces byte, count, and pressure budge
         panes: [PaneState { id: 1u64, path: "/tmp/test", entries: make_dummy_entries(4u64, 0u64) }],
     }
 
-    // Insert 120 images directly into image_ids + image_dims without calling mem_record_image_upload
+    // Insert 200 images directly into image_ids + image_dims without calling mem_record_image_upload
     // to verify producer-agnostic reconciliation works for any icon/thumbnail loader.
-    for i in 0u64..120u64 {
+    for i in 0u64..200u64 {
         let key = "thumb:/tmp/other/img_${i}.png"
         s.image_ids.insert(key.clone(), ui.ImageId { raw: (i + 1u64).to_u32() })
         s.image_dims.insert(key, (128u32, 128u32))
@@ -85,19 +85,20 @@ test "producer-agnostic LRU image cache enforces byte, count, and pressure budge
     s.image_dims.insert(live_key.clone(), (128u32, 128u32))
 
     mem_reconcile_image_cache(mut s)
-    assert s.mem_cache.total_bytes == 121u64 * (128u64 * 128u64 * 4u64)
+    assert s.mem_cache.total_bytes == 201u64 * (128u64 * 128u64 * 4u64)
 
     let live = mem_collect_live_image_keys(s)
     assert live.contains_str(live_key)
 
     // Normal pressure with evict_non_live=false trims count to <= MEM_IMAGE_MAX_ENTRIES_NORMAL while keeping live key.
     let ev_normal = mem_select_eviction_keys(s, live.clone(), 0, false)
+    assert !ev_normal.is_empty()
     assert s.image_ids.len() - ev_normal.len() <= MEM_IMAGE_MAX_ENTRIES_NORMAL
     assert !ev_normal.contains(live_key)
 
-    // Navigation/close trim (evict_non_live=true) immediately drops all 120 stale keys, keeping the live key.
+    // Navigation/close trim (evict_non_live=true) immediately drops all 200 stale keys, keeping the live key.
     let ev_nav = mem_select_eviction_keys(s, live.clone(), 0, true)
-    assert ev_nav.len() == 120u64
+    assert ev_nav.len() == 200u64
     assert !ev_nav.contains(live_key)
 
     // Critical memory pressure enforces strict critical budget.
@@ -290,4 +291,91 @@ test "browser_pane_total_height matches virtual rows across all view modes and f
         },
     )
     assert s.panes[0u64].scroll_y > 0.0
+}
+
+test "shrinking layout drops hidden panes, clears stale caches, and protects active PNG thumbnails from eviction" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_pane_shrink")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let db = "${root}/test.db"
+        let s = open_app_state(db, root, 1_766_900_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Grow to 4 panes, populate synthetic PNG entries in all 4 panes.
+        update(mut s, .SetLayoutKind(.FourPanes), mut cmds)
+        assert s.panes.len() == 4u64
+        assert active_pane_count(s) == 4u64
+        for pi in 0u64..4u64 {
+            let entries: Vec<cp.core.FsEntry> = []
+            for ei in 0u64..12u64 {
+                let p = "/tmp/p${pi}/img_${ei}.png"
+                entries.push(cp.core.FsEntry {
+                    path: p.clone(),
+                    name: "img_${ei}.png",
+                    ext: "png",
+                    category: .Image,
+                    size_bytes: 65536u64,
+                    size_known: true,
+                })
+                s.image_ids.insert("thumb:${p}", ui.ImageId { raw: ((pi * 20u64 + ei) + 1u64).to_u32() })
+                s.image_dims.insert("thumb:${p}", (128u32, 51u32))
+                s.cloud.status_map.insert(p, CloudItemState { status: .Downloaded })
+            }
+            s.panes[pi].view_mode = .List
+            s.panes[pi].entries = entries
+            s.cloud.dir_cache.push(DirCacheEntry { path: "/tmp/p${pi}", show_hidden: false, entries: [] })
+        }
+        // Also insert a superseded cicon for pane 0 img_0 while thumb is already cached.
+        let p0_0 = "/tmp/p0/img_0.png"
+        s.image_ids.insert("cicon:${p0_0}", ui.ImageId { raw: 500u32 })
+        s.image_dims.insert("cicon:${p0_0}", (64u32, 64u32))
+
+        // While thumb is cached, live keys include thumb and NOT the redundant cicon.
+        let live_four = mem_collect_live_image_keys(s)
+        assert live_four.contains_str("thumb:${p0_0}")
+        assert !live_four.contains_str("cicon:${p0_0}")
+        assert live_four.contains_str("thumb:/tmp/p3/img_0.png")
+
+        // Switch back to single pane: hidden panes 1..3 must be removed immediately and cleanup flags armed.
+        s.active_pane_idx = 3u64
+        update(mut s, .SetLayoutKind(.OnePane), mut cmds)
+        assert s.panes.len() == 1u64
+        assert active_pane_count(s) == 1u64
+        assert s.active_pane_idx == 0u64
+        assert s.mem_cache.needs_trim
+        assert s.mem_cache.needs_malloc_trim
+        assert s.mem_cache.needs_scene_trim
+        assert s.mem_cache.needs_native_trim
+
+        // Hidden panes' thumbnails are no longer marked live and are selected for immediate eviction.
+        let live_one = mem_collect_live_image_keys(s)
+        assert live_one.contains_str("thumb:${p0_0}")
+        assert !live_one.contains_str("thumb:/tmp/p1/img_0.png")
+        assert !live_one.contains_str("thumb:/tmp/p2/img_0.png")
+        assert !live_one.contains_str("thumb:/tmp/p3/img_0.png")
+        let ev = mem_select_eviction_keys(s, live_one, 0, true)
+        assert ev.contains("thumb:/tmp/p1/img_0.png")
+        assert ev.contains("thumb:/tmp/p3/img_0.png")
+        assert ev.contains("cicon:${p0_0}")
+        assert !ev.contains("thumb:${p0_0}")
+        // status_map also pruned hidden panes' paths.
+        assert !s.cloud.status_map.contains_str("/tmp/p3/img_0.png")
+    }
+}
+
+test "live image headroom stops queuing before live-key eviction thrash can start" {
+    let entries = make_dummy_entries(200u64, 0u64)
+    let s = AppState {
+        win_w: 1360.0,
+        win_h: 4200.0,
+        panes: [PaneState { id: 1u64, path: "/tmp/test", entries, view_mode: .List }],
+    }
+    for i in 0u64..MEM_IMAGE_MAX_ENTRIES_NORMAL {
+        let key = "thumb:/tmp/test/photo_${i}.png"
+        s.image_ids.insert(key.clone(), ui.ImageId { raw: (i + 1u64).to_u32() })
+        s.image_dims.insert(key.clone(), (128u32, 128u32))
+        mem_record_image_upload(mut s, key, 128u32, 128u32)
+    }
+    assert mem_live_image_headroom(s) == 0u64
 }

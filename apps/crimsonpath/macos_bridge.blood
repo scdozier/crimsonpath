@@ -39,6 +39,9 @@ pub const MACOS_EVT_CONNECT_SERVER: i32 = 37
 pub const MACOS_EVT_GO_NETWORK: i32 = 38
 pub const MACOS_EVT_GET_INFO: i32 = 39
 
+pub const MACOS_BUNDLE_SIZE_COMPLETE: i32 = 1
+pub const MACOS_BUNDLE_SIZE_INCOMPLETE: i32 = 2
+
 @repr(C) @derive(Copy, Eq, Show)
 pub struct MacOsBridgeEvent {
     pub kind: i32 = 0
@@ -76,6 +79,7 @@ extern service CpMacOs {
     fn batch_meta(paths: [u8], mut out_buf: [u8]) -> i32 = "cp_macos_batch_meta"
     fn sort_order(names: [u8], mut out_ranks: [u32]) -> i32 = "cp_macos_sort_order"
     fn file_icon(path: [u8], pixel_size: u32, mut out_rgba: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "cp_macos_file_icon"
+    // 0 = queued/pending; only a complete result has a byte count.
     fn bundle_size(path: [u8], mut out_bytes: u64) -> i32 = "cp_macos_bundle_size"
     fn format_bytes_native(bytes: u64, mut out_buf: [u8]) -> i32 = "cp_macos_format_bytes"
     fn single_instance_try_forward(sock_path: [u8], root_path: [u8]) -> i32 = "cp_macos_single_instance_try_forward"

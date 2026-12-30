@@ -338,6 +338,14 @@ pub fn cloud_dir_cache_lookup(mut s: AppState, path: str, show_hidden: bool) -> 
 
 pub fn cloud_dir_cache_store(mut s: AppState, path: str, show_hidden: bool, entries: Vec<cp.core.FsEntry>) {
     if path.is_empty() || is_virtual_finder_path(path) { return }
+    let prefix = cp.core.join_path(path, "")
+    let direct: Vec<cp.core.FsEntry> = []
+    for ent in entries {
+        if ent.depth == 0u64 && ent.path.len() > prefix.len() && ent.path.starts_with(prefix)
+            && !ent.path[prefix.len()..].contains("/") {
+            direct.push(ent.clone())
+        }
+    }
     let i: u64 = 0u64
     while i < s.cloud.dir_cache.len() {
         if s.cloud.dir_cache[i].path == path {
@@ -352,7 +360,7 @@ pub fn cloud_dir_cache_store(mut s: AppState, path: str, show_hidden: bool, entr
     s.cloud.dir_cache.push(DirCacheEntry {
         path: path.clone(),
         show_hidden,
-        entries: entries.clone(),
+        entries: move direct,
         cached_ns: s.now_ns,
     })
 }
@@ -1085,7 +1093,6 @@ pub fn flush_cloud_runtime(
     // 5. Poll Phase 2 async metadata + iCloud status batches (up to 4 batches per frame)
     if s.cloud.meta_inflight_gen != 0u64 {
         let mbuf = std.Vec.zeroed_u8(65536u64)
-        let meta_touched = false
         let meta_done = false
         let meta_pidx = s.cloud.meta_pane_idx
         for _ in 0u64..4u64 {
@@ -1193,12 +1200,11 @@ pub fn flush_cloud_runtime(
                     }
                 }
             }
-            meta_touched = true
             visual = true
         }
-        // Only snapshot the full pane listing into dir_cache once metadata completes (avoids N*batches deep clones).
-        if (meta_done || meta_touched) && meta_done && meta_pidx < s.panes.len() {
-            cloud_dir_cache_store(mut s, s.panes[meta_pidx].path.clone(), s.settings.show_hidden, s.panes[meta_pidx].entries.clone())
+        // Snapshot enriched direct entries once metadata completes, not after each batch.
+        if meta_done && meta_pidx < s.panes.len() {
+            cloud_dir_cache_store(mut s, s.panes[meta_pidx].path, s.settings.show_hidden, s.panes[meta_pidx].entries)
         }
     }
 

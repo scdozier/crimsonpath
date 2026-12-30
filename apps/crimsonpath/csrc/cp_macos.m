@@ -69,6 +69,15 @@ typedef struct {
 
 #define CP_QUEUE_CAP 64
 
+@interface CpDirectoryWatch : NSObject
+@property (nonatomic, copy) NSString *path;
+@property (nonatomic, strong) dispatch_source_t source;
+@property (nonatomic) BOOL cancelled;
+@end
+
+@implementation CpDirectoryWatch
+@end
+
 static pthread_mutex_t  g_lock = PTHREAD_MUTEX_INITIALIZER;
 static CpMacOsEvent g_queue[CP_QUEUE_CAP];
 static int              g_head = 0;
@@ -78,13 +87,13 @@ static BOOL             g_initialized = NO;
 static id               g_event_monitor = nil;
 static atomic_bool      g_fs_pending = false;
 static atomic_bool      g_sizes_pending = false;
-static NSMutableDictionary<NSString *, id> *g_watches = nil;
+static NSMutableDictionary<NSString *, CpDirectoryWatch *> *g_watches = nil;
 static NSMutableSet<NSString *> *g_fs_changed_dirs = nil;
 static BOOL             g_fs_changed_overflow = NO;
 static BOOL             g_fs_debounce_armed = NO;
 static dispatch_queue_t g_watch_queue = nil;
 static pthread_mutex_t  g_size_lock = PTHREAD_MUTEX_INITIALIZER;
-static NSMutableDictionary<NSString *, NSNumber *> *g_bundle_sizes = nil;
+static NSMutableDictionary<NSString *, id> *g_bundle_sizes = nil;
 static NSMutableSet<NSString *> *g_bundle_inflight = nil;
 static dispatch_queue_t g_size_queue = nil;
 
@@ -610,22 +619,139 @@ int32_t cp_macos_init(void) {
 }
 
 
+static void report_dir_change(CpDirectoryWatch *watch, dispatch_source_t source) {
+    BOOL armTimer = NO;
+    pthread_mutex_lock(&g_lock);
+    if (!watch.cancelled && watch.source == source) {
+        if (g_fs_changed_dirs == nil) {
+            g_fs_changed_dirs = [NSMutableSet set];
+        }
+        if (!g_fs_changed_overflow) {
+            if (g_fs_changed_dirs.count >= 64u) {
+                g_fs_changed_overflow = YES;
+                [g_fs_changed_dirs removeAllObjects];
+            } else {
+                [g_fs_changed_dirs addObject:watch.path];
+            }
+        }
+        if (!g_fs_debounce_armed) {
+            g_fs_debounce_armed = YES;
+            armTimer = YES;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (armTimer) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), g_watch_queue, ^{
+            pthread_mutex_lock(&g_lock);
+            g_fs_debounce_armed = NO;
+            pthread_mutex_unlock(&g_lock);
+            if (!atomic_exchange(&g_fs_pending, true)) {
+                enqueue_event(CP_EVT_FS_CHANGED, 0.0f, 0.0f);
+            }
+        });
+    }
+}
+
+static void reconcile_dir_watch(CpDirectoryWatch *watch, NSString *observed, dispatch_source_t old, BOOL invalidated);
+
+static BOOL dir_watch_matches(NSString *path, int fd) {
+    struct stat opened, current;
+    return fstat(fd, &opened) == 0 && stat(path.fileSystemRepresentation, &current) == 0
+        && opened.st_dev == current.st_dev && opened.st_ino == current.st_ino;
+}
+
+static void bind_dir_watch(CpDirectoryWatch *watch, NSString *observed, int fd, dispatch_source_t old, BOOL recovered) {
+    const unsigned long lost = DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE;
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd,
+        DISPATCH_VNODE_WRITE | DISPATCH_VNODE_ATTRIB | lost, g_watch_queue);
+    if (source == nil) {
+        close(fd);
+        return;
+    }
+    BOOL direct = [observed isEqualToString:watch.path];
+    __weak CpDirectoryWatch *weakWatch = watch;
+    __weak dispatch_source_t weakSource = source;
+    dispatch_source_set_event_handler(source, ^{
+        CpDirectoryWatch *w = weakWatch;
+        dispatch_source_t src = weakSource;
+        if (w == nil || src == nil) return;
+        BOOL invalidated = (dispatch_source_get_data(src) & lost) != 0ul;
+        if (direct) report_dir_change(w, src);
+        if (!direct || invalidated) reconcile_dir_watch(w, observed, src, invalidated);
+    });
+    dispatch_source_set_registration_handler(source, ^{
+        CpDirectoryWatch *w = weakWatch;
+        dispatch_source_t src = weakSource;
+        if (w == nil || src == nil) return;
+        // The path could have changed between open() and kernel registration.
+        if (direct) {
+            BOOL replaced = !dir_watch_matches(observed, fd);
+            if (replaced || recovered) report_dir_change(w, src);
+            if (replaced) reconcile_dir_watch(w, observed, src, YES);
+        } else {
+            reconcile_dir_watch(w, observed, src, NO);
+        }
+    });
+    dispatch_source_set_cancel_handler(source, ^{ close(fd); });
+
+    pthread_mutex_lock(&g_lock);
+    if (!watch.cancelled && watch.source == old) {
+        watch.source = source;
+        if (old != nil) dispatch_source_cancel(old);
+    } else {
+        dispatch_source_cancel(source);
+    }
+    pthread_mutex_unlock(&g_lock);
+    dispatch_activate(source);
+}
+
+static void reconcile_dir_watch(CpDirectoryWatch *watch, NSString *observed, dispatch_source_t old, BOOL invalidated) {
+    pthread_mutex_lock(&g_lock);
+    BOOL current = !watch.cancelled && watch.source == old;
+    if (current && invalidated) {
+        dispatch_source_cancel(old);
+        watch.source = nil;
+        old = nil;
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (!current) return;
+
+    // Use one vnode per requested path: the target or its closest reachable ancestor.
+    for (NSString *p = watch.path; p.length > 0;) {
+        if (old != nil && [p isEqualToString:observed]
+            && dir_watch_matches(p, (int)dispatch_source_get_handle(old))) return;
+        int fd = open(p.fileSystemRepresentation, O_EVTONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd >= 0) {
+            bind_dir_watch(watch, p, fd, old, YES);
+            return;
+        }
+        NSString *parent = p.stringByDeletingLastPathComponent;
+        if ([parent isEqualToString:p]) break;
+        p = parent;
+    }
+}
+
 // Newline-separated folders to watch; the kernel wakes us, so an idle window never redraws.
 // Coalesces bursts over 250ms and records changed directory paths so unrelated tabs/windows stay warm.
 int32_t cp_macos_watch_dirs(const uint8_t *paths, size_t len) {
     @autoreleasepool {
         NSString *joined = nsstring_from_bytes(paths, len);
-        NSSet<NSString *> *want = [NSSet setWithArray:[joined componentsSeparatedByString:@"\n"]];
+        NSSet<NSString *> *want = [NSSet setWithArray:[joined componentsSeparatedByString:@"\n"] ?: @[]];
         if (g_watches == nil) {
             g_watches = [NSMutableDictionary dictionary];
-        }
-        if (g_watch_queue == nil) {
             dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+            attr = dispatch_queue_attr_make_with_autorelease_frequency(attr, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
             g_watch_queue = dispatch_queue_create("com.scdozier.crimsonpath.dir_watch", attr);
         }
         for (NSString *p in [g_watches allKeys]) {
             if (![want containsObject:p]) {
-                dispatch_source_cancel((dispatch_source_t)g_watches[p]);
+                CpDirectoryWatch *watch = g_watches[p];
+                pthread_mutex_lock(&g_lock);
+                watch.cancelled = YES;
+                if (watch.source != nil) dispatch_source_cancel(watch.source);
+                watch.source = nil;
+                pthread_mutex_unlock(&g_lock);
                 [g_watches removeObjectForKey:p];
             }
         }
@@ -634,66 +760,15 @@ int32_t cp_macos_watch_dirs(const uint8_t *paths, size_t len) {
             if (p.length == 0 || g_watches[p] != nil || [p containsString:@"/Application Support/CrimsonPath"]) {
                 continue;
             }
-            int fd = open(p.fileSystemRepresentation, O_EVTONLY | O_CLOEXEC);
-            if (fd < 0) {
-                continue;
+            CpDirectoryWatch *watch = [CpDirectoryWatch new];
+            watch.path = p;
+            g_watches[p] = watch;
+            int fd = open(p.fileSystemRepresentation, O_EVTONLY | O_DIRECTORY | O_CLOEXEC);
+            if (fd >= 0) {
+                bind_dir_watch(watch, p, fd, nil, NO);
+            } else {
+                dispatch_async(g_watch_queue, ^{ reconcile_dir_watch(watch, nil, nil, NO); });
             }
-            dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd,
-                DISPATCH_VNODE_WRITE | DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME,
-                g_watch_queue);
-            if (src == NULL) {
-                close(fd);
-                continue;
-            }
-            NSString *pathCopy = [p copy];
-            dispatch_source_set_event_handler(src, ^{
-                unsigned long flags = dispatch_source_get_data(src);
-                BOOL armTimer = NO;
-                pthread_mutex_lock(&g_lock);
-                if (g_fs_changed_dirs == nil) {
-                    g_fs_changed_dirs = [NSMutableSet set];
-                }
-                if (!g_fs_changed_overflow) {
-                    if ([g_fs_changed_dirs count] >= 64u) {
-                        g_fs_changed_overflow = YES;
-                        [g_fs_changed_dirs removeAllObjects];
-                    } else {
-                        [g_fs_changed_dirs addObject:pathCopy];
-                    }
-                }
-                if (!g_fs_debounce_armed) {
-                    g_fs_debounce_armed = YES;
-                    armTimer = YES;
-                }
-                pthread_mutex_unlock(&g_lock);
-
-                if ((flags & (DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME)) != 0ul) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        if (g_watches[pathCopy] == (id)src) {
-                            [g_watches removeObjectForKey:pathCopy];
-                        }
-                        dispatch_source_cancel(src);
-                    });
-                }
-
-                if (armTimer) {
-                    dispatch_after(
-                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
-                        g_watch_queue,
-                        ^{
-                            pthread_mutex_lock(&g_lock);
-                            g_fs_debounce_armed = NO;
-                            pthread_mutex_unlock(&g_lock);
-                            if (!atomic_exchange(&g_fs_pending, true)) {
-                                enqueue_event(CP_EVT_FS_CHANGED, 0.0f, 0.0f);
-                            }
-                        }
-                    );
-                }
-            });
-            dispatch_source_set_cancel_handler(src, ^{ close(fd); });
-            dispatch_resume(src);
-            g_watches[p] = src;
         }
         return (int32_t)g_watches.count;
     }
@@ -1917,11 +1992,11 @@ int32_t cp_macos_file_icon(
     }
 }
 
-static uint64_t compute_bundle_size_sync(NSString *path) {
+static NSNumber *compute_bundle_size_sync(NSString *path) {
     char resolved_buf[PATH_MAX];
     const char *raw = [path fileSystemRepresentation];
     if (raw == NULL) {
-        return 0u;
+        return nil;
     }
     const char *target = realpath(raw, resolved_buf);
     if (target == NULL) {
@@ -1930,27 +2005,31 @@ static uint64_t compute_bundle_size_sync(NSString *path) {
     char *argv[2] = { (char *)target, NULL };
     FTS *tree = fts_open(argv, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, NULL);
     if (tree == NULL) {
-        return 0u;
+        return nil;
     }
     uint64_t total = 0u;
     uint64_t visited = 0u;
-    FTSENT *ent = NULL;
-    while ((ent = fts_read(tree)) != NULL) {
-        if (++visited > 250000u) {
+    BOOL complete = NO;
+    for (;;) {
+        errno = 0;
+        FTSENT *ent = fts_read(tree);
+        if (ent == NULL) {
+            complete = errno == 0;
             break;
         }
-        if (ent->fts_info == FTS_D && ent->fts_statp != NULL && (ent->fts_statp->st_flags & SF_DATALESS) != 0) {
-            fts_set(tree, ent, FTS_SKIP);
-            continue;
+        if (++visited > 250000u || ent->fts_info == FTS_DNR || ent->fts_info == FTS_ERR || ent->fts_info == FTS_NS) {
+            break;
         }
-        if (ent->fts_info == FTS_F && ent->fts_statp != NULL
-            && (ent->fts_statp->st_flags & SF_DATALESS) == 0
-            && ent->fts_statp->st_size > 0) {
+        if ((ent->fts_info == FTS_D || ent->fts_info == FTS_F) && ent->fts_statp != NULL
+            && (ent->fts_statp->st_flags & SF_DATALESS) != 0) {
+            break;
+        }
+        if (ent->fts_info == FTS_F && ent->fts_statp != NULL && ent->fts_statp->st_size > 0) {
             total += (uint64_t)ent->fts_statp->st_size;
         }
     }
     fts_close(tree);
-    return total;
+    return complete ? @(total) : nil;
 }
 
 int32_t cp_macos_bundle_size(
@@ -1973,23 +2052,24 @@ int32_t cp_macos_bundle_size(
             g_size_queue = dispatch_queue_create("com.scdozier.crimsonpath.bundle_sizes", DISPATCH_QUEUE_SERIAL);
             dispatch_set_target_queue(g_size_queue, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
         }
-        NSNumber *cached = g_bundle_sizes[path];
+        id cached = g_bundle_sizes[path];
         if (cached != nil) {
-            *out_bytes = [cached unsignedLongLongValue];
+            BOOL incomplete = cached == NSNull.null;
+            *out_bytes = incomplete ? 0u : [cached unsignedLongLongValue];
             pthread_mutex_unlock(&g_size_lock);
-            return 1;
+            return incomplete ? 2 : 1;
         }
         if (![g_bundle_inflight containsObject:path]) {
             [g_bundle_inflight addObject:path];
             NSString *pathCopy = [path copy];
             dispatch_async(g_size_queue, ^{
                 @autoreleasepool {
-                    uint64_t bytes = compute_bundle_size_sync(pathCopy);
+                    id result = compute_bundle_size_sync(pathCopy);
                     pthread_mutex_lock(&g_size_lock);
                     if ([g_bundle_sizes count] > 2048u) {
                         [g_bundle_sizes removeAllObjects];
                     }
-                    g_bundle_sizes[pathCopy] = @(bytes);
+                    g_bundle_sizes[pathCopy] = result ?: NSNull.null;
                     [g_bundle_inflight removeObject:pathCopy];
                     pthread_mutex_unlock(&g_size_lock);
                     malloc_zone_pressure_relief(NULL, 0);

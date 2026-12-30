@@ -671,9 +671,7 @@ pub fn copy_jobs_drain_completed(mut s: AppState) -> bool needs { std.sys.Fs, st
 /// Flushes clipboard/copy requests and drains background progress & completions.
 /// Returns true ONLY when visible UI state changed (guarantees zero redraws when idle or < 0.3s).
 pub fn copy_jobs_flush_and_drain(mut s: AppState) -> bool needs { std.sys.Fs, std.sys.Clock, CpCopy, CpDrag } {
-    let visual_changed = false
-
-    let _ = clipboard_flush_pending(mut s)
+    let visual_changed = clipboard_flush_pending(mut s)
 
     if s.copy_jobs.pending_cancel_active {
         s.copy_jobs.pending_cancel_active = false

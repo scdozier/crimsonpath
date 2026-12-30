@@ -148,7 +148,7 @@ test "all listed file operations round-trip through multi-level undo and redo" {
 }
 
 test "batch rename handles replace, add, format, and overlapping swaps as one undoable op" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, CpMacOs } {
         let tmp = std.r#test.TempDir.with_prefix("cp2test_batch_rename")?
         defer { tmp.close_quiet() }
         let root = tmp.path()
@@ -170,6 +170,7 @@ test "batch rename handles replace, add, format, and overlapping swaps as one un
         update(mut s, .Undo(.SetBatchFind("doc_")), mut cmds)
         update(mut s, .Undo(.SetBatchReplace("note_")), mut cmds)
         update(mut s, .Undo(.ConfirmBatchRename), mut cmds)
+        assert flush_batch_rename(mut s)
         assert !s.undo.batch_rename_open
         assert s.undo_stack.len() == 1u64
         assert top_undo_action_name(s) == "Batch Rename"
@@ -191,9 +192,14 @@ test "batch rename handles replace, add, format, and overlapping swaps as one un
         update(mut s, .RedoLastOp, mut cmds)
         assert std.sys.Fs.exists(n1)? && std.sys.Fs.exists(n2)? && std.sys.Fs.exists(n3)?
 
-        // Overlapping shift batch rename (note_1 -> note_2, note_2 -> note_3, note_3 -> note_4)
-        let r = run_batch_rename_on_state(mut s, [n1.clone(), n2.clone(), n3.clone()], .Format, "", "", "", "note", "2")
-        assert r is .Ok(3u64)
+        s.panes[0u64].selected_paths = [n1.clone(), n2.clone(), n3.clone()]
+        update(mut s, .Undo(.OpenBatchRename), mut cmds)
+        update(mut s, .Undo(.SetBatchMode(.Format)), mut cmds)
+        update(mut s, .Undo(.SetBatchFormatBase("note")), mut cmds)
+        update(mut s, .Undo(.SetBatchFormatStart("2")), mut cmds)
+        update(mut s, .Undo(.ConfirmBatchRename), mut cmds)
+        assert flush_batch_rename(mut s)
+        assert s.status_toast == "Renamed 3 items"
         let f2 = cp.core.join_path(root, "note 2.txt")
         let f3 = cp.core.join_path(root, "note 3.txt")
         let f4 = cp.core.join_path(root, "note 4.txt")
@@ -224,8 +230,8 @@ test "batch rename handles replace, add, format, and overlapping swaps as one un
 }
 
 test "failed batch rename restores original paths in both execution modes" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("cp_batch_rollback")?
+    provide { std.sys.Host, CpMacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_batch_rollback")?
         defer { tmp.close_quiet() }
         let root = tmp.path()
         let first = cp.core.join_path(root, "first")
@@ -242,6 +248,7 @@ test "failed batch rename restores original paths in both execution modes" {
         update(mut s, .Undo(.SetBatchMode(.AddBefore)), mut cmds)
         update(mut s, .Undo(.SetBatchAdd(long_name.clone())), mut cmds)
         update(mut s, .Undo(.ConfirmBatchRename), mut cmds)
+        assert flush_batch_rename(mut s)
         assert s.status_toast.starts_with("Batch rename failed:")
         assert s.undo_stack.is_empty()
         assert std.sys.Fs.read_text(first)? == "one"
@@ -263,6 +270,47 @@ test "failed batch rename restores original paths in both execution modes" {
         assert std.sys.Fs.read_text(child)? == "child"
         assert std.sys.Fs.read_text(first)? == "one"
         assert std.sys.Fs.list(root)?.len() == 3u64
+    }
+}
+
+priv layer BatchRenameRace(original: str, staged: str, next_temp: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == next_temp {
+            std.sys.write_text(original, "new owner")?
+        }
+        if path == original && std.sys.Fs.exists(staged)? {
+            fail std.sys.IoError { kind: .NotFound, path: path.clone() }
+        }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+test "batch rename rollback reports a late conflict without replacing either file" {
+    provide { std.sys.Host, CpMacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_batch_conflict")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let first = cp.core.join_path(root, "first")
+        let second = cp.core.join_path(root, "second")
+        let staged = cp.core.join_path(root, ".cp-batch-tmp-101-0")
+        let next_temp = cp.core.join_path(root, ".cp-batch-tmp-101-1")
+        let missing_parent = cp.core.join_path(root, "missing/target")
+        std.sys.write_text(first, "one")?
+        std.sys.write_text(second, "two")?
+
+        provide { BatchRenameRace(first, staged, next_temp) } {
+            let .Err(err) = execute_batch_rename_pairs([(first.clone(), second.clone()), (second.clone(), missing_parent)], 101i64) else {
+                assert false
+                return
+            }
+            assert err.contains("could not roll back") && err.contains("already exists at destination")
+            assert err.contains(staged) && err.contains(first)
+        }
+        assert std.sys.Fs.read_text(first)? == "new owner"
+        assert std.sys.Fs.read_text(staged)? == "one"
+        assert std.sys.Fs.read_text(second)? == "two"
+        assert !std.sys.Fs.exists(next_temp)?
     }
 }
 

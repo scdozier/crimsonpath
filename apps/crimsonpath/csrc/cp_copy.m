@@ -264,9 +264,8 @@ int64_t cp_copy_pb_write_text(const uint8_t *text, size_t text_len) {
 int32_t cp_copy_pb_read_files(uint8_t *out_buf, size_t out_cap, int64_t *out_change_count) {
     @autoreleasepool {
         NSPasteboard *pb = copy_active_pasteboard();
-        if (out_change_count != NULL) {
-            *out_change_count = (int64_t)[pb changeCount];
-        }
+        if (pb == nil) return INT32_MIN;
+        NSInteger change_count = pb.changeCount;
         NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey : @YES };
         NSArray *urls = [pb readObjectsForClasses:@[ [NSURL class] ] options:opts];
         NSMutableArray<NSString *> *paths = [NSMutableArray array];
@@ -291,11 +290,13 @@ int32_t cp_copy_pb_read_files(uint8_t *out_buf, size_t out_cap, int64_t *out_cha
                 }
             }
         }
+        if (pb.changeCount != change_count) return INT32_MIN;
+        if (out_change_count != NULL) *out_change_count = (int64_t)change_count;
         if (paths.count == 0) return 0;
         NSString *joined = [paths componentsJoinedByString:@"\n"];
         NSData *utf8 = [joined dataUsingEncoding:NSUTF8StringEncoding];
-        if (utf8 == nil) return 0;
-        if (utf8.length > out_cap) return -1;
+        if (utf8 == nil || utf8.length > (size_t)INT32_MAX) return INT32_MIN;
+        if (utf8.length > out_cap) return -(int32_t)utf8.length;
         memcpy(out_buf, utf8.bytes, utf8.length);
         return (int32_t)utf8.length;
     }

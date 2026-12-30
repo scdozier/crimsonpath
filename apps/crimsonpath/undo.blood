@@ -78,6 +78,7 @@ pub struct UndoState {
     pub batch_add: str = ""
     pub batch_format_base: str = "Item"
     pub batch_format_start: str = "1"
+    priv pending_batch_rename: Option<(Vec<str>, Vec<(str, str)>)> = .None
 }
 
 const UNDO_MAX_FP_ENTRIES: u64 = 4096u64
@@ -1169,14 +1170,27 @@ pub fn compute_batch_rename_pairs(
     .Ok(pairs)
 }
 
-priv fn rollback_batch_rename(ops: Vec<cp.core.UndoFileOp>, error: str) -> str needs { std.sys.Fs } {
+priv fn batch_rename_exclusive(src: str, dst: str) -> Result<(), str> needs { CpMacOs } {
+    let from = std.bytes.of_str(src)
+    let to = std.bytes.of_str(dst)
+    match CpMacOs.rename_excl(from.view_of(), to.view_of()) {
+        1 => .Ok(())
+        -2 => .Err("'${cp.core.path_basename(dst)}' already exists at destination")
+        -3 => .Err("Cannot rename '${cp.core.path_basename(src)}' across volumes")
+        -4 => .Err("Source or destination folder no longer exists for '${cp.core.path_basename(src)}'")
+        -5 => .Err("The volume does not support renaming '${cp.core.path_basename(src)}' without overwrite")
+        _ => .Err("Could not rename '${cp.core.path_basename(src)}' to '${cp.core.path_basename(dst)}'")
+    }
+}
+
+priv fn rollback_batch_rename(ops: Vec<cp.core.UndoFileOp>, error: str) -> str needs { CpMacOs } {
     let failures: Vec<str> = []
     let i = ops.len()
     while i > 0u64 {
         i -= 1u64
         if ops[i] is .Rename { from, to } {
-            if (try move_no_overwrite(to, from)) is .Err(e) {
-                failures.push("${to} → ${from}: ${e.message}")
+            if move batch_rename_exclusive(to, from) is .Err(err) {
+                failures.push("${to} → ${from}: ${err}")
             }
         }
     }
@@ -1187,7 +1201,7 @@ priv fn rollback_batch_rename(ops: Vec<cp.core.UndoFileOp>, error: str) -> str n
 pub fn execute_batch_rename_pairs(
     pairs: Vec<(str, str)>,
     now_ns: i64,
-) -> Result<cp.core.UndoRecord, str> needs { std.sys.Fs } {
+) -> Result<cp.core.UndoRecord, str> needs { std.sys.Fs, CpMacOs } {
     if pairs.is_empty() {
         return .Err("No filenames would change")
     }
@@ -1217,9 +1231,9 @@ pub fn execute_batch_rename_pairs(
     let ops: Vec<cp.core.UndoFileOp> = []
     if !has_overlap {
         for (src, dst) in pairs {
-            match try move_no_overwrite(src, dst) {
+            match batch_rename_exclusive(src, dst) {
                 .Ok(_) => ops.push(.Rename { from: src.clone(), to: dst.clone() })
-                .Err(e) => return .Err(rollback_batch_rename(ops, e.message))
+                .Err(err) => return .Err(rollback_batch_rename(ops, err))
             }
         }
     } else {
@@ -1229,18 +1243,18 @@ pub fn execute_batch_rename_pairs(
             let (src, dst) = pairs[i]
             let parent = cp.core.path_parent(src)
             let tmp = undo_unique_path_in_dir(parent, ".cp-batch-tmp-${now_ns}-${i}")
-            match try move_no_overwrite(src, tmp) {
+            match batch_rename_exclusive(src, tmp) {
                 .Ok(_) => {
                     ops.push(.Rename { from: src.clone(), to: tmp.clone() })
                     temps.push((tmp, dst.clone()))
                 }
-                .Err(e) => return .Err(rollback_batch_rename(ops, e.message))
+                .Err(err) => return .Err(rollback_batch_rename(ops, err))
             }
         }
         for (tmp, dst) in temps {
-            match try move_no_overwrite(tmp, dst) {
+            match batch_rename_exclusive(tmp, dst) {
                 .Ok(_) => ops.push(.Rename { from: tmp.clone(), to: dst.clone() })
-                .Err(e) => return .Err(rollback_batch_rename(ops, e.message))
+                .Err(err) => return .Err(rollback_batch_rename(ops, err))
             }
         }
     }
@@ -1260,36 +1274,24 @@ pub fn execute_batch_rename_pairs(
     })
 }
 
-pub fn run_batch_rename_on_state(
-    mut s: AppState,
-    paths: Vec<str>,
-    mode: BatchRenameMode,
-    find_text: str,
-    replace_text: str,
-    add_text: str,
-    fmt_base: str,
-    fmt_start_str: str,
-) -> Result<u64, str> needs { std.sys.Fs } {
-    let pairs = match compute_batch_rename_pairs(paths, mode, find_text, replace_text, add_text, fmt_base, fmt_start_str) {
-        .Ok(ps) => ps
-        .Err(err) => return .Err(err)
-    }
-    let cnt = pairs.len()
-    let new_paths: Vec<str> = []
-    for (_, dst) in pairs { new_paths.push(dst.clone()) }
-    let rec = match execute_batch_rename_pairs(pairs, s.now_ns) {
-        .Ok(r) => r
+pub fn flush_batch_rename(mut s: AppState) -> bool needs { std.sys.Fs, CpMacOs } {
+    let .Some((paths, pairs)) = std.mem.take(mut s.undo.pending_batch_rename) else { return false }
+    match execute_batch_rename_pairs(pairs, s.now_ns) {
+        .Ok(rec) => {
+            let new_paths: Vec<str> = []
+            for (_, dst) in pairs { new_paths.push(dst.clone()) }
+            push_undo(mut s, move rec)
+            capture_pending_undo_fingerprints(mut s)
+            s.undo.batch_rename_open = false
+            refresh_after_undo_redo(mut s, new_paths)
+            push_toast(mut s, "Renamed ${pairs.len()} items", true)
+        }
         .Err(err) => {
-            refresh_after_undo_redo(mut s, paths.clone())
-            return .Err(err)
+            refresh_after_undo_redo(mut s, paths)
+            push_toast(mut s, "Batch rename failed: ${err}", false)
         }
     }
-    push_undo(mut s, move rec)
-    capture_pending_undo_fingerprints(mut s)
-    s.undo.batch_rename_open = false
-    refresh_after_undo_redo(mut s, new_paths)
-    push_toast(mut s, "Renamed ${cnt} items", true)
-    .Ok(cnt)
+    true
 }
 
 pub fn update_undo_msg(mut s: AppState, move msg: UndoMsg) needs { std.sys.Fs } {
@@ -1330,8 +1332,7 @@ pub fn update_undo_msg(mut s: AppState, move msg: UndoMsg) needs { std.sys.Fs } 
         }
         .ConfirmBatchRename => {
             let paths = s.undo.batch_paths.clone()
-            match run_batch_rename_on_state(
-                mut s,
+            match compute_batch_rename_pairs(
                 paths,
                 s.undo.batch_mode,
                 s.undo.batch_find,
@@ -1340,7 +1341,7 @@ pub fn update_undo_msg(mut s: AppState, move msg: UndoMsg) needs { std.sys.Fs } 
                 s.undo.batch_format_base,
                 s.undo.batch_format_start,
             ) {
-                .Ok(_) => ()
+                .Ok(pairs) => s.undo.pending_batch_rename = .Some((paths, pairs))
                 .Err(err) => push_toast(mut s, "Batch rename failed: ${err}", false)
             }
         }

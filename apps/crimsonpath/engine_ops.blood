@@ -3078,6 +3078,9 @@ pub fn flush_pending_macos_ops(
     if tags_hydrate_pending_from_disk(mut s) {
         any_visual_update = true
     }
+    if flush_batch_rename(mut s) {
+        any_visual_update = true
+    }
     flush_undo_macos_ops(mut s)
     s.list_cols.reduce_motion = CpMacOs.reduce_motion() != 0
     if std.mem.take(mut s.list_cols.pending_col_menu) is .Some((mx, my)) {

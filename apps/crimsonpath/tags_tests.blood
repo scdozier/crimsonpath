@@ -1,0 +1,514 @@
+namespace crimsonpath
+
+priv fn tags_test_render_scene(s: AppState, dark: bool) -> (u64, u64) {
+    let cur = s.clone()
+    cur.theme = Theme.for_dark(dark)
+    let sess = ui.Session.open<AppMsg>(1024u64, 1280.0, 820.0)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(cur, mut shell, text, draw_app)
+    (shell.quads, shell.runs)
+}
+
+priv fn tags_test_read_raw_str(path: str) -> str needs { CpTags } {
+    let pb = std.bytes.of_str(path)
+    let buf = std.Vec.zeroed_u8(4096u64)
+    let rc = CpTags.read_raw(pb.view_of(), mut buf.view_of_mut())
+    if rc > 0 {
+        std.text.from_utf8_lossy(buf.view_of()[..rc.to_u64()])
+    } else {
+        ""
+    }
+}
+
+priv fn tags_test_read_nsurl_str(path: str) -> str needs { CpTags } {
+    let pb = std.bytes.of_str(path)
+    let buf = std.Vec.zeroed_u8(4096u64)
+    let rc = CpTags.read_nsurl_names(pb.view_of(), mut buf.view_of_mut())
+    if rc > 0 {
+        std.text.from_utf8_lossy(buf.view_of()[..rc.to_u64()])
+    } else {
+        ""
+    }
+}
+
+test "w3 tags: unified registry seeding, discovery merge, favorites, folder tint, and Settings JSON" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_tags_reg")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state(db, root, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Initial seed has 7 standard Finder colors + Work, Home, Important
+        let initial = tags_all(s)
+        assert initial.len() == 10u64
+        assert tag_color_for_name(s, "Red") == TAG_COLOR_RED
+        assert tag_color_for_name(s, "Blue") == TAG_COLOR_BLUE
+        assert tag_color_for_name(s, "Work") == TAG_COLOR_NONE
+        assert tag_is_untinted(s, "Work")
+        assert tag_hex_for_name(s, "Work") == ""
+        assert tags_favorites(s).len() == 7u64
+
+        // Read-only discovery merge adds new tag and fills untinted color without duplicating
+        let merged = tags_merge_discovered(mut s.settings, "Work\t4\t0\t1\nClientAlpha\t3\t1\t1\nRed\t6\t1\t1\n")
+        assert merged
+        assert tags_all(s).len() == 11u64
+        assert tag_color_for_name(s, "Work") == TAG_COLOR_BLUE
+        assert tag_color_for_name(s, "ClientAlpha") == TAG_COLOR_PURPLE
+
+        // Add custom untinted tag, toggle favorite, toggle sidebar visibility, toggle folder tinting
+        update(mut s, .Tag(.AddRegistryTag { name: "Notes", color: TAG_COLOR_NONE, show_in_sidebar: true, favorite: true }), mut cmds)
+        update(mut s, .Tag(.SetRegistryTagColor { name: "Important", color: TAG_COLOR_ORANGE }), mut cmds)
+        update(mut s, .Tag(.SetRegistryTagSidebar { name: "Gray", visible: false }), mut cmds)
+        update(mut s, .Tag(.SetTintFoldersByTag(true)), mut cmds)
+
+        assert tag_is_untinted(s, "Notes")
+        assert tag_color_for_name(s, "Important") == TAG_COLOR_ORANGE
+        assert !tags_is_sidebar_visible(s, "Gray")
+        assert s.settings.tint_folders_by_tag
+
+        // Toolbar spec and Settings JSON both come from the exact same unified registry
+        let tspec = tags_toolbar_spec(s)
+        assert tspec.contains("Notes\t0\t1")
+        assert tspec.contains("Important\t7\t0")
+        let sjson = settings_build_native_json(s)
+        assert sjson.contains("\"tint_folders_by_tag\":true")
+        assert sjson.contains("\"name\":\"Notes\"")
+        assert sjson.contains("\"favorite\":true")
+
+        // Persistence round-trip via SQLite store
+        let reloaded = open_app_state(db, root, 1_767_000_000_000_000_000i64, true)
+        assert reloaded.settings.tint_folders_by_tag
+        assert tag_color_for_name(reloaded, "Important") == TAG_COLOR_ORANGE
+        assert tags_lookup(reloaded, "Notes").is_some()
+        assert !tags_is_sidebar_visible(reloaded, "Gray")
+
+        // xattr formatting & parsing helpers
+        assert tag_format_xattr_entry("Red", TAG_COLOR_RED) == "Red\n6"
+        assert tag_format_xattr_entry("Work", TAG_COLOR_BLUE) == "Work\n4"
+        assert tag_format_xattr_entry("Notes", TAG_COLOR_NONE) == "Notes"
+        let (pn, pc) = tag_parse_xattr_entry("Work\n4")
+        assert pn == "Work" && pc == TAG_COLOR_BLUE
+        let (pn2, pc2) = tag_parse_xattr_entry("Notes")
+        assert pn2 == "Notes" && pc2 == TAG_COLOR_NONE
+    }
+}
+
+test "w3 tags: cp2test xattr Name+colorIdx format, preserves unrelated tags, NSURLTagNamesKey, and Settings remove never touches disk" {
+    provide { std.sys.Host, CpTags } {
+        let data_dir = "qa/artifacts/data"
+        std.sys.Fs.make_dir_all(data_dir)?
+        let f1 = "${data_dir}/cp2test-tags-xattr-a.txt"
+        let f2 = "${data_dir}/cp2test-tags-xattr-b.txt"
+        let prof_dir = "${data_dir}/cp2test-tags-prof"
+        std.sys.Fs.make_dir_all(prof_dir)?
+        std.sys.write_text(f1, "hello tag test a\n")?
+        std.sys.write_text(f2, "hello tag test b\n")?
+        defer {
+            let _ = try std.sys.Fs.remove(f1)
+            let _ = try std.sys.Fs.remove(f2)
+            let _ = try std.sys.Fs.remove("${prof_dir}/prof.db")
+            let _ = try std.sys.Fs.remove("${prof_dir}/prof.db-wal")
+            let _ = try std.sys.Fs.remove("${prof_dir}/prof.db-shm")
+            let _ = try std.sys.Fs.remove(prof_dir)
+        }
+
+        // Pre-seed unrelated Finder tags directly on disk (simulating Finder-applied tags)
+        let f1b = std.bytes.of_str(f1)
+        let pre1 = std.bytes.of_str("CustomTag\t0\nLegacyPurple\t3\n")
+        assert CpTags.write_raw(f1b.view_of(), pre1.view_of()) > 0
+        let f2b = std.bytes.of_str(f2)
+        let pre2 = std.bytes.of_str("KeepGreen\t2\n")
+        assert CpTags.write_raw(f2b.view_of(), pre2.view_of()) > 0
+
+        let db = "${prof_dir}/prof.db"
+        let s = open_app_state(db, data_dir, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Set "Work" to Blue (4) in the unified registry, then apply to f1
+        update(mut s, .Tag(.SetRegistryTagColor { name: "Work", color: TAG_COLOR_BLUE }), mut cmds)
+        update(mut s, .Tag(.OpenPopover { paths: [f1.clone()], x: 300.0, y: 180.0 }), mut cmds)
+        update(mut s, .Tag(.SetPopoverInput("Work")), mut cmds)
+        update(mut s, .Tag(.SubmitPopoverInput), mut cmds)
+        tags_flush_disk_ops(mut s)
+
+        // Verify xattr has "Work\t4" AND preserved "CustomTag\t0" and "LegacyPurple\t3"
+        let raw1 = tags_test_read_raw_str(f1)
+        assert raw1.contains("Work\t4")
+        assert raw1.contains("CustomTag\t0")
+        assert raw1.contains("LegacyPurple\t3")
+
+        // Verify macOS NSURLTagNamesKey reads them back identically
+        let nsurl1 = tags_test_read_nsurl_str(f1)
+        assert nsurl1.contains("Work")
+        assert nsurl1.contains("CustomTag")
+        assert nsurl1.contains("LegacyPurple")
+
+        // Apply untinted custom tag "Notes" (color 0) via popover
+        update(mut s, .Tag(.SetPopoverInput("Notes")), mut cmds)
+        update(mut s, .Tag(.SetPopoverNewColor(TAG_COLOR_NONE)), mut cmds)
+        update(mut s, .Tag(.SubmitPopoverInput), mut cmds)
+        tags_flush_disk_ops(mut s)
+        let raw1_notes = tags_test_read_raw_str(f1)
+        assert raw1_notes.contains("Notes\t0")
+        assert raw1_notes.contains("Work\t4")
+        assert raw1_notes.contains("CustomTag\t0")
+
+        // Remove "Work" from Settings list -> MUST NEVER remove "Work" from f1 on disk!
+        update(mut s, .Tag(.RemoveRegistryTag("Work")), mut cmds)
+        assert tags_lookup(s, "Work").is_none()
+        let raw1_after_rm = tags_test_read_raw_str(f1)
+        assert raw1_after_rm.contains("Work\t4")
+        assert raw1_after_rm.contains("CustomTag\t0")
+
+        // Multi-selection apply "Sprint" (Red=6) to f1 & f2 as ONE undoable op
+        update(mut s, .Tag(.OpenPopover { paths: [f1.clone(), f2.clone()], x: 300.0, y: 180.0 }), mut cmds)
+        update(mut s, .Tag(.SetPopoverInput("Sprint")), mut cmds)
+        update(mut s, .Tag(.SetPopoverNewColor(TAG_COLOR_RED)), mut cmds)
+        update(mut s, .Tag(.SubmitPopoverInput), mut cmds)
+        tags_flush_disk_ops(mut s)
+        assert tags_test_read_raw_str(f1).contains("Sprint\t6")
+        assert tags_test_read_raw_str(f1).contains("CustomTag\t0")
+        assert tags_test_read_raw_str(f2).contains("Sprint\t6")
+        assert tags_test_read_raw_str(f2).contains("KeepGreen\t2")
+
+        // Single Undo removes "Sprint" from BOTH f1 and f2 while preserving all unrelated tags
+        update(mut s, .UndoLastOp, mut cmds)
+        tags_flush_disk_ops(mut s)
+        let raw1_u = tags_test_read_raw_str(f1)
+        let raw2_u = tags_test_read_raw_str(f2)
+        assert !raw1_u.contains("Sprint")
+        assert raw1_u.contains("Work\t4")
+        assert raw1_u.contains("CustomTag\t0")
+        assert !raw2_u.contains("Sprint")
+        assert raw2_u.contains("KeepGreen\t2")
+
+        // Read-only discovery helper never errors
+        let dbuf = std.Vec.zeroed_u8(8192u64)
+        let drc = CpTags.discover_sync(mut dbuf.view_of_mut())
+        assert drc >= 0
+    }
+}
+
+test "w3 tags: hollow ring rendering, folder tinting, right-click menu Tags..., and popover real input" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_tags_ui")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let sub = cp.core.join_path(root, "cp2test-tinted-dir")
+        let doc = cp.core.join_path(root, "cp2test-notes.txt")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text(doc, "notes\n")?
+
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state(db, root, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Tag folder with Blue ("Work" = Blue) and doc with untinted "Notes" (color 0 = hollow ring)
+        update(mut s, .Tag(.SetRegistryTagColor { name: "Work", color: TAG_COLOR_BLUE }), mut cmds)
+        update(mut s, .Tag(.AddRegistryTag { name: "Notes", color: TAG_COLOR_NONE, show_in_sidebar: true, favorite: true }), mut cmds)
+        update(mut s, .ToggleFileColorTag { path: sub.clone(), tag: "Work" }, mut cmds)
+        update(mut s, .ToggleFileColorTag { path: doc.clone(), tag: "Notes" }, mut cmds)
+
+        // Folder tint disabled by default, enabled when setting is on
+        let dir_ent = cp.core.FsEntry { path: sub.clone(), name: "cp2test-tinted-dir", is_dir: true, tags: ["Work"] }
+        assert tags_folder_tint_color(s, dir_ent).is_none()
+        update(mut s, .Tag(.SetTintFoldersByTag(true)), mut cmds)
+        assert tags_folder_tint_color(s, dir_ent).is_some()
+        // Untinted tag does NOT tint folders
+        let untinted_dir = cp.core.FsEntry { path: sub.clone(), name: "cp2test-tinted-dir", is_dir: true, tags: ["Notes"] }
+        assert tags_folder_tint_color(s, untinted_dir).is_none()
+
+        // Render List view (with Tags column), Grid view, Inspector, Context Menu ("Tags…"), and Tags Popover in Light & Dark
+        s.panes[0u64].view_mode = .List
+        s.panes[0u64].selected_paths = [doc.clone()]
+        s.inspector_open = true
+        let (ql, rl) = tags_test_render_scene(s, false)
+        assert ql > 0u64 && rl > 0u64
+        let (qd, rd) = tags_test_render_scene(s, true)
+        assert qd > 0u64 && rd > 0u64
+
+        // Open right-click context menu over doc and verify it renders
+        s.ctx_menu_open = true
+        s.ctx_menu_path = .Some(doc.clone())
+        s.ctx_menu_x = 360.0
+        s.ctx_menu_y = 220.0
+        let (qc, rc) = tags_test_render_scene(s, false)
+        assert qc > 0u64 && rc > 0u64
+
+        // Open "Tags…" popover, type partial filter, and test real Escape key input via ui.Session
+        update(mut s, .Tag(.OpenPopover { paths: [doc.clone()], x: 360.0, y: 220.0 }), mut cmds)
+        update(mut s, .Tag(.SetPopoverInput("Wo")), mut cmds)
+        assert s.tag_ui.popover_open
+        assert any_modal_open(s)
+
+        let sess = ui.Session.open<AppMsg>(1024u64, 1280.0, 820.0)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        assert shell.quads > 0u64 && shell.runs > 0u64
+
+        // Send real Escape key input into the rendered scene and verify popover closes
+        sess.scene.input_with(
+            mut s,
+            ui.Input.Key {
+                key: .Escape,
+                mods: ui.Mods {},
+            },
+            draw_app,
+            { mut st, move msg, move c =>
+                let tmp_cmds = c
+                update(mut st, move msg, mut tmp_cmds)
+                tmp_cmds
+            },
+        )
+        assert !s.tag_ui.popover_open
+
+        // Re-open popover and send real Enter key after typing a new custom tag to verify SubmitPopoverInput via real keyboard event
+        update(mut s, .Tag(.OpenPopover { paths: [doc.clone()], x: 360.0, y: 220.0 }), mut cmds)
+        update(mut s, .Tag(.SetPopoverInput("QuickKeyTag")), mut cmds)
+        update(mut s, .Tag(.SetPopoverNewColor(TAG_COLOR_GREEN)), mut cmds)
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        sess.scene.input_with(
+            mut s,
+            ui.Input.Key {
+                key: .Enter,
+                mods: ui.Mods {},
+            },
+            draw_app,
+            { mut st, move msg, move c =>
+                let tmp_cmds = c
+                update(mut st, move msg, mut tmp_cmds)
+                tmp_cmds
+            },
+        )
+        assert tags_lookup(s, "QuickKeyTag").is_some()
+        assert tag_color_for_name(s, "QuickKeyTag") == TAG_COLOR_GREEN
+        assert tags_known_on_path(s, doc).contains("QuickKeyTag")
+    }
+}
+
+priv fn tags_test_on(mut s: AppState, move msg: AppMsg, move c: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tmp = c
+    update(mut s, move msg, mut tmp)
+    tmp
+}
+
+test "w3 tags: right-click context menu shows applied X dot, Remove caption on hover, and removes tag on click" {
+    provide { std.sys.Host, CpTags } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_ctx_tag")?
+        defer { tmp.close_quiet() }
+        let data_dir = tmp.path()
+        let doc = "${data_dir}/doc.txt"
+        let prof_dir = "${data_dir}/prof"
+        std.sys.Fs.make_dir_all(prof_dir)?
+        std.sys.write_text(doc, "ctx tag remove\n")?
+
+        // Seed lowercase "red" on disk (simulating Finder or external xattr case difference)
+        let db_doc = std.bytes.of_str(doc)
+        let pre = std.bytes.of_str("red\t6\nKeepBlue\t4\n")
+        assert CpTags.write_raw(db_doc.view_of(), pre.view_of()) > 0
+
+        let db = "${prof_dir}/prof.db"
+        let s = open_app_state(db, data_dir, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Hydrate from disk into live app state and open context menu
+        update(mut s, .OpenContextMenuFor { path: doc.clone(), x: 320.0, y: 120.0 }, mut cmds)
+        assert tags_hydrate_pending_from_disk(mut s)
+        assert tags_vec_contains_ci(tags_known_on_path(s, doc), "Red")
+        assert s.ctx_menu_open
+
+        let sess = ui.Session.open<AppMsg>(2048u64, 1280.0, 900.0)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+
+        let dots_id = ui.Id.root()
+            .child("cp_root")
+            .child("context_layer")
+            .child("placement")
+            .child("menu")
+            .child("actions")
+            .child("tag_block")
+            .child("tag_row")
+            .child("dots")
+        let dot0_id = dots_id.child("dot_0")
+        let dot1_id = dots_id.child("dot_1")
+
+        // Applied Red dot renders crisp white X inside the dot
+        assert sess.scene.rect_of(dot0_id.child("x_wrap")).is_some()
+        assert sess.scene.rect_of(dot1_id.child("x_wrap")).is_none()
+
+        let .Some(r0) = sess.scene.rect_of(dot0_id) else { assert false; return }
+        let .Some(r1) = sess.scene.rect_of(dot1_id) else { assert false; return }
+
+        // Hover unapplied Orange dot -> sets hover tag and renders caption
+        let _ = sess.scene.input_with(mut s, .Move { x: r1.x + r1.w * 0.5, y: r1.y + r1.h * 0.5 }, draw_app, tags_test_on)
+        assert s.tag_ui.ctx_hover_tag == .Some("Orange")
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let hint_id = ui.Id.root()
+            .child("cp_root")
+            .child("context_layer")
+            .child("placement")
+            .child("menu")
+            .child("actions")
+            .child("tag_block")
+            .child("tag_hint_row")
+            .child("tag_hint")
+        assert sess.scene.rect_of(hint_id).is_some()
+
+        // Hover applied Red dot -> shows Remove "Red" caption and audit stays clean
+        let _ = sess.scene.input_with(mut s, .Move { x: r0.x + r0.w * 0.5, y: r0.y + r0.h * 0.5 }, draw_app, tags_test_on)
+        assert s.tag_ui.ctx_hover_tag == .Some("Red")
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        assert sess.scene.rect_of(hint_id).is_some()
+        assert run_layout_audit(s).is_empty()
+
+        // Click Red dot -> removes "Red" (and disk "red") while preserving "KeepBlue"
+        let _ = sess.scene.input_with(mut s, .Down { x: r0.x + r0.w * 0.5, y: r0.y + r0.h * 0.5 }, draw_app, tags_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: r0.x + r0.w * 0.5, y: r0.y + r0.h * 0.5 }, draw_app, tags_test_on)
+        tags_flush_disk_ops(mut s)
+        assert !s.ctx_menu_open
+        assert s.tag_ui.ctx_hover_tag.is_none()
+        assert !tags_vec_contains_ci(tags_known_on_path(s, doc), "Red")
+        assert tags_vec_contains_ci(tags_known_on_path(s, doc), "KeepBlue")
+        let raw_after = tags_test_read_raw_str(doc)
+        assert !raw_after.contains("red\t") && !raw_after.contains("Red\t")
+        assert raw_after.contains("KeepBlue\t4")
+    }
+}
+
+test "w3 tags: dir_cache, search tag_cache, disk-only removal, inspector pills, toolbar csv, and >4 popover wrap" {
+    provide { std.sys.Host, CpTags } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_rm_all")?
+        defer { tmp.close_quiet() }
+        let data_dir = tmp.path()
+        let f1 = "${data_dir}/a.txt"
+        let f2 = "${data_dir}/b.txt"
+        let prof_dir = "${data_dir}/prof"
+        std.sys.Fs.make_dir_all(prof_dir)?
+        std.sys.write_text(f1, "a\n")?
+        std.sys.write_text(f2, "b\n")?
+
+        // Seed f1 with disk-only tag "DiskOnly" NOT yet cached in SQLite or pane entries
+        let f1b = std.bytes.of_str(f1)
+        assert CpTags.write_raw(f1b.view_of(), std.bytes.of_str("DiskOnly\t6\n").view_of()) > 0
+
+        let db = "${prof_dir}/prof.db"
+        let s = open_app_state(db, data_dir, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Explicit removal still deletes disk-only tag even when prev memory didn't cache it
+        update(mut s, .Tag(.RemoveFilesTag { paths: [f1.clone()], tag: "diskonly" }), mut cmds)
+        tags_flush_disk_ops(mut s)
+        assert tags_test_read_raw_str(f1).is_empty()
+
+        // Tag both f1 and f2 with 5 tags so popover wraps >4 pills and dir_cache/tag_cache get populated
+        let five: Vec<str> = ["Red", "Orange", "Yellow", "Green", "Blue"]
+        for t in five {
+            update(mut s, .Tag(.RemoveFilesTag { paths: [], tag: t.clone() }), mut cmds) // no-op guard
+            update(mut s, .OpenContextMenuFor { path: f1.clone(), x: 100.0, y: 100.0 }, mut cmds)
+            s.panes[0u64].selected_paths = [f1.clone(), f2.clone()]
+            update(mut s, .ToggleFileColorTag { path: f1.clone(), tag: t.clone() }, mut cmds)
+        }
+        tags_flush_disk_ops(mut s)
+        assert selected_tags_csv(s).contains("Red")
+        assert selected_tags_csv(s).contains("Blue")
+
+        // Populate search tag_cache and dir_cache stale-like snapshot, then remove "Red" via Inspector pill
+        s.search.tag_cache_name = "Red"
+        s.search.tag_cache_entries = s.panes[0u64].entries.clone()
+        cloud_dir_cache_store(mut s, data_dir, s.settings.show_hidden, s.panes[0u64].entries.clone())
+
+        s.panes[0u64].selected_paths = [f1.clone()]
+        s.inspector_open = true
+        let sess = ui.Session.open<AppMsg>(2048u64, 1280.0, 900.0)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+
+        // Inspector pill 0 ("Red") click removes "Red" and clears dir_cache/tag_cache resurrection
+        let pill_id = ui.Id.root()
+            .child("cp_root")
+            .child("shell_row")
+            .child("content_col")
+            .child("body_row")
+            .child("inspector_wrap")
+            .child("inspector_rail")
+            .child("facts")
+            .child("tags_row")
+            .child("tag_list")
+            .child("trow_0")
+            .child("tpill_0_0")
+        let .Some(pr) = sess.scene.rect_of(pill_id) else { assert false; return }
+        let _ = sess.scene.input_with(mut s, .Down { x: pr.x + pr.w * 0.5, y: pr.y + pr.h * 0.5 }, draw_app, tags_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: pr.x + pr.w * 0.5, y: pr.y + pr.h * 0.5 }, draw_app, tags_test_on)
+        tags_flush_disk_ops(mut s)
+
+        assert !tags_vec_contains_ci(tags_known_on_path(s, f1), "Red")
+        assert !tags_test_read_raw_str(f1).contains("Red\t")
+        assert s.search.tag_cache_name.is_empty()
+        assert s.search.tag_cache_entries.is_empty()
+        assert !selected_tags_csv(s).contains("Red")
+
+        // Multi-select Inspector pill 0 ("Orange") click removes "Orange" across both selected items, and UndoLastOp restores it live
+        s.panes[0u64].selected_paths = [f1.clone(), f2.clone()]
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let .Some(mpr) = sess.scene.rect_of(pill_id) else { assert false; return }
+        let _ = sess.scene.input_with(mut s, .Down { x: mpr.x + mpr.w * 0.5, y: mpr.y + mpr.h * 0.5 }, draw_app, tags_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: mpr.x + mpr.w * 0.5, y: mpr.y + mpr.h * 0.5 }, draw_app, tags_test_on)
+        tags_flush_disk_ops(mut s)
+        assert !tags_vec_contains_ci(tags_known_on_path(s, f1), "Orange")
+        assert !tags_vec_contains_ci(tags_known_on_path(s, f2), "Orange")
+        assert !tags_test_read_raw_str(f2).contains("Orange\t")
+        update(mut s, .UndoLastOp, mut cmds)
+        tags_flush_disk_ops(mut s)
+        assert tags_vec_contains_ci(tags_known_on_path(s, f1), "Orange")
+        assert tags_vec_contains_ci(tags_known_on_path(s, f2), "Orange")
+        assert selected_tags_csv(s).contains("Orange")
+        s.panes[0u64].selected_paths = [f1.clone()]
+
+        // Remaining 4 tags on f1 + add "Purple" -> 5 tags -> Tags... popover wraps onto second row (ap_row_1)
+        update(mut s, .ToggleFileColorTag { path: f1.clone(), tag: "Purple" }, mut cmds)
+        update(mut s, .Tag(.OpenPopover { paths: [f1.clone()], x: 360.0, y: 180.0 }), mut cmds)
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let pop_row1 = ui.Id.root()
+            .child("cp_root")
+            .child("tags_popover_root")
+            .child("placement")
+            .child("tags_popover_panel")
+            .child("applied_wrap")
+            .child("ap_row_1")
+        let .Some(ap1_pill) = sess.scene.rect_of(pop_row1.child("apill_1_0")) else { assert false; return }
+        let _ = sess.scene.input_with(mut s, .Down { x: ap1_pill.x + ap1_pill.w * 0.5, y: ap1_pill.y + ap1_pill.h * 0.5 }, draw_app, tags_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: ap1_pill.x + ap1_pill.w * 0.5, y: ap1_pill.y + ap1_pill.h * 0.5 }, draw_app, tags_test_on)
+        tags_flush_disk_ops(mut s)
+        assert !tags_vec_contains_ci(tags_known_on_path(s, f1), "Blue")
+
+        // Second pill on wrapped row ("Purple") shifts to apill_1_0 and is also clickable to remove
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let .Some(ap1_next) = sess.scene.rect_of(pop_row1.child("apill_1_0")) else { assert false; return }
+        let _ = sess.scene.input_with(mut s, .Down { x: ap1_next.x + ap1_next.w * 0.5, y: ap1_next.y + ap1_next.h * 0.5 }, draw_app, tags_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: ap1_next.x + ap1_next.w * 0.5, y: ap1_next.y + ap1_next.h * 0.5 }, draw_app, tags_test_on)
+        tags_flush_disk_ops(mut s)
+        assert !tags_vec_contains_ci(tags_known_on_path(s, f1), "Purple")
+        assert run_layout_audit(s).is_empty()
+    }
+}

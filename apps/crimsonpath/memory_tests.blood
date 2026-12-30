@@ -1,0 +1,293 @@
+namespace crimsonpath
+
+priv fn make_dummy_entries(count: u64, dir_every: u64) -> Vec<cp.core.FsEntry> {
+    let out: Vec<cp.core.FsEntry> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let is_dir = dir_every > 0u64 && (i % dir_every == 0u64)
+        let name = if is_dir { "folder_${i}" } else { "photo_${i}.png" }
+        let ext = if is_dir { "" } else { "png" }
+        let cat: cp.core.FileCategory = if is_dir { .Folder } else { .Image }
+        out.push(cp.core.FsEntry {
+            path: "/tmp/test/${name}",
+            name,
+            ext,
+            is_dir,
+            category: cat,
+            size_bytes: if is_dir { 0u64 } else { 4096u64 },
+            size_known: !is_dir,
+            modified_ns: 1700000000000000000i64 - (i.to_i64() * 1000000000i64),
+        })
+    }
+    out
+}
+
+test "virtual list and grid bound visible entry indices on large folders" {
+    let entries = make_dummy_entries(2000u64, 40u64)
+    let pane = PaneState {
+        id: 1u64,
+        path: "/tmp/test",
+        entries,
+        view_mode: .Grid,
+    }
+    let s = AppState {
+        win_w: 1360.0,
+        win_h: 860.0,
+        panes: [move pane],
+    }
+
+    // Grid view with folders scattered across 2000 entries must still return only ~40-60 visible indices.
+    let grid_vis = browser_pane_visible_indices(s, 0u64)
+    assert !grid_vis.is_empty()
+    assert grid_vis.len() < 120u64
+
+    // Scrolling moves the window forward and stays bounded.
+    browser_scroll_pane_by(mut s, 0u64, 1200.0)
+    assert s.panes[0u64].scroll_y > 0.0
+    let grid_vis_scrolled = browser_pane_visible_indices(s, 0u64)
+    assert !grid_vis_scrolled.is_empty()
+    assert grid_vis_scrolled.len() < 120u64
+
+    // List view also stays tightly bounded on 2000 entries.
+    s.panes[0u64].view_mode = .List
+    s.panes[0u64].scroll_y = 0.0
+    let list_vis = browser_pane_visible_indices(s, 0u64)
+    assert !list_vis.is_empty()
+    assert list_vis.len() < 80u64
+    assert list_vis[0u64] == 0u64
+
+    // Headless render of 2000 entries fits cleanly in compact Scene capacity (1024).
+    let sess = ui.Session.open<AppMsg>(1024u64, s.win_w, s.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    assert shell.quads > 20u64 && shell.quads < 1200u64
+}
+
+test "producer-agnostic LRU image cache enforces byte, count, and pressure budgets" {
+    let s = AppState {
+        win_w: 1360.0,
+        win_h: 860.0,
+        panes: [PaneState { id: 1u64, path: "/tmp/test", entries: make_dummy_entries(4u64, 0u64) }],
+    }
+
+    // Insert 120 images directly into image_ids + image_dims without calling mem_record_image_upload
+    // to verify producer-agnostic reconciliation works for any icon/thumbnail loader.
+    for i in 0u64..120u64 {
+        let key = "thumb:/tmp/other/img_${i}.png"
+        s.image_ids.insert(key.clone(), ui.ImageId { raw: (i + 1u64).to_u32() })
+        s.image_dims.insert(key, (128u32, 128u32))
+    }
+    // Also insert one currently visible key.
+    let live_key = "thumb:/tmp/test/photo_0.png"
+    s.image_ids.insert(live_key.clone(), ui.ImageId { raw: 999u32 })
+    s.image_dims.insert(live_key.clone(), (128u32, 128u32))
+
+    mem_reconcile_image_cache(mut s)
+    assert s.mem_cache.total_bytes == 121u64 * (128u64 * 128u64 * 4u64)
+
+    let live = mem_collect_live_image_keys(s)
+    assert live.contains_str(live_key)
+
+    // Normal pressure with evict_non_live=false trims count to <= MEM_IMAGE_MAX_ENTRIES_NORMAL while keeping live key.
+    let ev_normal = mem_select_eviction_keys(s, live.clone(), 0, false)
+    assert s.image_ids.len() - ev_normal.len() <= MEM_IMAGE_MAX_ENTRIES_NORMAL
+    assert !ev_normal.contains(live_key)
+
+    // Navigation/close trim (evict_non_live=true) immediately drops all 120 stale keys, keeping the live key.
+    let ev_nav = mem_select_eviction_keys(s, live.clone(), 0, true)
+    assert ev_nav.len() == 120u64
+    assert !ev_nav.contains(live_key)
+
+    // Critical memory pressure enforces strict critical budget.
+    let (crit_bytes, crit_entries) = mem_image_budget(2)
+    assert crit_bytes == MEM_IMAGE_MAX_BYTES_CRIT
+    assert crit_entries == MEM_IMAGE_MAX_ENTRIES_CRIT
+    let ev_crit = mem_select_eviction_keys(s, live, 2, false)
+    assert s.image_ids.len() - ev_crit.len() <= crit_entries
+}
+
+test "history, undo, overlay buffers, and inactive tabs compact cleanly" {
+    let s = AppState {
+        win_w: 1360.0,
+        win_h: 860.0,
+        panes: [PaneState { id: 1u64, path: "/tmp/a", entries: make_dummy_entries(20u64, 0u64) }],
+        peek_open: false,
+        peek_text: "large preview buffer",
+        search_open: false,
+    }
+    for i in 0u64..80u64 {
+        s.panes[0u64].history_back.push("/tmp/h_${i}")
+        s.undo_stack.push(cp.core.UndoRecord { id: i, label: "op_${i}" })
+    }
+    mem_bound_pane_history(mut s.panes[0u64])
+    mem_bound_undo_stacks(mut s)
+    assert s.panes[0u64].history_back.len() == MEM_MAX_HISTORY
+    assert s.undo_stack.len() == MEM_MAX_UNDO
+
+    mem_release_overlay_buffers(mut s)
+    assert s.peek_text.is_empty()
+    assert s.mem_cache.needs_trim
+
+    // Memory pressure compacts inactive tabs and marks their entries evicted for lazy reload.
+    ensure_win_mgr_init(mut s)
+    let inactive_tab = BrowserTab {
+        id: 2u64,
+        panes: [PaneState { id: 1u64, path: "/tmp/b", entries: make_dummy_entries(50u64, 0u64), macos_meta_done: true }],
+    }
+    s.win_mgr.windows[0u64].tabs.push(move inactive_tab)
+    mem_on_pressure(mut s, 1)
+    assert s.win_mgr.windows[0u64].tabs[1u64].panes[0u64].entries.is_empty()
+    assert s.win_mgr.windows[0u64].tabs[1u64].panes[0u64].entries_evicted
+}
+
+test "virtualized views preserve rename_anchor, drag targets, keyboard scroll-into-view, and shift range selection" {
+    let entries = make_dummy_entries(300u64, 10u64)
+    let s = AppState {
+        win_w: 1360.0,
+        win_h: 860.0,
+        panes: [PaneState { id: 1u64, path: "/tmp/test", entries, view_mode: .List }],
+    }
+    ensure_win_mgr_init(mut s)
+
+    let sess = ui.Session.open<AppMsg>(1024u64, s.win_w, s.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    // 1. List view at scroll_y = 0: rename_anchor and drag folder row targets work.
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    let r0 = rename_anchor(s, sess.scene, s.panes[0u64].entries[1u64].path)
+    assert r0 is .Some((n0, v0, false, true)) && n0.w > 10.0 && n0.h > 8.0 && n0.y >= v0.y && n0.y < v0.y + v0.h
+    let t_list0 = drag_collect_window_targets(s, sess.scene)
+    assert t_list0.contains("T\t${DRAG_TARGET_FOLDER_ROW}\t") && t_list0.contains("/tmp/test/folder_0")
+
+    // 2. List view after scrolling down: rename_anchor and drag targets find scrolled items.
+    browser_scroll_pane_by(mut s, 0u64, 2100.0)
+    assert s.panes[0u64].scroll_y > 1000.0
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    let vis_list = browser_pane_visible_indices(s, 0u64)
+    assert !vis_list.is_empty() && vis_list[0u64] > 50u64
+    let mid_list_ei = vis_list[vis_list.len() / 2u64]
+    let r_scrolled_list = rename_anchor(s, sess.scene, s.panes[0u64].entries[mid_list_ei].path)
+    assert r_scrolled_list is .Some((nl, vl, false, _)) && nl.w > 10.0 && nl.y >= vl.y - 40.0 && nl.y <= vl.y + vl.h + 40.0
+    let t_list_scrolled = drag_collect_window_targets(s, sess.scene)
+    assert t_list_scrolled.contains("T\t${DRAG_TARGET_FOLDER_ROW}\t")
+
+    // 3. Grid view at scroll_y = 0 and after scrolling: rename_anchor and folder card drag targets work.
+    s.panes[0u64].view_mode = .Grid
+    s.panes[0u64].scroll_y = 0.0
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    let r_gfolder = rename_anchor(s, sess.scene, "/tmp/test/folder_0")
+    assert r_gfolder is .Some((nf, vf, false, false)) && nf.w > 10.0 && nf.y >= vf.y && nf.y < vf.y + vf.h
+    let t_grid0 = drag_collect_window_targets(s, sess.scene)
+    assert t_grid0.contains("T\t${DRAG_TARGET_FOLDER_CARD}\t") && t_grid0.contains("/tmp/test/folder_0")
+
+    browser_scroll_pane_by(mut s, 0u64, 1800.0)
+    assert s.panes[0u64].scroll_y > 1000.0
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    let vis_grid = browser_pane_visible_indices(s, 0u64)
+    assert !vis_grid.is_empty()
+    let mid_grid_ei = vis_grid[vis_grid.len() / 2u64]
+    let r_gfile = rename_anchor(s, sess.scene, s.panes[0u64].entries[mid_grid_ei].path)
+    assert r_gfile is .Some((ng, vg, true, true)) && ng.w > 10.0 && ng.y >= vg.y - 60.0 && ng.y <= vg.y + vg.h + 60.0
+
+    // 4. Keyboard navigation scrolls off-screen selection into view, and shift selection spans off-screen items.
+    s.panes[0u64].view_mode = .List
+    s.panes[0u64].scroll_y = 0.0
+    provide { std.sys.Host } {
+        let cmds = ui.Cmds.new<AppMsg>()
+        let first_path = s.panes[0u64].entries[0u64].path.clone()
+        let far_path = s.panes[0u64].entries[200u64].path.clone()
+        update(mut s, .SelectEntry { pane: 0u64, path: first_path, multi: false, range: false }, mut cmds)
+        // Step down 60 items (well past the ~33 visible rows at 860pt height)
+        for _ in 0u64..60u64 {
+            select_step(mut s, 1i64, false)
+        }
+        assert s.panes[0u64].scroll_y > 400.0
+        let vis_after_keys = browser_pane_visible_indices(s, 0u64)
+        assert vis_after_keys.contains(60u64)
+
+        // Shift-click range selection across off-screen items (from anchor 0 to index 200)
+        s.panes[0u64].scroll_y = 0.0
+        update(mut s, .SelectEntry { pane: 0u64, path: s.panes[0u64].entries[0u64].path.clone(), multi: false, range: false }, mut cmds)
+        browser_scroll_pane_by(mut s, 0u64, 4000.0)
+        update(mut s, .SelectEntry { pane: 0u64, path: far_path, multi: false, range: true }, mut cmds)
+        assert s.panes[0u64].selected_paths.len() == 201u64
+    }
+
+    // 5. Smooth scrolling sweep has no blank frames across the entire list.
+    s.panes[0u64].view_mode = .List
+    s.panes[0u64].scroll_y = 0.0
+    for step in 0u64..40u64 {
+        let (rows, at, _) = browser_pane_virtual_window(s, 0u64, .None)
+        assert at.end > at.first && at.end <= rows.len()
+        browser_scroll_pane_by(mut s, 0u64, 200.0)
+    }
+}
+
+test "browser_pane_total_height matches virtual rows across all view modes and filters" {
+    let entries = make_dummy_entries(2000u64, 25u64)
+    let pane = PaneState {
+        id: 1u64,
+        path: "/tmp/test",
+        entries,
+        view_mode: .List,
+    }
+    let s = AppState {
+        win_w: 1360.0,
+        win_h: 860.0,
+        now_ns: 1700000000000000000i64,
+        panes: [move pane],
+    }
+    let (pane_w, pane_h) = browser_pane_viewport(s, 0u64)
+    let vh = std.num.max(60.0, pane_h)
+
+    let modes: Vec<cp.core.ViewMode> = [.List, .Grid, .GroupByKind, .GroupByDate]
+    for mode in modes {
+        s.panes[0u64].view_mode = mode
+        s.panes[0u64].filter_text = ""
+        s.panes[0u64].collapsed_groups = []
+        let (_, _, ref_max) = browser_pane_virtual_window(s, 0u64, .None)
+        let fast_h = browser_pane_total_height(s, 0u64, pane_w)
+        let fast_max = std.num.max(0.0, fast_h - vh)
+        assert std.f32.abs(fast_max - ref_max) < 0.01
+
+        // Also check with collapsed group and active filter
+        s.panes[0u64].collapsed_groups = ["Folders", "Older"]
+        s.panes[0u64].filter_text = "1"
+        let (_, _, ref_max2) = browser_pane_virtual_window(s, 0u64, .None)
+        let fast_h2 = browser_pane_total_height(s, 0u64, pane_w)
+        let fast_max2 = std.num.max(0.0, fast_h2 - vh)
+        assert std.f32.abs(fast_max2 - ref_max2) < 0.01
+    }
+
+    // Real Wheel input on a 2,000-entry list scrolls smoothly without rebuilding all virtual rows.
+    s.panes[0u64].view_mode = .List
+    s.panes[0u64].filter_text = ""
+    s.panes[0u64].collapsed_groups = []
+    s.panes[0u64].scroll_y = 0.0
+    let sess = ui.Session.open<AppMsg>(1024u64, s.win_w, s.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    sess.scene.input_with(
+        mut s,
+        ui.Input.Wheel { x: 600.0, y: 400.0, dy: 300.0, precise: true },
+        draw_app,
+        { mut st, move msg, move cmds =>
+            if msg is .ScrollPane { pane, dy } {
+                browser_scroll_pane_by(mut st, pane, dy)
+            }
+            cmds
+        },
+    )
+    assert s.panes[0u64].scroll_y > 0.0
+}

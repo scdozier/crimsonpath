@@ -1,0 +1,523 @@
+namespace crimsonpath
+
+priv fn chrome_text(mut v: ui.View<AppMsg>, key: str, text: str, w: ui.Sizing, ink: ui.Color, pt: f32, face: u8) {
+    let style = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(pt, face) })
+    v.text_box(key, text, w, ui.Sizing.hug(), style)
+}
+
+priv fn chrome_text_cap(mut v: ui.View<AppMsg>, key: str, text: str, w: ui.Sizing, ink: ui.Color, pt: f32, face: u8) {
+    let style = v.style(ui.Style { color: .Some(ink), text_trim: ui.TextTrim.Cap, font: ui.Font.sized(pt, face) })
+    v.text_box(key, text, w, ui.Sizing.hug(), style)
+}
+
+priv fn chrome_chip(mut v: ui.View<AppMsg>, th: Theme, key: str, label: str, selected: bool, move msg: AppMsg) {
+    let style = v.style(ui.Style {
+        bg: .Some(if selected { th.accent_soft } else { th.card_alt_bg }),
+        hover_bg: .Some(if selected { th.accent.with_alpha(0.22) } else { th.card_hover }),
+        pressed_bg: .Some(if selected { th.accent.with_alpha(0.30) } else { th.text.with_alpha(0.16) }),
+        border: .Some(if selected { th.accent.with_alpha(0.32) } else { chrome_soft_divider(th) }), border_w: 0.75,
+        color: .Some(if selected { th.accent_bright } else { th.text }), corners: .Capsule,
+        pad: ui.Insets.xy(8.0, 4.0), font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+    })
+    v.button_styled(key, label, style, move msg)
+}
+
+// Default Liquid Glass rim catch-light (kept 0-arg for cross-file callers).
+priv fn chrome_rim() -> ui.GlassRim {
+    ui.GlassRim { width: 0.85, glow_spread: 11.0, glow: 0.055, sheen: 0.42, corner: 0.28, wash: 0.03 }
+}
+
+priv fn chrome_surface_rim(th: Theme) -> ui.GlassRim {
+    if th.dark {
+        ui.GlassRim { width: 0.9, glow_spread: 14.0, glow: 0.065, sheen: 0.46, corner: 0.32, wash: 0.035 }
+    } else {
+        ui.GlassRim { width: 1.0, glow_spread: 14.0, glow: 0.14, sheen: 0.65, corner: 0.42, wash: 0.055 }
+    }
+}
+
+priv fn chrome_pill_rim(th: Theme) -> ui.GlassRim {
+    if th.dark {
+        ui.GlassRim { width: 0.9, glow_spread: 11.0, glow: 0.075, sheen: 0.56, corner: 0.38, wash: 0.045 }
+    } else {
+        ui.GlassRim { width: 0.95, glow_spread: 10.0, glow: 0.16, sheen: 0.72, corner: 0.48, wash: 0.07 }
+    }
+}
+
+// Luminous white rim ink so the Metal Liquid Glass shader derives true white specular highlights.
+priv fn chrome_glass_rim_ink(th: Theme) -> ui.Color {
+    if th.dark { ui.Color.from_rgb(0xffffffu32, 0.28) } else { ui.Color.from_rgb(0xffffffu32, 0.86) }
+}
+
+priv fn chrome_outer_contour(th: Theme) -> ui.Color {
+    if th.dark { ui.Color.from_rgb(0xffffffu32, 0.07) } else { ui.Color.from_rgb(0x000000u32, 0.08) }
+}
+
+priv fn chrome_soft_divider(th: Theme) -> ui.Color {
+    if th.dark { ui.Color.from_rgb(0xffffffu32, 0.09) } else { ui.Color.from_rgb(0x000000u32, 0.065) }
+}
+
+priv fn chrome_glass_border(th: Theme) -> ui.Color {
+    chrome_soft_divider(th)
+}
+
+priv fn chrome_icon(mut v: ui.View<AppMsg>, th: Theme, key: str, icon: IconKind, label: str, move msg: AppMsg) {
+    let style = v.style(ui.Style { hover_bg: .Some(th.sidebar_hover), pressed_bg: .Some(th.text.with_alpha(0.16)), corners: .Capsule })
+    v.row(key, ui.Box { style, w: ui.Sizing.hug(), h: ui.Sizing.fixed(26.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        icon_view_weighted(mut v, "icon", icon, 18.0, 14.5, ui.FACE_MEDIUM, th.text_secondary)
+        if !label.is_empty() { chrome_text_cap(mut v, "title", label, ui.Sizing.hug(), th.text_secondary, 11.5, ui.FACE_MEDIUM) }
+    }
+}
+
+priv fn chrome_field(mut v: ui.View<AppMsg>, th: Theme) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(th.field_bg), border: .Some(th.field_border), border_w: 1.0, radius: 7.0,
+        color: .Some(th.text), caret_ink: .Some(th.accent), pad: ui.Insets.xy(8.0, 3.0), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+}
+
+priv fn chrome_divider(mut v: ui.View<AppMsg>, th: Theme, key: str) {
+    let line = v.style(ui.Style { bg: .Some(chrome_soft_divider(th)) })
+    v.rect(key, ui.Box { style: line, w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(16.0) })
+}
+
+priv fn chrome_rule(mut v: ui.View<AppMsg>, th: Theme) {
+    let line = v.style(ui.Style { bg: .Some(chrome_soft_divider(th)) })
+    v.rect("hairline", ui.Box { style: line, h: ui.Sizing.fixed(1.0) })
+}
+
+pub fn draw_splitter_handle(key: str, is_sidebar: bool, th: Theme, mut v: ui.View<AppMsg>) {
+    if is_sidebar {
+        glass_draw_splitter(key, th, mut v)
+        return
+    }
+    let base = chrome_soft_divider(th)
+    let hov = th.accent.with_alpha(0.35)
+    let style = v.style(ui.Style { bg: .Some(base), hover_bg: .Some(hov) })
+    v.rect(key, ui.Box { style, w: ui.Sizing.fixed(SPLITTER_W), h: ui.Sizing.fill() })
+    v.on_drag { ev =>
+        .Some(AppMsg.DragSplitter(ev))
+    }
+}
+
+priv fn chrome_section(mut v: ui.View<AppMsg>, th: Theme, title: str) {
+    let ink = th.text_secondary.with_alpha(if th.dark { 0.72 } else { 0.78 })
+    v.row(title, ui.Box { h: ui.Sizing.fixed(30.0), align: .End, pad: ui.Insets { left: 10.0, right: 6.0, top: 10.0, bottom: 3.0, specified: true } }) { mut v =>
+        chrome_text_cap(mut v, "label", title, ui.Sizing.hug(), ink, 11.5, ui.FACE_SEMIBOLD)
+    }
+}
+
+// Finder's section header: click to fold; the chevron (and add button) reveal on hover, or chevron stays while folded.
+priv fn chrome_disclosure_with(mut v: ui.View<AppMsg>, s: AppState, title: str, addable: bool, left_pad: f32, top_pad: f32) -> bool {
+    let th = s.theme
+    let closed = s.settings.collapsed_sections.contains(title)
+    let ink = th.text_secondary.with_alpha(if th.dark { 0.74 } else { 0.78 })
+    let header = v.style(ui.Style { radius: 6.0 })
+    v.row(title, ui.Box { style: header, h: ui.Sizing.fixed(22.0 + top_pad), align: .Center, gap: 4.0, pad: ui.Insets { left: left_pad, right: 4.0, top: top_pad, bottom: 2.0, specified: true } }) { mut v =>
+        v.on_click(.ToggleSection(title.clone()))
+        chrome_text_cap(mut v, "label", title, ui.Sizing.fill(), ink, 11.5, ui.FACE_SEMIBOLD)
+        if addable {
+            let add_st = v.style(ui.Style {
+                opacity: 0.0,
+                hover_opacity: .Some(1.0),
+                inherit_hover: true,
+                hover_bg: .Some(th.sidebar_hover),
+                corners: .Circle,
+            })
+            v.row("add", ui.Box { style: add_st, w: ui.Sizing.fixed(20.0), h: ui.Sizing.fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.OpenNewWorkspaceModal)
+                icon_view_weighted(mut v, "plus", .Plus, 16.0, 13.5, ui.FACE_MEDIUM, th.text_secondary)
+            }
+        }
+        let reveal = v.style(ui.Style { opacity: if closed { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true })
+        v.row("chevron", ui.Box { style: reveal, w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+            icon_view_weighted(mut v, "glyph", if closed { .ChevronRight } else { .ChevronDown }, 14.0, 11.5, ui.FACE_SEMIBOLD, ink)
+        }
+    }
+    !closed
+}
+
+priv fn chrome_disclosure(mut v: ui.View<AppMsg>, s: AppState, title: str, addable: bool) -> bool {
+    chrome_disclosure_with(mut v, s, title, addable, 10.0, 10.0)
+}
+
+priv fn chrome_nav(mut v: ui.View<AppMsg>, th: Theme, key: str, label: str, icon: Option<IconKind>, dot: ui.Color, badge: Option<u64>, selected: bool, move msg: AppMsg) {
+    chrome_nav_item(mut v, th, key, label, icon, th.accent, dot, badge, selected, "", false, .None, move msg)
+}
+
+// A nav row whose `path`, when not empty, gets the Finder right-click menu and ring.
+priv fn chrome_place(mut v: ui.View<AppMsg>, s: AppState, key: str, label: str, icon: IconKind, tint: ui.Color, path: str, selected: bool, move msg: AppMsg) {
+    let ringed = s.ctx_menu_open && s.ctx_menu_sidebar && s.ctx_menu_path is .Some(p) && p == path
+    let cloud_ring: Option<ui.ImageId> = if key == "icloud" && s.cloud.agg_active_transfers > 0u32 {
+        let bucket = std.num.min(100u32, ((s.cloud.agg_progress_pct + 5u32) / 10u32) * 10u32)
+        let mode = if s.theme.dark { "d" } else { "l" }
+        s.image_ids.lookup("ring:${mode}:${bucket}")
+    } else {
+        .None
+    }
+    chrome_nav_item(mut v, s.theme, key, label, .Some(icon), tint, tint, .None, selected, path, ringed, cloud_ring, move msg)
+}
+
+priv fn chrome_nav_item(mut v: ui.View<AppMsg>, th: Theme, key: str, label: str, icon: Option<IconKind>, tint: ui.Color, dot: ui.Color, badge: Option<u64>, selected: bool, path: str, ringed: bool, cloud_ring: Option<ui.ImageId>, move msg: AppMsg) {
+    let ink = if selected { th.sidebar_selected_text } else { th.text }
+    let style = v.style(ui.Style { bg: if selected { .Some(th.sidebar_selected) } else { .Some(ui.Color.clear()) },
+        hover_bg: .Some(if selected { th.sidebar_selected } else { th.sidebar_hover }), corners: .Squircle, radius: 9.0,
+        border: .Some(if ringed { th.accent } else { ui.Color.clear() }), border_w: 2.0 })
+    v.row(key, ui.Box { style, h: ui.Sizing.fixed(30.0), align: .Center, gap: 9.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        if icon is .Some(glyph) {
+            icon_view_weighted(mut v, "icon", glyph, 20.0, 16.0, if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, tint)
+        } else {
+            let mark = v.style(ui.Style { bg: .Some(dot), corners: .Circle })
+            v.row("dot_slot", ui.Box { w: ui.Sizing.fixed(20.0), h: ui.Sizing.fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+                v.rect("dot", ui.Box { style: mark, w: ui.Sizing.fixed(11.0), h: ui.Sizing.fixed(11.0) })
+            }
+        }
+        chrome_text_cap(mut v, "label", label, ui.Sizing.fill(), ink, 13.0, if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+        if cloud_ring is .Some(rimg) && rimg != ui.ImageId.none() {
+            let rst = v.style(ui.Style {})
+            v.image_styled("cloud_agg_ring", ui.Size { w: 14.0, h: 14.0 }, rimg, rst)
+        }
+        if badge is .Some(n) {
+            let pill_bg = if selected {
+                if th.dark { ui.Color.from_rgb(0x4b4b54u32, 0.9) } else { ui.Color.from_rgb(0x000000u32, 0.08) }
+            } else {
+                if th.dark { ui.Color.from_rgb(0xffffffu32, 0.08) } else { ui.Color.from_rgb(0x000000u32, 0.06) }
+            }
+            let pill_ink = if selected { th.sidebar_selected_text } else { th.text_secondary }
+            let pill = v.style(ui.Style { bg: .Some(pill_bg), corners: .Capsule })
+            let cnt_st = v.style(ui.Style { color: .Some(pill_ink), text_trim: ui.TextTrim.Cap, font: ui.Font.sized(10.5, ui.FACE_MEDIUM) })
+            v.row("count_pill", ui.Box { style: pill, w: ui.Sizing.hug(), h: ui.Sizing.fixed(18.0), align: .Center, justify: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                v.text("count", "${n}", cnt_st)
+            }
+        }
+    }
+    if !path.is_empty() { sidebar_input(mut v, path) }
+}
+
+pub fn draw_sidebar(s: AppState, mut v: ui.View<AppMsg>) {
+    glass_draw_sidebar(s, mut v)
+}
+
+// Icon-only control: the invisible button owns the hit target, focus ring and accessible name.
+priv fn chrome_tool_inner(mut v: ui.View<AppMsg>, th: Theme, key: str, icon: IconKind, label: str, selected: bool, enabled: bool, segmented: bool, move msg: AppMsg) {
+    v.stack(key, ui.Box { w: ui.Sizing.fixed(32.0), h: ui.Sizing.fixed(26.0) }) { mut v =>
+        let sel_bg = if segmented {
+            if th.dark { ui.Color.from_rgb(0xffffffu32, 0.20) } else { ui.Color.from_rgb(0xffffffu32, 0.94) }
+        } else {
+            if th.dark { ui.Color.from_rgb(0xffffffu32, 0.16) } else { ui.Color.from_rgb(0x000000u32, 0.09) }
+        }
+        let sel_border = if segmented {
+            if th.dark { ui.Color.from_rgb(0xffffffu32, 0.14) } else { ui.Color.from_rgb(0x000000u32, 0.08) }
+        } else {
+            ui.Color.clear()
+        }
+        let hov_bg = if th.dark { ui.Color.from_rgb(0xffffffu32, 0.09) } else { ui.Color.from_rgb(0x000000u32, 0.055) }
+        let style = v.style(ui.Style {
+            bg: .Some(if selected { sel_bg } else { ui.Color.clear() }),
+            hover_bg: .Some(if !enabled { ui.Color.clear() } else if selected { sel_bg } else { hov_bg }),
+            border: .Some(if selected && segmented { sel_border } else { ui.Color.clear() }),
+            border_w: if selected && segmented { 0.75 } else { 0.0 },
+            shadow_blur: if selected && segmented && !th.dark { 3.0 } else { 0.0 },
+            shadow_dy: if selected && segmented && !th.dark { 0.5 } else { 0.0 },
+            shadow_alpha: if selected && segmented && !th.dark { 0.08 } else { 0.0 },
+            corners: .Capsule, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8),
+        })
+        v.button_box("action", label, ui.Sizing.fill(), ui.Sizing.fill(), style, move msg)
+        let glyph_ink = if !enabled {
+            th.text_muted.with_alpha(0.38)
+        } else if selected {
+            th.text
+        } else {
+            th.text_secondary
+        }
+        v.col("glyph", ui.Box { h: ui.Sizing.fill(), align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            icon_view_weighted(mut v, "icon", icon, 20.0, 16.0, ui.FACE_MEDIUM, glyph_ink)
+        }
+    }
+}
+
+priv fn chrome_tool(mut v: ui.View<AppMsg>, th: Theme, key: str, icon: IconKind, label: str, selected: bool, move msg: AppMsg) {
+    chrome_tool_inner(mut v, th, key, icon, label, selected, true, false, move msg)
+}
+
+priv fn chrome_capsule(mut v: ui.View<AppMsg>, th: Theme, key: str, body: |mut ui.View<AppMsg>| -> ()) {
+    let cap_bg = if th.dark { ui.Color.from_rgb(0x34343eu32, 0.58) } else { ui.Color.from_rgb(0xffffffu32, 0.62) }
+    let outer = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(if th.dark { 0x000000u32 } else { 0xffffffu32 }, 0.01)),
+        border: .Some(chrome_outer_contour(th)),
+        border_w: 0.5,
+        corners: .Capsule,
+        shadow_blur: 8.0,
+        shadow_dy: 1.5,
+        shadow_alpha: if th.dark { 0.28 } else { 0.08 },
+    })
+    let inner = v.style(ui.Style {
+        bg: .Some(cap_bg),
+        border: .Some(chrome_glass_rim_ink(th)),
+        border_w: 1.0,
+        corners: .Capsule,
+        glass: .Pill,
+        glass_rim: .Some(chrome_pill_rim(th)),
+    })
+    v.row(key, ui.Box { style: outer, w: ui.Sizing.hug(), h: ui.Sizing.fixed(32.0), align: .Center }) { mut v =>
+        v.row("glass", ui.Box { style: inner, w: ui.Sizing.hug(), h: ui.Sizing.fill(), align: .Center, gap: 2.0, pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
+            body(mut v)
+        }
+    }
+}
+
+priv fn chrome_search_bar(mut v: ui.View<AppMsg>, s: AppState, th: Theme, folder: bool) {
+    let search_fill = if th.dark { ui.Color.from_rgb(0x30303au32, 0.62) } else { ui.Color.from_rgb(0xefeff4u32, 0.72) }
+    let outer = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(if th.dark { 0x000000u32 } else { 0xffffffu32 }, 0.01)),
+        border: .Some(chrome_outer_contour(th)),
+        border_w: 0.75,
+        corners: .Capsule,
+        shadow_blur: 4.0,
+        shadow_dy: 1.0,
+        shadow_alpha: if th.dark { 0.20 } else { 0.04 },
+    })
+    let inner = v.style(ui.Style {
+        bg: .Some(search_fill),
+        border: .Some(chrome_glass_rim_ink(th).with_alpha(if th.dark { 0.20 } else { 0.65 })),
+        border_w: 0.75,
+        corners: .Capsule,
+        glass: .Pill,
+        glass_rim: .Some(chrome_pill_rim(th)),
+    })
+    v.row("find", ui.Box { style: outer, w: ui.Sizing.fixed(200.0), h: ui.Sizing.fixed(32.0), align: .Center }) { mut v =>
+        v.row("glass", ui.Box { style: inner, w: ui.Sizing.fill(), h: ui.Sizing.fill(), align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.stack("search", ui.Box { w: ui.Sizing.fixed(22.0), h: ui.Sizing.fixed(24.0) }) { mut v =>
+                let btn_st = v.style(ui.Style { hover_bg: .Some(th.sidebar_hover), corners: .Circle, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
+                v.button_box("action", "Search everywhere (⌘F)", ui.Sizing.fill(), ui.Sizing.fill(), btn_st, .OpenGlobalSearch)
+                v.col("glyph", ui.Box { h: ui.Sizing.fill(), align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    icon_view_weighted(mut v, "icon", .Search, 18.0, 15.0, ui.FACE_MEDIUM, th.text_muted)
+                }
+            }
+            if folder && active_pane_view(s) is .Some(pane) {
+                let idx = s.active_pane_idx
+                let style = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear()),
+                    color: .Some(th.text),
+                    caret_ink: .Some(th.accent),
+                    radius: 10.0,
+                    pad: ui.Insets.xy(2.0, 3.0),
+                    font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+                })
+                v.field("filter", "Search", pane.filter_text, ui.FieldSpec { style, w: ui.Sizing.fill(), h: ui.Sizing.fixed(26.0) }, { move text =>
+                    AppMsg.SetPaneFilter { pane: idx, text }
+                })
+                v.on_key(.Char { ch: 122u32 }, ui.Mods { ctrl: true }, .Noop)
+                if !pane.filter_text.is_empty() {
+                    let clr_st = v.style(ui.Style { hover_bg: .Some(th.sidebar_hover), corners: .Circle })
+                    v.row("clear_filter", ui.Box { style: clr_st, w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(.SetPaneFilter { pane: idx, text: "" })
+                        icon_view_weighted(mut v, "x", .X, 13.0, 10.5, ui.FACE_SEMIBOLD, th.text_muted)
+                    }
+                }
+            } else {
+                let trigger = v.style(ui.Style { color: .Some(th.text_muted), text_trim: ui.TextTrim.Cap, pad: ui.Insets.xy(2.0, 0.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+                v.button_box("open_search", "Search", ui.Sizing.fill(), ui.Sizing.fill(), trigger, .OpenGlobalSearch)
+            }
+        }
+    }
+}
+
+pub fn draw_toolbar(s: AppState, mut v: ui.View<AppMsg>) {
+    glass_draw_toolbar_slot(s, mut v)
+}
+
+priv fn chrome_inspector_fact(mut v: ui.View<AppMsg>, th: Theme, key: str, label: str, val: str) {
+    v.row(key, ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+        chrome_text(mut v, "k", label, ui.Sizing.hug(), th.text_muted, 12.0, ui.FACE_REGULAR)
+        let vst = v.style(ui.Style { color: .Some(th.text_secondary), text_align: .Some(.Right), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+        v.text_box("v", val, ui.Sizing.fill(), ui.Sizing.hug(), vst)
+    }
+}
+
+pub fn draw_inspector(s: AppState, mut v: ui.View<AppMsg>) {
+    let .Some(pane) = active_pane_view(s) else { return }
+    let sel_ent: Option<cp.core.FsEntry> = .None
+    if !pane.selected_paths.is_empty() {
+        let sp = pane.selected_paths[0]
+        for ent in pane.entries {
+            if ent.path == sp {
+                sel_ent = .Some(ent.clone())
+                break
+            }
+        }
+    }
+    let .Some(ent) = sel_ent else { return }
+    let th = s.theme
+    let bg = v.style(ui.Style { bg: .Some(th.card_bg), clip_children: true })
+
+    v.row("inspector_wrap", ui.Box { w: ui.Sizing.fixed(248.0), h: ui.Sizing.fill() }) { mut v =>
+        let rule = v.style(ui.Style { bg: .Some(chrome_soft_divider(th)) })
+        v.rect("left_rule", ui.Box { style: rule, w: ui.Sizing.fixed(1.0), h: ui.Sizing.fill() })
+        v.col("inspector_rail", ui.Box { style: bg, w: ui.Sizing.fill(), h: ui.Sizing.fill(), gap: 12.0, pad: ui.Insets.all(14.0) }) { mut v =>
+            v.row("header", ui.Box { align: .Center }) { mut v =>
+                chrome_text_cap(mut v, "title", "Info", ui.Sizing.fill(), th.text_secondary, 12.5, ui.FACE_SEMIBOLD)
+                chrome_icon(mut v, th, "close", .X, "", .ToggleInspector)
+            }
+            let thumb = "thumb:${ent.path}"
+            v.col("preview_box", ui.Box { h: ui.Sizing.fixed(156.0), align: .Center, justify: .Center, pad: ui.Insets.all(6.0) }) { mut v =>
+                if s.image_ids.contains_str(thumb) && s.image_ids.lookup(thumb) is .Some(img) {
+                    let (iw, ih) = s.image_dims.lookup(thumb) ?? (1u32, 1u32)
+                    let sc = std.num.min(204.0 / std.num.max(1u32, iw).to_f32(), 140.0 / std.num.max(1u32, ih).to_f32())
+                    let img_st = v.style(ui.Style { radius: 6.0, border: .Some(chrome_soft_divider(th)), border_w: 1.0 })
+                    v.image_styled("thumb", ui.Size { w: iw.to_f32() * sc, h: ih.to_f32() * sc }, img, img_st)
+                } else if !ent.is_dir && !ent.is_package && !s.inspector_text.is_empty() {
+                    let snip_box = v.style(ui.Style { bg: .Some(th.canvas_bg), border: .Some(chrome_soft_divider(th)), border_w: 1.0, radius: 8.0, clip_children: true })
+                    let snip_st = v.style(ui.Style { color: .Some(th.text_secondary), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+                    v.col("excerpt_card", ui.Box { style: snip_box, h: ui.Sizing.fill(), pad: ui.Insets.all(8.0) }) { mut v =>
+                        v.text_box("excerpt", s.inspector_text.clone(), ui.Sizing.fill(), ui.Sizing.fill(), snip_st)
+                    }
+                } else {
+                    browser_entry_art(s, ent, 96.0, 96.0, false, mut v)
+                }
+            }
+            v.col("identity", ui.Box { gap: 3.0 }) { mut v =>
+                chrome_text(mut v, "name", cp.core.FsEntry.shown_name(ent), ui.Sizing.fill(), th.text, 14.0, ui.FACE_SEMIBOLD)
+                let kind_lbl = if ent.is_dir {
+                    let cnt = pane.dir_counts.lookup(ent.path) ?? (ent.item_count ?? 0u64)
+                    let w = if cnt == 1u64 { "item" } else { "items" }
+                    "Folder · ${cnt} ${w}"
+                } else {
+                    "${browser_entry_kind_label(ent)} · ${browser_entry_size_label(ent)}"
+                }
+                chrome_text(mut v, "meta", kind_lbl, ui.Sizing.fill(), th.text_muted, 12.0, ui.FACE_REGULAR)
+            }
+            v.row("actions", ui.Box { gap: 6.0 }) { mut v =>
+                chrome_chip(mut v, th, "open", "Open", false, .ActivateEntry { pane: s.active_pane_idx, path: ent.path.clone() })
+                chrome_chip(mut v, th, "peek", "Peek", false, .OpenPeek(ent.path.clone()))
+                chrome_chip(mut v, th, "copy", "Copy Path", false, .CopySelectedPath)
+            }
+            chrome_rule(mut v, th)
+            if chrome_disclosure_with(mut v, s, "Information", false, 0.0, 2.0) { v.col("facts", ui.Box { gap: 6.0 }) { mut v =>
+                chrome_inspector_fact(mut v, th, "mod", "Modified", if ent.modified_str.is_empty() { cp.core.format_finder_date_ns_in_tz(ent.modified_ns, s.now_ns, s.local_tz) } else { ent.modified_str.clone() })
+                if ent.category == .Pdf && s.inspector_pdf_pages > 0u64 {
+                    chrome_inspector_fact(mut v, th, "pages", "Pages", "${s.inspector_pdf_pages}")
+                } else if ent.category == .Image {
+                    if s.image_dims.lookup(thumb) is .Some((iw, ih)) {
+                        chrome_inspector_fact(mut v, th, "dims", "Dimensions", "${iw} × ${ih}")
+                    }
+                } else if ent.is_dir {
+                    let cnt = pane.dir_counts.lookup(ent.path) ?? (ent.item_count ?? 0u64)
+                    chrome_inspector_fact(mut v, th, "items", "Contents", "${cnt} items")
+                }
+                chrome_inspector_fact(mut v, th, "where", "Where", finder_location_title(s, cp.core.path_parent(ent.path)))
+                if !ent.tags.is_empty() {
+                    chrome_inspector_fact(mut v, th, "tags", "Tags", std.text.join(ent.tags, ", "))
+                }
+            } }
+        }
+    }
+}
+
+// Compact Finder-style native icon-size slider for Grid view (Small / Medium / Large).
+priv fn chrome_icon_slider(mut v: ui.View<AppMsg>, th: Theme, scale: cp.core.IconScale) {
+    let frac: f32 = match scale { .Small => 0.0, .Medium => 0.5, .Large => 1.0 }
+    let track_w: f32 = 60.0
+    let thumb_d: f32 = 11.0
+    let lead_w = (track_w - thumb_d) * frac
+    let track_col = if th.dark { ui.Color.from_rgb(0xffffffu32, 0.22) } else { ui.Color.from_rgb(0x000000u32, 0.14) }
+    let fill_col = th.accent.with_alpha(0.85)
+    let thumb_bg = if th.dark { ui.Color.from_rgb(0xe5e5eau32, 1.0) } else { ui.Color.from_rgb(0xffffffu32, 1.0) }
+    let thumb_b = if th.dark { ui.Color.from_rgb(0x000000u32, 0.25) } else { ui.Color.from_rgb(0x000000u32, 0.18) }
+    let track_st = v.style(ui.Style { bg: .Some(track_col), corners: .Capsule })
+    let fill_st = v.style(ui.Style { bg: .Some(fill_col), corners: .Capsule })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(thumb_bg),
+        border: .Some(thumb_b),
+        border_w: 0.75,
+        corners: .Circle,
+        shadow_blur: 2.5,
+        shadow_dy: 0.5,
+        shadow_alpha: 0.18,
+    })
+    let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
+    v.stack("icon_size_slider", ui.Box { w: ui.Sizing.fixed(track_w), h: ui.Sizing.fixed(18.0) }) { mut v =>
+        v.row("visual", ui.Box { h: ui.Sizing.fill(), align: .Center }) { mut v =>
+            v.decorative()
+            v.stack("track_stack", ui.Box { w: ui.Sizing.fixed(track_w), h: ui.Sizing.fixed(thumb_d) }) { mut v =>
+                v.row("track_wrap", ui.Box { h: ui.Sizing.fill(), align: .Center }) { mut v =>
+                    v.row("track", ui.Box { style: track_st, w: ui.Sizing.fixed(track_w), h: ui.Sizing.fixed(3.0) }) { mut v =>
+                        if lead_w + thumb_d * 0.5 > 0.5 {
+                            v.rect("fill", ui.Box { style: fill_st, w: ui.Sizing.fixed(lead_w + thumb_d * 0.5), h: ui.Sizing.fixed(3.0) })
+                        }
+                    }
+                }
+                v.row("thumb_wrap", ui.Box { h: ui.Sizing.fill(), align: .Center, pad: ui.Insets { left: lead_w, right: 0.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                    v.rect("thumb", ui.Box { style: thumb_st, w: ui.Sizing.fixed(thumb_d), h: ui.Sizing.fixed(thumb_d) })
+                }
+            }
+        }
+        v.row("hits", ui.Box { w: ui.Sizing.fixed(track_w), h: ui.Sizing.fill() }) { mut v =>
+            v.button_box("smaller", "Smaller icons", ui.Sizing.fill(), ui.Sizing.fill(), hit_st, .StepIconScale(-1i8))
+            v.button_box("larger", "Larger icons", ui.Sizing.fill(), ui.Sizing.fill(), hit_st, .StepIconScale(1i8))
+        }
+    }
+}
+
+pub fn draw_status_bar(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let bg = v.style(ui.Style { bg: .Some(th.canvas_bg) })
+    let has_toast = !s.status_toast.is_empty()
+    v.col("status", ui.Box { style: bg, h: ui.Sizing.fixed(STATUS_BAR_H) }) { mut v =>
+        chrome_rule(mut v, th)
+        v.row("line", ui.Box { h: ui.Sizing.fill(), align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            let free = std.num.max(s.mac_info.disk_free_bytes, s.disk_breakdown.free_bytes)
+            let total = std.num.max(s.mac_info.disk_total_bytes, s.disk_breakdown.total_bytes)
+            let metrics = compute_sidebar_storage(total, free)
+            let available = if free > 0u64 { "${cp.core.format_bytes(free)} available" } else { "" }
+            let space_ink = match metrics.level {
+                .Low => th.warning
+                .Critical => th.danger
+                .Normal => th.text_secondary
+            }
+            if s.active_tab == .Folder && active_pane_view(s) is .Some(pane) {
+                let query = cp.core.ascii_lower(pane.filter_text.trim())
+                let count = 0u64
+                for ent in pane.entries {
+                    if browser_matches(ent, query) && pages_downloads_entry_matches(s, pane, ent) { count += 1u64 }
+                }
+                let sel_n = pane.selected_paths.len()
+                let items_word = if count == 1u64 { "item" } else { "items" }
+                let summary = if sel_n > 0u64 {
+                    "${sel_n} of ${count} selected"
+                } else {
+                    "${count} ${items_word}"
+                }
+                v.row("summary", ui.Box { w: ui.Sizing.fill(), align: .Center, gap: 5.0 }) { mut v =>
+                    chrome_text_cap(mut v, "counts", summary, ui.Sizing.hug(), th.text_secondary, 11.5, ui.FACE_REGULAR)
+                    if !available.is_empty() {
+                        chrome_text_cap(mut v, "free", available, ui.Sizing.fill(), space_ink, 11.5, ui.FACE_REGULAR)
+                    }
+                }
+            } else {
+                chrome_text_cap(mut v, "free", available, ui.Sizing.fill(), space_ink, 11.5, ui.FACE_REGULAR)
+            }
+            if has_toast {
+                let pill = v.style(ui.Style { bg: .Some(th.card_alt_bg), border: .Some(chrome_soft_divider(th)), border_w: 1.0, corners: .Capsule })
+                v.row("status_toast", ui.Box { style: pill, w: ui.Sizing.hug(), h: ui.Sizing.fixed(20.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    icon_view_weighted(mut v, "ok", .Check, 13.0, 10.5, ui.FACE_SEMIBOLD, th.green)
+                    chrome_text_cap(mut v, "message", s.status_toast.clone(), ui.Sizing.hug(), th.text, 11.0, ui.FACE_MEDIUM)
+                    if s.toast_can_undo {
+                        let undo_st = v.style(ui.Style { bg: .Some(th.accent_soft), hover_bg: .Some(th.card_hover), color: .Some(th.accent_bright), corners: .Capsule, pad: ui.Insets.xy(6.0, 1.0), font: ui.Font.sized(10.5, ui.FACE_MEDIUM) })
+                        v.button_styled("undo", "Undo", undo_st, .UndoLastOp)
+                    }
+                    let dim_btn = v.style(ui.Style { hover_bg: .Some(th.card_hover), color: .Some(th.text_muted), corners: .Circle, pad: ui.Insets.xy(4.0, 0.0), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+                    v.button_styled("dismiss", "×", dim_btn, .DismissToast)
+                }
+            }
+            if s.active_tab == .Folder && active_pane_view(s) is .Some(pane) && pane.view_mode == .Grid {
+                chrome_icon_slider(mut v, th, s.settings.icon_scale)
+            }
+        }
+    }
+}
+
+pub fn draw_toast_overlay(_s: AppState, mut _v: ui.View<AppMsg>) {
+    // Feedback renders cleanly inside the bottom status bar so content and controls are never obscured.
+}

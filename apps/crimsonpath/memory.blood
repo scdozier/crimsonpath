@@ -1,0 +1,427 @@
+namespace crimsonpath
+
+pub const MEM_IMAGE_MAX_BYTES_NORMAL: u64 = 6u64 * 1024u64 * 1024u64
+pub const MEM_IMAGE_MAX_ENTRIES_NORMAL: u64 = 96u64
+pub const MEM_IMAGE_MAX_BYTES_WARN: u64 = 2u64 * 1024u64 * 1024u64
+pub const MEM_IMAGE_MAX_ENTRIES_WARN: u64 = 32u64
+pub const MEM_IMAGE_MAX_BYTES_CRIT: u64 = 512u64 * 1024u64
+pub const MEM_IMAGE_MAX_ENTRIES_CRIT: u64 = 12u64
+pub const MEM_FAILED_MAX_ENTRIES: u64 = 256u64
+pub const MEM_MAX_HISTORY: u64 = 50u64
+pub const MEM_MAX_UNDO: u64 = 50u64
+pub const MEM_THUMB_MAX_DIM: u32 = 128u32
+pub const MEM_ICON_MAX_DIM: u32 = 64u32
+
+pub struct MemoryCacheState {
+    pub lru_tick: u64 = 0u64
+    pub lru_order: Map<str, u64> = Map.new()
+    pub entry_bytes: Map<str, u64> = Map.new()
+    pub total_bytes: u64 = 0u64
+    pub needs_trim: bool = false
+    pub needs_malloc_trim: bool = false
+    pub pressure_level: i32 = 0
+}
+
+pub fn mem_image_budget(pressure: i32) -> (u64, u64) {
+    if pressure >= 2 {
+        (MEM_IMAGE_MAX_BYTES_CRIT, MEM_IMAGE_MAX_ENTRIES_CRIT)
+    } else if pressure == 1 {
+        (MEM_IMAGE_MAX_BYTES_WARN, MEM_IMAGE_MAX_ENTRIES_WARN)
+    } else {
+        (MEM_IMAGE_MAX_BYTES_NORMAL, MEM_IMAGE_MAX_ENTRIES_NORMAL)
+    }
+}
+
+pub fn mem_estimate_image_bytes(w: u32, h: u32) -> u64 {
+    let bw = std.num.max(1u32, w).to_u64()
+    let bh = std.num.max(1u32, h).to_u64()
+    // Account for RGBA8 pixels + GPU page alignment overhead (at least 16 KB per MTLTexture).
+    let raw = bw * bh * 4u64
+    if raw < 16384u64 { 16384u64 } else { raw }
+}
+
+pub fn mem_record_image_upload(mut s: AppState, key: str, w: u32, h: u32) {
+    let bytes = mem_estimate_image_bytes(w, h)
+    if s.mem_cache.entry_bytes.lookup(key) is .Some(prev) {
+        if s.mem_cache.total_bytes >= prev {
+            s.mem_cache.total_bytes -= prev
+        } else {
+            s.mem_cache.total_bytes = 0u64
+        }
+    }
+    s.mem_cache.lru_tick += 1u64
+    let tick = s.mem_cache.lru_tick
+    s.mem_cache.lru_order.insert(key.clone(), tick)
+    s.mem_cache.entry_bytes.insert(key.clone(), bytes)
+    s.mem_cache.total_bytes += bytes
+}
+
+pub fn mem_touch_image(mut s: AppState, key: str) {
+    if s.image_ids.contains_str(key) {
+        s.mem_cache.lru_tick += 1u64
+        s.mem_cache.lru_order.insert(key.clone(), s.mem_cache.lru_tick)
+    }
+}
+
+/// Ensures every key in `s.image_ids` is tracked in `s.mem_cache` (even if added by
+/// another module or icon/thumbnail pipeline without calling `mem_record_image_upload`).
+pub fn mem_reconcile_image_cache(mut s: AppState) {
+    let total: u64 = 0u64
+    for key in s.image_ids.keys() {
+        let bytes = match s.mem_cache.entry_bytes.lookup(key) {
+            .Some(b) => b
+            .None => {
+                let (w, h) = s.image_dims.lookup(key) ?? (64u32, 64u32)
+                let est = mem_estimate_image_bytes(w, h)
+                s.mem_cache.entry_bytes.insert(key.clone(), est)
+                est
+            }
+        }
+        if !s.mem_cache.lru_order.contains_str(key) {
+            s.mem_cache.lru_tick += 1u64
+            s.mem_cache.lru_order.insert(key.clone(), s.mem_cache.lru_tick)
+        }
+        total += bytes
+    }
+    for key in s.mem_cache.entry_bytes.keys() {
+        if !s.image_ids.contains_str(key) {
+            let _ = s.mem_cache.entry_bytes.remove(key.clone())
+            let _ = s.mem_cache.lru_order.remove(key)
+        }
+    }
+    for key in s.image_dims.keys() {
+        if !s.image_ids.contains_str(key) && !has_pending_image_key(s, key) {
+            let _ = s.image_dims.remove(key)
+        }
+    }
+    if s.image_failed.len() > MEM_FAILED_MAX_ENTRIES {
+        s.image_failed = Map.new()
+    }
+    s.mem_cache.total_bytes = total
+}
+
+priv fn has_pending_image_key(s: AppState, key: str) -> bool {
+    for p in s.pending_image_uploads {
+        if p.key == key {
+            return true
+        }
+    }
+    false
+}
+
+pub fn mem_collect_live_image_keys(s: AppState) -> Map<str, bool> {
+    let live: Map<str, bool> = Map.new()
+    for pi in 0u64..s.panes.len() {
+        let p = s.panes[pi]
+        let n = p.entries.len()
+        if n == 0u64 { continue }
+        let vis = browser_pane_visible_indices(s, pi)
+        for ei in vis {
+            if ei >= n { continue }
+            let ent = p.entries[ei]
+            live.insert("thumb:${ent.path}", true)
+            live.insert("icon:${ent.path}", true)
+            live.insert("cicon:${ent.path}", true)
+            live.insert(entry_icon_cache_key(ent), true)
+        }
+        for sel in p.selected_paths {
+            live.insert("thumb:${sel}", true)
+            live.insert("icon:${sel}", true)
+            live.insert("cicon:${sel}", true)
+        }
+    }
+    // Keep visible thumbnails/icons of other open windows' active tabs live.
+    if s.win_mgr.initialized {
+        for w in s.win_mgr.windows {
+            if w.id == s.win_mgr.active_win { continue }
+            if w.active_tab_idx < w.tabs.len() {
+                let tab = w.tabs[w.active_tab_idx]
+                for pane in tab.panes {
+                    let n = pane.entries.len()
+                    if n == 0u64 { continue }
+                    let cap = std.num.min(n, 48u64)
+                    for ei in 0u64..cap {
+                        let ent = pane.entries[ei]
+                        live.insert("thumb:${ent.path}", true)
+                        live.insert("cicon:${ent.path}", true)
+                    }
+                }
+            }
+        }
+    }
+    if !s.cloud.inspector_preview_key.is_empty() {
+        live.insert(s.cloud.inspector_preview_key.clone(), true)
+    }
+    if s.peek_open && !s.peek_path.is_empty() {
+        live.insert("peek:${s.peek_path}", true)
+        live.insert("thumb:${s.peek_path}", true)
+    }
+    if s.search_open {
+        let cap = std.num.min(s.search_hits.len(), 32u64)
+        for i in 0u64..cap {
+            live.insert("thumb:${s.search_hits[i].path_or_url}", true)
+        }
+    }
+    if s.inspector_open && !s.inspector_path.is_empty() {
+        live.insert("thumb:${s.inspector_path}", true)
+        live.insert("icon:${s.inspector_path}", true)
+        live.insert("cicon:${s.inspector_path}", true)
+    }
+    if s.active_tab == .MarkdownDoc && (s.md_open_path.is_some() || !s.md_text.is_empty()) {
+        let mode = if s.theme.dark { "d" } else { "l" }
+        let prefix = "md_svg:${mode}:${s.md_doc_rev}:"
+        for key in s.image_ids.keys() {
+            if key.starts_with(prefix) {
+                live.insert(key.clone(), true)
+            }
+        }
+    }
+    live
+}
+
+pub fn mem_select_eviction_keys(
+    s: AppState,
+    live: Map<str, bool>,
+    pressure: i32,
+    evict_non_live: bool,
+) -> Vec<str> {
+    let (max_bytes, max_entries) = mem_image_budget(pressure)
+    let evict: Vec<str> = []
+    let kept: Vec<(str, u64, u64, bool)> = []
+    let rem_bytes: u64 = 0u64
+
+    for key in s.image_ids.keys() {
+        let is_ring = key.starts_with("ring:")
+        let is_live = live.contains_str(key) || is_ring
+        let is_shared_ext = key.starts_with("icon_ext:")
+        let b = s.mem_cache.entry_bytes.lookup(key) ?? 16384u64
+        let tick = s.mem_cache.lru_order.lookup(key) ?? 0u64
+
+        if evict_non_live && !is_live && (!is_shared_ext || pressure >= 2) {
+            evict.push(key.clone())
+        } else {
+            kept.push((key.clone(), tick, b, is_live))
+            rem_bytes += b
+        }
+    }
+
+    let rem_count = kept.len()
+    if rem_bytes <= max_bytes && rem_count <= max_entries {
+        return evict
+    }
+
+    // Evict oldest non-live entries first, then oldest live entries if still over budget.
+    let evicted_mask: Vec<bool> = Vec.filled(kept.len(), false)
+    while rem_bytes > max_bytes || rem_count > max_entries {
+        let best_idx: Option<u64> = .None
+        let best_live = true
+        let best_tick = std.u64.MAX
+        for i in 0u64..kept.len() {
+            if evicted_mask[i] { continue }
+            let (_, tick, _, is_live) = kept[i]
+            let better = match best_idx {
+                .None => true
+                .Some(_) => (!is_live && best_live) || (is_live == best_live && tick < best_tick)
+            }
+            if better {
+                best_idx = .Some(i)
+                best_live = is_live
+                best_tick = tick
+            }
+        }
+        let .Some(bi) = best_idx else { break }
+        evicted_mask[bi] = true
+        let (k, _, b, _) = kept[bi]
+        evict.push(k.clone())
+        if rem_bytes >= b { rem_bytes -= b } else { rem_bytes = 0u64 }
+        if rem_count > 0u64 { rem_count -= 1u64 }
+    }
+    evict
+}
+
+pub fn mem_trim_image_cache(
+    mut s: AppState,
+    mut sh: ui.Window,
+    evict_non_live: bool,
+) -> u64 needs { ui.WindowHost } {
+    mem_reconcile_image_cache(mut s)
+    let live = mem_collect_live_image_keys(s)
+    // Refresh LRU tick for currently visible keys so active icons/thumbs stay hot.
+    for key in live.keys() {
+        if s.image_ids.contains_str(key) {
+            s.mem_cache.lru_tick += 1u64
+            s.mem_cache.lru_order.insert(key.clone(), s.mem_cache.lru_tick)
+        }
+    }
+    let to_evict = mem_select_eviction_keys(s, live, s.mem_cache.pressure_level, evict_non_live)
+    let released: u64 = 0u64
+    for key in to_evict {
+        if s.image_ids.remove(key.clone()) is .Some(id) {
+            if id != ui.ImageId.none() {
+                sh.release_image(id)
+            }
+            released += 1u64
+        }
+        let _ = s.image_dims.remove(key.clone())
+        let _ = s.cloud.thumbs_requested.remove(key.clone())
+        let _ = s.cloud.icons_requested.remove(key.clone())
+        let _ = s.mem_cache.lru_order.remove(key.clone())
+        if s.mem_cache.entry_bytes.remove(key.clone()) is .Some(b) {
+            if s.mem_cache.total_bytes >= b {
+                s.mem_cache.total_bytes -= b
+            } else {
+                s.mem_cache.total_bytes = 0u64
+            }
+        }
+    }
+    s.mem_cache.needs_trim = false
+    if released > 0u64 {
+        s.mem_cache.needs_malloc_trim = true
+    }
+    released
+}
+
+pub fn mem_cancel_stale_queues(mut s: AppState) {
+    s.pending_file_icons.clear()
+    s.pending_pdf_thumbs.clear()
+    s.pending_image_uploads.clear()
+    s.mem_cache.needs_trim = true
+}
+
+pub fn mem_bound_pane_history(mut p: PaneState) {
+    while p.history_back.len() > MEM_MAX_HISTORY {
+        if (try p.history_back.remove(0u64)) is .Err(_) { break }
+    }
+    while p.history_fwd.len() > MEM_MAX_HISTORY {
+        if (try p.history_fwd.remove(0u64)) is .Err(_) { break }
+    }
+}
+
+pub fn mem_bound_undo_stacks(mut s: AppState) {
+    while s.undo_stack.len() > MEM_MAX_UNDO {
+        if (try s.undo_stack.remove(0u64)) is .Err(_) { break }
+    }
+    while s.redo_stack.len() > MEM_MAX_UNDO {
+        if (try s.redo_stack.remove(0u64)) is .Err(_) { break }
+    }
+}
+
+pub fn mem_release_overlay_buffers(mut s: AppState) {
+    if !s.peek_open {
+        s.peek_path = ""
+        s.peek_entry = .None
+        s.peek_text = ""
+        s.peek_pdf_text = ""
+        s.peek_archive_entries.clear()
+        s.peek_pdf_pages = 0u64
+        s.peek_img_w = 0u32
+        s.peek_img_h = 0u32
+    }
+    if !s.search_open {
+        s.search_hits.clear()
+        s.search.extras = Map.new()
+    }
+    if !s.tidy_open {
+        s.tidy_plan = .None
+    }
+    s.mem_cache.needs_trim = true
+    s.mem_cache.needs_malloc_trim = true
+}
+
+pub fn mem_compact_inactive_tabs(mut s: AppState, aggressive: bool) {
+    if !s.win_mgr.initialized { return }
+    let inactive_seen: u64 = 0u64
+    for wi in 0u64..s.win_mgr.windows.len() {
+        let is_active_win = s.win_mgr.windows[wi].id == s.win_mgr.active_win
+        let act_ti = s.win_mgr.windows[wi].active_tab_idx
+        for ti in 0u64..s.win_mgr.windows[wi].tabs.len() {
+            if is_active_win && ti == act_ti {
+                continue
+            }
+            inactive_seen += 1u64
+            let evict_entries = aggressive || inactive_seen > 2u64
+            s.win_mgr.windows[wi].tabs[ti].inspector_text = ""
+            if s.win_mgr.windows[wi].tabs[ti].active_tab != .MarkdownDoc {
+                s.win_mgr.windows[wi].tabs[ti].md_history.clear()
+            }
+            for pi in 0u64..s.win_mgr.windows[wi].tabs[ti].panes.len() {
+                s.win_mgr.windows[wi].tabs[ti].panes[pi].dir_counts = Map.new()
+                s.win_mgr.windows[wi].tabs[ti].panes[pi].dir_bytes = Map.new()
+                mem_bound_pane_history(mut s.win_mgr.windows[wi].tabs[ti].panes[pi])
+                if evict_entries {
+                    s.win_mgr.windows[wi].tabs[ti].panes[pi].entries.clear()
+                    s.win_mgr.windows[wi].tabs[ti].panes[pi].macos_meta_done = false
+                    s.win_mgr.windows[wi].tabs[ti].panes[pi].entries_evicted = true
+                }
+            }
+        }
+    }
+}
+
+pub fn mem_hydrate_active_panes(mut s: AppState) needs { std.sys.Fs } {
+    for pi in 0u64..s.panes.len() {
+        if s.panes[pi].entries_evicted && !s.panes[pi].path.is_empty() {
+            s.panes[pi].entries_evicted = false
+            sync_pane(mut s, pi)
+        }
+    }
+}
+
+pub fn mem_on_navigation_or_close(mut s: AppState) {
+    mem_cancel_stale_queues(mut s)
+    mem_bound_undo_stacks(mut s)
+    for pi in 0u64..s.panes.len() {
+        mem_bound_pane_history(mut s.panes[pi])
+    }
+    mem_compact_inactive_tabs(mut s, false)
+    s.mem_cache.needs_trim = true
+    s.mem_cache.needs_malloc_trim = true
+}
+
+pub fn mem_on_pressure(mut s: AppState, level: i32) {
+    s.mem_cache.pressure_level = level
+    mem_cancel_stale_queues(mut s)
+    mem_release_overlay_buffers(mut s)
+    mem_compact_inactive_tabs(mut s, true)
+    devtools_trim_caches(mut s)
+    if level >= 2 {
+        s.clean_candidates.clear()
+        s.clean_scanned = false
+        s.pkg_list.clear()
+        s.pkg_scanned = false
+        s.ai_snapshot = cp.core.AiAgentsSnapshot {}
+        s.ai_scanned = false
+        s.image_failed = Map.new()
+    }
+    s.mem_cache.needs_trim = true
+    s.mem_cache.needs_malloc_trim = true
+}
+
+pub fn mem_flush_lifecycle(
+    mut s: AppState,
+    mut sh: ui.Window,
+) -> bool needs { ui.WindowHost, CpMacOs } {
+    let pressure = CpMacOs.memory_pressure_take()
+    if pressure > 0 {
+        mem_on_pressure(mut s, pressure)
+        let _ = CpMacOs.trim_native_caches(if pressure >= 2 { 1 } else { 0 })
+    }
+
+    let (max_bytes, max_entries) = mem_image_budget(s.mem_cache.pressure_level)
+    let over_budget = s.mem_cache.total_bytes > max_bytes || s.image_ids.len() > max_entries
+    let released: u64 = 0u64
+    if s.mem_cache.needs_trim || over_budget {
+        let evict_non_live = s.mem_cache.needs_trim || s.mem_cache.pressure_level > 0
+        released = mem_trim_image_cache(mut s, mut sh, evict_non_live)
+    }
+
+    if s.mem_cache.pressure_level > 0 {
+        s.mem_cache.pressure_level = 0
+    }
+
+    if s.mem_cache.needs_malloc_trim {
+        s.mem_cache.needs_malloc_trim = false
+        let _ = CpMacOs.malloc_trim()
+    }
+    released > 0u64
+}

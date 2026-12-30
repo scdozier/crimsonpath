@@ -1,0 +1,171 @@
+namespace cp.store
+
+priv fn seed_bookmark(
+    mut s: CrimsonStore,
+    move title: str,
+    move url: str,
+    move collection: str,
+    move category: str,
+    move tags: Vec<str>,
+    favorite: bool,
+    move summary: str,
+    move accent_hex: str,
+    added_ns: i64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let domain = cp.core.url_domain(url)
+    let _ = s.upsert_bookmark(cp.core.BookmarkEntry {
+        title,
+        domain,
+        url,
+        collection,
+        category,
+        tags,
+        favorite,
+        summary,
+        accent_hex,
+        added_ns,
+    })?
+}
+
+priv fn seed_bookmarks(mut s: CrimsonStore, now_ns: i64) needs { std.sys.Fs } fails { StoreError } {
+    let hour: i64 = 3_600_000_000_000i64
+    let day: i64 = 24i64 * hour
+    seed_bookmark(
+        mut s,
+        "Maker's Schedule, Manager's Schedule",
+        "https://paulgraham.com/makers.html",
+        "Reading List",
+        "Articles",
+        ["productivity", "essay"],
+        true,
+        "Why meetings cost makers a whole afternoon, and how to protect long blocks of focus.",
+        "#F59E0B",
+        now_ns - 2i64 * hour,
+    )?
+    seed_bookmark(
+        mut s,
+        "Apple Human Interface Guidelines",
+        "https://developer.apple.com/design/human-interface-guidelines/",
+        "Design References",
+        "Design",
+        ["macos", "guidelines"],
+        true,
+        "Apple's design principles and component guidance for macOS apps.",
+        "#38BDF8",
+        now_ns - day,
+    )?
+    seed_bookmark(
+        mut s,
+        "Material Design 3",
+        "https://m3.material.io/",
+        "Design References",
+        "Design",
+        ["design-system"],
+        false,
+        "Material's design system: color, typography, motion, and components.",
+        "#8B7CF6",
+        now_ns - 2i64 * day,
+    )?
+    seed_bookmark(
+        mut s,
+        "The Rust Programming Language",
+        "https://doc.rust-lang.org/book/",
+        "Dev Reference",
+        "Dev Docs",
+        ["rust", "book"],
+        true,
+        "The official book on ownership, traits, and systems programming in Rust.",
+        "#FB923C",
+        now_ns - 3i64 * day,
+    )?
+    seed_bookmark(
+        mut s,
+        "SQLite Documentation",
+        "https://sqlite.org/docs.html",
+        "Dev Reference",
+        "Dev Docs",
+        ["sqlite", "database"],
+        false,
+        "SQL syntax, pragmas, and file format reference for SQLite.",
+        "#2DD4BF",
+        now_ns - 4i64 * day,
+    )?
+    seed_bookmark(
+        mut s,
+        "Nielsen Norman Group Articles",
+        "https://www.nngroup.com/articles/",
+        "Reading List",
+        "Articles",
+        ["ux", "research"],
+        false,
+        "Evidence-based UX research and usability articles.",
+        "#60A5FA",
+        now_ns - 5i64 * day,
+    )?
+    seed_bookmark(
+        mut s,
+        "3Blue1Brown",
+        "https://www.youtube.com/@3blue1brown",
+        "Watch Later",
+        "Videos",
+        ["math", "visual"],
+        true,
+        "Visual explanations of math, from linear algebra to neural networks.",
+        "#F472B6",
+        now_ns - 6i64 * day,
+    )?
+    seed_bookmark(
+        mut s,
+        "Fireship",
+        "https://www.youtube.com/@Fireship",
+        "Watch Later",
+        "Videos",
+        ["dev", "news"],
+        false,
+        "Fast-paced coding tutorials and developer news.",
+        "#F87171",
+        now_ns - 7i64 * day,
+    )?
+}
+
+priv fn seed_layouts(mut s: CrimsonStore, home: str) needs { std.sys.Fs } fails { StoreError } {
+    let _ = s.upsert_layout(cp.core.SavedLayout {
+        name: "Month end",
+        summary: "Downloads and Documents side by side",
+        arrangement: .SideBySide,
+        pane_paths: [cp.core.join_path(home, "Downloads"), cp.core.join_path(home, "Documents")],
+    })?
+    let _ = s.upsert_layout(cp.core.SavedLayout {
+        name: "Dev Focus",
+        summary: "One big pane for code, two small for reference",
+        arrangement: .OneBigTwoSmall,
+        pane_paths: [home.clone(), cp.core.join_path(home, "Desktop"), cp.core.join_path(home, "Downloads")],
+    })?
+}
+
+/// Seeds starter bookmarks, layouts, and settings; each is only written when its store is still empty.
+/// Workspaces start empty: they are the user's to create.
+pub fn CrimsonStore.seed_defaults_if_empty(
+    mut s: CrimsonStore,
+    home: str,
+    now_ns: i64,
+) needs { std.sys.Fs } fails { StoreError } {
+    if count_rows(mut s.db, "bookmarks")? == 0u64 {
+        seed_bookmarks(mut s, now_ns)?
+    }
+    if count_rows(mut s.db, "layouts")? == 0u64 {
+        seed_layouts(mut s, home)?
+    }
+    if load_config_json(mut s.db, SETTINGS_KEY)?.is_none() {
+        let favs: Vec<str> = [
+            cp.core.join_path(home, "Desktop"),
+            cp.core.join_path(home, "Documents"),
+            cp.core.join_path(home, "Downloads"),
+        ]
+        s.save_settings(cp.core.AppSettings {
+            dark_theme: true,
+            downloads_dir: cp.core.join_path(home, "Downloads"),
+            favorites: favs,
+        })?
+    }
+}

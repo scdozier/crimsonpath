@@ -1,0 +1,296 @@
+namespace crimsonpath
+
+pub const GETINFO_EVT_NONE: i32             = 0
+pub const GETINFO_EVT_CLOSED: i32           = 1
+pub const GETINFO_EVT_RENAMED: i32          = 2
+pub const GETINFO_EVT_TAGS_CHANGED: i32     = 3
+pub const GETINFO_EVT_ATTR_CHANGED: i32     = 4
+pub const GETINFO_EVT_OPEN_WITH_CHANGED: i32 = 5
+pub const GETINFO_EVT_REVEAL: i32           = 6
+
+extern service CpGetInfo {
+    fn init() -> i32 = "cp_getinfo_init"
+    fn set_qa_mode(qa_mode: i32) -> i32 = "cp_getinfo_set_qa_mode"
+    fn set_appearance(mode: i32) -> i32 = "cp_getinfo_set_appearance"
+    fn sync_tags(json_bytes: [u8]) -> i32 = "cp_getinfo_sync_tags"
+    fn open_paths(paths_bytes: [u8]) -> i32 = "cp_getinfo_open_paths"
+    fn close_all() -> i32 = "cp_getinfo_close_all"
+    fn poll_event(mut out_kind: i32, mut out_buf: [u8]) -> i32 = "cp_getinfo_poll_event"
+    fn is_open_for(path_bytes: [u8]) -> i32 = "cp_getinfo_is_open_for"
+    fn open_count() -> i32 = "cp_getinfo_open_count"
+    fn cg_wid_for(path_bytes: [u8]) -> i32 = "cp_getinfo_cg_wid_for"
+    fn live_count() -> i32 = "cp_getinfo_live_count"
+    fn capture_png_for(path_bytes: [u8], out_bytes: [u8]) -> i32 = "cp_getinfo_capture_png_for"
+}
+
+pub struct GetInfoState {
+    pub wake_fd: Option<i32> = .None
+    pub native_ready: bool = false
+    pub pending_open_paths: Vec<str> = []
+    pub pending_close_all: bool = false
+    pub pending_capture: Option<(str, str)> = .None
+    pub last_capture_ok: bool = false
+    pub last_tags_json: str = ""
+    pub last_appearance_mode: i32 = -1
+    pub open_count: i32 = 0
+    pub live_count: i32 = 0
+    pub last_cg_wid: i32 = 0
+    pub last_requested_paths: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct GetInfoTagJsonRow {
+    pub name: str = ""
+    pub color: i32 = 0
+}
+
+pub fn get_info_filter_real_paths(paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in paths {
+        let p = raw.trim()
+        if p.is_empty() || is_virtual_finder_path(p) {
+            continue
+        }
+        if !out.contains(p) {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+pub fn get_info_resolve_targets(s: AppState, explicit_paths: Vec<str>) -> Vec<str> {
+    let clean = get_info_filter_real_paths(explicit_paths)
+    if !clean.is_empty() {
+        return clean
+    }
+    if s.active_tab == .Folder && s.active_pane_idx < s.panes.len() {
+        let pane = s.panes[s.active_pane_idx]
+        let sel = get_info_filter_real_paths(pane.selected_paths)
+        if !sel.is_empty() {
+            return sel
+        }
+        if !pane.path.trim().is_empty() && !is_virtual_finder_path(pane.path) {
+            return [pane.path.clone()]
+        }
+    }
+    if s.active_tab == .MarkdownDoc {
+        if s.md_open_path is .Some(md_p) && !md_p.trim().is_empty() && !is_virtual_finder_path(md_p) {
+            return [md_p.clone()]
+        }
+    }
+    []
+}
+
+pub fn get_info_request(mut s: AppState, paths: Vec<str>) {
+    let targets = get_info_resolve_targets(s, paths)
+    if targets.is_empty() {
+        push_toast(mut s, "Select an item to Get Info", false)
+        return
+    }
+    // Cap batch Cmd+I to avoid accidentally spawning dozens of native windows at once.
+    let capped: Vec<str> = []
+    let limit = std.num.min(8u64, targets.len())
+    for i in 0u64..limit {
+        let p = targets[i].clone()
+        capped.push(p.clone())
+        if !s.get_info.pending_open_paths.contains(p) {
+            s.get_info.pending_open_paths.push(p)
+        }
+    }
+    s.get_info.last_requested_paths = capped
+}
+
+priv fn get_info_build_tags_json(s: AppState) -> str {
+    let rows: Vec<GetInfoTagJsonRow> = []
+    for td in tags_all(s) {
+        rows.push(GetInfoTagJsonRow { name: td.name.clone(), color: td.color.to_i32() })
+    }
+    std.json.encode(rows)
+}
+
+pub fn get_info_sync_native(mut s: AppState) needs { CpGetInfo } {
+    if !s.get_info.native_ready { return }
+
+    let ap = settings_appearance_mode_to_i32(settings_effective_appearance_mode(s))
+    if ap != s.get_info.last_appearance_mode {
+        let _ = CpGetInfo.set_appearance(ap)
+        s.get_info.last_appearance_mode = ap
+    }
+
+    let tjson = get_info_build_tags_json(s)
+    if tjson != s.get_info.last_tags_json {
+        let tb = std.bytes.of_str(tjson)
+        let _ = CpGetInfo.sync_tags(tb.view_of())
+        s.get_info.last_tags_json = tjson
+    }
+
+    if s.get_info.pending_close_all {
+        s.get_info.pending_close_all = false
+        let _ = CpGetInfo.close_all()
+        s.get_info.pending_open_paths.clear()
+    }
+
+    if !s.get_info.pending_open_paths.is_empty() {
+        let batch = std.mem.take(mut s.get_info.pending_open_paths)
+        let joined = std.text.join(batch, "\n")
+        let jb = std.bytes.of_str(joined)
+        let _ = CpGetInfo.open_paths(jb.view_of())
+        let last_p = batch[batch.len() - 1u64]
+        let lb = std.bytes.of_str(last_p)
+        s.get_info.last_cg_wid = CpGetInfo.cg_wid_for(lb.view_of())
+    }
+
+    if std.mem.take(mut s.get_info.pending_capture) is .Some((target_p, out_p)) {
+        let pb = std.bytes.of_str(target_p)
+        let ob = std.bytes.of_str(out_p)
+        s.get_info.last_capture_ok = CpGetInfo.capture_png_for(pb.view_of(), ob.view_of()) != 0
+    }
+
+    s.get_info.open_count = CpGetInfo.open_count()
+    s.get_info.live_count = CpGetInfo.live_count()
+    if s.get_info.open_count > 0 && s.get_info.last_cg_wid <= 0 {
+        s.get_info.last_cg_wid = CpGetInfo.cg_wid_for(std.bytes.of_str("").view_of())
+    } else if s.get_info.open_count == 0 {
+        s.get_info.last_cg_wid = 0
+    }
+}
+
+priv fn get_info_invalidate_path_caches(mut s: AppState, path: str) {
+    let parent = cp.core.path_parent(path)
+    if !parent.is_empty() {
+        cloud_dir_cache_invalidate(mut s, parent)
+    }
+    let _ = s.list_cols.meta_cache.remove(path)
+    let _ = s.list_cols.colmeta_requested_mask.remove(path)
+}
+
+pub fn get_info_drain_events(
+    mut s: AppState,
+    mut r: ui.app.Runner<WinId, AppMsg>,
+) needs { std.sys.Fs, CpGetInfo } {
+    if !s.get_info.native_ready { return }
+    let buf = std.Vec.zeroed_u8(2048u64)
+    let kind: i32 = 0
+    let any_dirty = false
+
+    while true {
+        let n = CpGetInfo.poll_event(mut kind, mut buf.view_of_mut())
+        if n < 0 { break }
+        let payload = if n > 0 {
+            std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        } else {
+            ""
+        }
+        if kind == GETINFO_EVT_RENAMED {
+            let parts = payload.split("\t")
+            if parts.len() >= 2u64 {
+                let old_p = parts[0u64]
+                let new_p = parts[1u64]
+                get_info_invalidate_path_caches(mut s, old_p)
+                get_info_invalidate_path_caches(mut s, new_p)
+                for pi in 0u64..s.panes.len() {
+                    let updated_sel: Vec<str> = []
+                    for sp in s.panes[pi].selected_paths {
+                        updated_sel.push(if sp == old_p { new_p.clone() } else { sp.clone() })
+                    }
+                    s.panes[pi].selected_paths = updated_sel
+                }
+                if s.inspector_path == old_p {
+                    s.inspector_path = new_p.clone()
+                }
+                refresh_all_panes(mut s)
+                refresh_all_windows_active_tabs(mut s)
+                any_dirty = true
+            }
+        } else if kind == GETINFO_EVT_TAGS_CHANGED {
+            let parts = payload.split("\t")
+            if parts.len() >= 1u64 {
+                let target_p = parts[0u64]
+                let next_tags: Vec<str> = []
+                if parts.len() >= 2u64 && !parts[1u64].trim().is_empty() {
+                    for raw_t in parts[1u64].split(",") {
+                        let clean_t = tag_clean_name(raw_t)
+                        if !clean_t.is_empty() {
+                            if !tags_vec_contains_ci(next_tags, clean_t) {
+                                next_tags.push(clean_t.clone())
+                            }
+                            if tags_lookup(s, clean_t).is_none() {
+                                let c = tag_color_from_name(clean_t)
+                                let _ = tags_registry_add(mut s, clean_t, c, true, false)
+                            }
+                        }
+                    }
+                }
+                store_set_tags(s.db_path, target_p, next_tags)
+                tags_update_live_entries(mut s, target_p, next_tags)
+                get_info_invalidate_path_caches(mut s, target_p)
+                refresh_all_panes(mut s)
+                refresh_all_windows_active_tabs(mut s)
+                any_dirty = true
+            }
+        } else if kind == GETINFO_EVT_ATTR_CHANGED {
+            if !payload.is_empty() {
+                get_info_invalidate_path_caches(mut s, payload)
+            }
+            refresh_all_panes(mut s)
+            refresh_all_windows_active_tabs(mut s)
+            any_dirty = true
+        } else if kind == GETINFO_EVT_OPEN_WITH_CHANGED {
+            let parts = payload.split("\t")
+            if parts.len() >= 2u64 {
+                let app_name = cp.core.path_basename(parts[1u64])
+                push_toast(mut s, "Default application set to ${app_name}", false)
+                any_dirty = true
+            }
+        } else if kind == GETINFO_EVT_CLOSED {
+            any_dirty = true
+        }
+    }
+
+    s.get_info.open_count = CpGetInfo.open_count()
+    s.get_info.live_count = CpGetInfo.live_count()
+    if any_dirty {
+        s.win_mgr.dirty_all_windows = true
+        r.invalidate_all()
+        r.wake_now()
+    }
+}
+
+pub fn get_info_append_qa_state(s: AppState, mut w: std.json.Writer) {
+    w.field_i64("get_info_open_count", s.get_info.open_count.to_i64())
+    w.field_i64("get_info_live_count", s.get_info.live_count.to_i64())
+    w.field_i64("get_info_cg_wid", s.get_info.last_cg_wid.to_i64())
+    w.field_bool("get_info_capture_ok", s.get_info.last_capture_ok)
+    w.field_str("get_info_requested_paths", std.text.join(s.get_info.last_requested_paths, "\n"))
+}
+
+pub fn get_info_handle_qa_action(
+    a: str,
+    arg: str,
+    arg2: str,
+    mut s: AppState,
+    mut cmds: ui.Cmds<AppMsg>,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if a == "open_get_info" {
+        let p = arg.trim()
+        if p.is_empty() {
+            update(mut s, .GetInfoSelected, mut cmds)
+        } else {
+            update(mut s, .OpenGetInfo { paths: [p.clone()] }, mut cmds)
+        }
+        return .Some((true, "get info queued"))
+    }
+    if a == "close_get_info" {
+        s.get_info.pending_close_all = true
+        return .Some((true, "close get info queued"))
+    }
+    if a == "capture_get_info" {
+        let out_p = arg.trim()
+        let tgt_p = arg2.trim()
+        if out_p.is_empty() { return .Some((false, "capture path required")) }
+        s.get_info.last_capture_ok = false
+        s.get_info.pending_capture = .Some((tgt_p, out_p))
+        return .Some((true, "get info capture queued"))
+    }
+    .None
+}

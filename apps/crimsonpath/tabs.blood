@@ -1,0 +1,1734 @@
+namespace crimsonpath
+
+pub const TAB_BAR_H: f32 = 30.0
+priv const TAB_MIN_W: f32 = 112.0
+priv const TAB_ADD_BTN_W: f32 = 30.0
+priv const TAB_OVERFLOW_BTN_W: f32 = 24.0
+priv const TAB_DETACH_DY: f32 = 36.0
+priv const MAX_CLOSED_TABS: u64 = 25u64
+
+pub struct BrowserTab {
+    pub id: u64 = 1u64
+    pub active_tab: AppTab = .Folder
+    pub layout_kind: cp.core.LayoutKind = .OnePane
+    pub active_pane_idx: u64 = 0u64
+    pub panes: Vec<PaneState> = []
+    pub inspector_open: bool = true
+    pub inspector_path: str = ""
+    pub inspector_text: str = ""
+    pub inspector_pdf_pages: u64 = 0u64
+    pub splitter_ratio: f32 = 0.5
+    pub md_open_path: Option<str> = .None
+    pub md_title: str = ""
+    pub md_saved_text: str = ""
+    pub md_text: str = ""
+    pub md_cursor: u64 = 0u64
+    pub md_focused: bool = false
+    pub md_mode: cp.core.MarkdownMode = .Preview
+    pub md_dirty: bool = false
+    pub md_outline_open: bool = true
+    pub md_props_expanded: bool = true
+    pub md_headings: Vec<cp.core.MarkdownHeading> = []
+    pub md_history: Vec<str> = []
+    pub md_doc_rev: u64 = 1u64
+    pub editor: EditorState = EditorState {}
+    pub pinned: bool = false
+    pub custom_title: str = ""
+    pub color: str = ""
+}
+
+pub struct ClosedTabRecord {
+    pub active_tab: AppTab = .Folder
+    pub path: str = ""
+    pub view_mode: cp.core.ViewMode = .Grid
+    pub sort_key: cp.core.SortKey = .Name
+    pub sort_asc: bool = true
+    pub history_back: Vec<str> = []
+    pub history_fwd: Vec<str> = []
+    pub layout_kind: cp.core.LayoutKind = .OnePane
+    pub extra_pane_paths: Vec<str> = []
+    pub inspector_open: bool = true
+    pub custom_title: str = ""
+    pub color: str = ""
+}
+
+pub struct WindowRecord {
+    pub id: WinId = .Main
+    pub cg_wid: i32 = 0
+    pub win_w: f32 = 1360.0
+    pub win_h: f32 = 860.0
+    pub initial_origin: Option<ui.app.Point> = .None
+    pub sidebar_w: f32 = SIDEBAR_DEFAULT_W
+    pub dl_space_panel_open: bool = true
+    pub focused: bool = true
+    pub tabs: Vec<BrowserTab> = []
+    pub active_tab_idx: u64 = 0u64
+    pub show_all_tabs: bool = false
+    pub tab_scroll_offset: u64 = 0u64
+
+    // Per-window tab context menu
+    pub tab_ctx_open: bool = false
+    pub tab_ctx_tab_id: u64 = 0u64
+    pub tab_ctx_x: f32 = 0.0
+    pub tab_ctx_y: f32 = 0.0
+
+    // Per-window tab drag (reorder / detach to new window)
+    pub tab_drag_id: Option<u64> = .None
+    pub tab_drag_start_x: f32 = 0.0
+    pub tab_drag_start_y: f32 = 0.0
+    pub tab_drag_cur_x: f32 = 0.0
+    pub tab_drag_cur_y: f32 = 0.0
+    pub tab_drag_detaching: bool = false
+    pub tab_drag_over_idx: Option<u64> = .None
+
+    // Highlighted tab when files are dragged over it
+
+    // Per-window transient state (swapped with AppState when switching active window)
+    pub layout_popover_open: bool = false
+    pub layout_submenu: u8 = 0u8
+    pub ctx_menu_open: bool = false
+    pub ctx_menu_x: f32 = 0.0
+    pub ctx_menu_y: f32 = 0.0
+    pub ctx_menu_path: Option<str> = .None
+    pub ctx_menu_sidebar: bool = false
+    pub ctx_hit_rects: Vec<ContextHitRect> = []
+    pub ctx_switch_layer: u8 = 0u8
+    pub ctx_switch_sidebar_path: Option<str> = .None
+    pub status_toast: str = ""
+    pub toast_can_undo: bool = false
+}
+
+pub struct WindowManager {
+    pub initialized: bool = false
+    pub active_win: WinId = .Main
+    pub focused_win: WinId = .Main
+    pub next_win_num: u64 = 2u64
+    pub next_tab_id: u64 = 2u64
+    pub windows: Vec<WindowRecord> = []
+    pub closed_tabs: Vec<ClosedTabRecord> = []
+    pub always_show_tab_bar: bool = false
+    pub dirty_all_windows: bool = false
+    pub dirty_windows: Vec<WinId> = []
+}
+
+pub enum TabMsg {
+    NewTab
+    OpenPathInNewTab(str)
+    DuplicateTab(u64)
+    SelectTabById(u64)
+    SelectTabIndex(u64)
+    NextTab
+    PrevTab
+    CloseActiveTab
+    CloseTab(u64)
+    CloseOtherTabs(u64)
+    CloseTabsToRight(u64)
+    ReopenClosedTab
+    ToggleTabBar
+    SetTabBarAlwaysShown(bool)
+    ToggleShowAllTabs
+    CloseShowAllTabs
+    GoDesktop
+    ScrollTabBar(i8)
+
+    // Reordering & Detaching & Merging
+    DragTab { tab_id: u64, ev: ui.DragEvent }
+    ReorderTab { from_idx: u64, to_idx: u64 }
+    MoveTabToNewWindow(u64)
+    MoveActiveTabToNewWindow
+    MergeAllWindows
+
+    // File drag-and-drop onto tabs (message + hit handling)
+
+    // Tab right-click context menu
+    OpenTabContextMenu { tab_id: u64, x: f32, y: f32 }
+    CloseTabContextMenu
+
+    // Multi-window lifecycle
+    NewWindow
+    NewWindowAt(str)
+    CloseActiveWindow
+    WindowCloseRequested(WinId)
+    WindowInfoChanged { wid: WinId, info: ui.WindowInfo }
+    FocusWindow(WinId)
+}
+
+// ---------- Initialization & O(1) State Swap ----------
+
+pub fn ensure_win_mgr_init(mut s: AppState) {
+    if s.win_mgr.initialized && !s.win_mgr.windows.is_empty() {
+        return
+    }
+    let first_tab = BrowserTab { id: 1u64 }
+    let first_win = WindowRecord {
+        id: .Main,
+        win_w: s.win_w,
+        win_h: s.win_h,
+        sidebar_w: s.sidebar_w,
+        dl_space_panel_open: s.dl_space_panel_open,
+        focused: true,
+        tabs: [move first_tab],
+        active_tab_idx: 0u64,
+    }
+    s.win_mgr.windows = [move first_win]
+    s.win_mgr.active_win = .Main
+    s.win_mgr.focused_win = .Main
+    s.win_mgr.next_win_num = 2u64
+    s.win_mgr.next_tab_id = 2u64
+    s.win_mgr.initialized = true
+}
+
+pub fn find_window_idx(s: AppState, wid: WinId) -> Option<u64> {
+    for i in 0u64..s.win_mgr.windows.len() {
+        if s.win_mgr.windows[i].id == wid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_window_by_cg_wid(s: AppState, cg_wid: i32) -> Option<WinId> {
+    if cg_wid <= 0 { return .None }
+    for w in s.win_mgr.windows {
+        if w.cg_wid == cg_wid {
+            return .Some(w.id)
+        }
+    }
+    .None
+}
+
+pub fn active_tab_uid(s: AppState) -> u64 {
+    if !s.win_mgr.initialized { return 1u64 }
+    if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) {
+        let w = s.win_mgr.windows[wi]
+        if w.active_tab_idx < w.tabs.len() {
+            return w.tabs[w.active_tab_idx].id
+        }
+    }
+    1u64
+}
+
+pub fn active_window_tab_count(s: AppState) -> u64 {
+    if !s.win_mgr.initialized { return 1u64 }
+    if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) {
+        return s.win_mgr.windows[wi].tabs.len()
+    }
+    1u64
+}
+
+pub fn is_tab_bar_visible(s: AppState) -> bool {
+    if !s.win_mgr.initialized { return false }
+    let cnt = active_window_tab_count(s)
+    cnt > 1u64 || s.win_mgr.always_show_tab_bar
+}
+
+priv fn swap_tab_fields(mut s: AppState, wi: u64, ti: u64) {
+    if wi >= s.win_mgr.windows.len() || ti >= s.win_mgr.windows[wi].tabs.len() {
+        return
+    }
+    std.mem.swap(mut s.active_tab, mut s.win_mgr.windows[wi].tabs[ti].active_tab)
+    std.mem.swap(mut s.layout_kind, mut s.win_mgr.windows[wi].tabs[ti].layout_kind)
+    std.mem.swap(mut s.active_pane_idx, mut s.win_mgr.windows[wi].tabs[ti].active_pane_idx)
+    std.mem.swap(mut s.panes, mut s.win_mgr.windows[wi].tabs[ti].panes)
+    std.mem.swap(mut s.inspector_open, mut s.win_mgr.windows[wi].tabs[ti].inspector_open)
+    std.mem.swap(mut s.inspector_path, mut s.win_mgr.windows[wi].tabs[ti].inspector_path)
+    std.mem.swap(mut s.inspector_text, mut s.win_mgr.windows[wi].tabs[ti].inspector_text)
+    std.mem.swap(mut s.inspector_pdf_pages, mut s.win_mgr.windows[wi].tabs[ti].inspector_pdf_pages)
+    std.mem.swap(mut s.splitter_ratio, mut s.win_mgr.windows[wi].tabs[ti].splitter_ratio)
+    std.mem.swap(mut s.md_open_path, mut s.win_mgr.windows[wi].tabs[ti].md_open_path)
+    std.mem.swap(mut s.md_title, mut s.win_mgr.windows[wi].tabs[ti].md_title)
+    std.mem.swap(mut s.md_saved_text, mut s.win_mgr.windows[wi].tabs[ti].md_saved_text)
+    std.mem.swap(mut s.md_text, mut s.win_mgr.windows[wi].tabs[ti].md_text)
+    std.mem.swap(mut s.md_cursor, mut s.win_mgr.windows[wi].tabs[ti].md_cursor)
+    std.mem.swap(mut s.md_focused, mut s.win_mgr.windows[wi].tabs[ti].md_focused)
+    std.mem.swap(mut s.md_mode, mut s.win_mgr.windows[wi].tabs[ti].md_mode)
+    std.mem.swap(mut s.md_dirty, mut s.win_mgr.windows[wi].tabs[ti].md_dirty)
+    std.mem.swap(mut s.md_outline_open, mut s.win_mgr.windows[wi].tabs[ti].md_outline_open)
+    std.mem.swap(mut s.md_props_expanded, mut s.win_mgr.windows[wi].tabs[ti].md_props_expanded)
+    std.mem.swap(mut s.md_headings, mut s.win_mgr.windows[wi].tabs[ti].md_headings)
+    std.mem.swap(mut s.md_history, mut s.win_mgr.windows[wi].tabs[ti].md_history)
+    std.mem.swap(mut s.md_doc_rev, mut s.win_mgr.windows[wi].tabs[ti].md_doc_rev)
+    let keep_safesave = s.editor.native_safesave_ready
+    std.mem.swap(mut s.editor, mut s.win_mgr.windows[wi].tabs[ti].editor)
+    s.editor.native_safesave_ready = keep_safesave
+    s.win_mgr.windows[wi].tabs[ti].editor.native_safesave_ready = keep_safesave
+}
+
+priv fn swap_window_chrome_fields(mut s: AppState, wi: u64) {
+    if wi >= s.win_mgr.windows.len() { return }
+    std.mem.swap(mut s.win_w, mut s.win_mgr.windows[wi].win_w)
+    std.mem.swap(mut s.win_h, mut s.win_mgr.windows[wi].win_h)
+    std.mem.swap(mut s.sidebar_w, mut s.win_mgr.windows[wi].sidebar_w)
+    std.mem.swap(mut s.dl_space_panel_open, mut s.win_mgr.windows[wi].dl_space_panel_open)
+    std.mem.swap(mut s.layout_popover_open, mut s.win_mgr.windows[wi].layout_popover_open)
+    std.mem.swap(mut s.layout_submenu, mut s.win_mgr.windows[wi].layout_submenu)
+    std.mem.swap(mut s.ctx_menu_open, mut s.win_mgr.windows[wi].ctx_menu_open)
+    std.mem.swap(mut s.ctx_menu_x, mut s.win_mgr.windows[wi].ctx_menu_x)
+    std.mem.swap(mut s.ctx_menu_y, mut s.win_mgr.windows[wi].ctx_menu_y)
+    std.mem.swap(mut s.ctx_menu_path, mut s.win_mgr.windows[wi].ctx_menu_path)
+    std.mem.swap(mut s.ctx_menu_sidebar, mut s.win_mgr.windows[wi].ctx_menu_sidebar)
+    std.mem.swap(mut s.ctx_hit_rects, mut s.win_mgr.windows[wi].ctx_hit_rects)
+    std.mem.swap(mut s.ctx_switch_layer, mut s.win_mgr.windows[wi].ctx_switch_layer)
+    std.mem.swap(mut s.ctx_switch_sidebar_path, mut s.win_mgr.windows[wi].ctx_switch_sidebar_path)
+    std.mem.swap(mut s.status_toast, mut s.win_mgr.windows[wi].status_toast)
+    std.mem.swap(mut s.toast_can_undo, mut s.win_mgr.windows[wi].toast_can_undo)
+}
+
+/// O(1) zero-copy swap of `target_wid` (and its active tab) into `AppState`'s top-level fields.
+pub fn activate_window_into_state(mut s: AppState, target_wid: WinId) {
+    ensure_win_mgr_init(mut s)
+    if s.win_mgr.active_win == target_wid {
+        return
+    }
+    let .Some(next_wi) = find_window_idx(s, target_wid) else { return }
+    if find_window_idx(s, s.win_mgr.active_win) is .Some(cur_wi) {
+        let cur_ti = s.win_mgr.windows[cur_wi].active_tab_idx
+        swap_tab_fields(mut s, cur_wi, cur_ti)
+        swap_window_chrome_fields(mut s, cur_wi)
+    }
+    let next_ti = s.win_mgr.windows[next_wi].active_tab_idx
+    swap_window_chrome_fields(mut s, next_wi)
+    swap_tab_fields(mut s, next_wi, next_ti)
+    s.win_mgr.active_win = target_wid
+}
+
+pub fn switch_tab_in_active_window_unchecked(mut s: AppState, new_idx: u64) {
+    ensure_win_mgr_init(mut s)
+    let .Some(wi) = find_window_idx(s, s.win_mgr.active_win) else { return }
+    let n = s.win_mgr.windows[wi].tabs.len()
+    if n == 0u64 || new_idx >= n { return }
+    let old_idx = s.win_mgr.windows[wi].active_tab_idx
+    if old_idx == new_idx {
+        ensure_active_tab_in_scroll_view(mut s, wi)
+        return
+    }
+    swap_tab_fields(mut s, wi, old_idx)
+    s.win_mgr.windows[wi].active_tab_idx = new_idx
+    swap_tab_fields(mut s, wi, new_idx)
+    s.win_mgr.windows[wi].tab_ctx_open = false
+    ensure_active_tab_in_scroll_view(mut s, wi)
+    mem_on_navigation_or_close(mut s)
+}
+
+priv fn switch_tab_in_active_window(mut s: AppState, new_idx: u64) {
+    if editor_guard_tab_switch(mut s, new_idx) { return }
+    switch_tab_in_active_window_unchecked(mut s, new_idx)
+}
+
+priv fn tab_index_by_id(w: WindowRecord, tab_id: u64) -> Option<u64> {
+    for i in 0u64..w.tabs.len() {
+        if w.tabs[i].id == tab_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ---------- Display Title & Layout Geometry ----------
+
+priv fn tab_entry_title(s: AppState, tab: BrowserTab) -> str {
+    match tab.active_tab {
+        .Folder => {
+            let p = if tab.active_pane_idx < tab.panes.len() {
+                tab.panes[tab.active_pane_idx].path.clone()
+            } else {
+                s.home_dir.clone()
+            }
+            let t = finder_location_title(s, p)
+            if t.is_empty() { "Folder" } else { t }
+        }
+        .Workspace(id) => match workspace_by_id(s, id) {
+            .Some(w) => w.name,
+            .None => "Workspace",
+        },
+        .BookmarksAll | .BookmarksFavourites => "Favorites",
+        .BookmarkCollection(idx) => if idx < s.bookmark_collections.len() {
+            s.bookmark_collections[idx].clone()
+        } else {
+            "Favorites"
+        },
+        .FreeUpSpace => "Free Up Space",
+        .Installed => "Installed",
+        .AiAgents => "AI Agents",
+        .MarkdownDoc => if tab.md_title.is_empty() { "Editor" } else { tab.md_title.clone() },
+    }
+}
+
+pub fn tab_auto_title_at(s: AppState, wi: u64, ti: u64) -> str {
+    let w = s.win_mgr.windows[wi]
+    if w.id == s.win_mgr.active_win && ti == w.active_tab_idx {
+        let t = current_toolbar_title(s)
+        if t.is_empty() { "Folder" } else { t }
+    } else if ti < w.tabs.len() {
+        tab_entry_title(s, w.tabs[ti])
+    } else {
+        "Tab"
+    }
+}
+
+priv fn tab_title_at(s: AppState, wi: u64, ti: u64) -> str {
+    let w = s.win_mgr.windows[wi]
+    if ti < w.tabs.len() {
+        let custom = w.tabs[ti].custom_title.trim()
+        if !custom.is_empty() {
+            return custom
+        }
+    }
+    tab_auto_title_at(s, wi, ti)
+}
+
+priv fn tab_path_at(s: AppState, wi: u64, ti: u64) -> str {
+    let w = s.win_mgr.windows[wi]
+    if w.id == s.win_mgr.active_win && ti == w.active_tab_idx {
+        active_pane_path(s)
+    } else if ti < w.tabs.len() {
+        let t = w.tabs[ti]
+        if t.active_pane_idx < t.panes.len() { t.panes[t.active_pane_idx].path.clone() } else { s.home_dir.clone() }
+    } else {
+        s.home_dir.clone()
+    }
+}
+
+priv fn tab_meta_at(s: AppState, wi: u64, ti: u64) -> (u64, str) {
+    let w = s.win_mgr.windows[wi]
+    if w.id == s.win_mgr.active_win && ti == w.active_tab_idx {
+        if s.active_pane_idx < s.panes.len() {
+            let p = s.panes[s.active_pane_idx]
+            (p.entries.len(), cp.core.ViewMode.label(p.view_mode))
+        } else {
+            (0u64, "Icons")
+        }
+    } else if ti < w.tabs.len() {
+        let t = w.tabs[ti]
+        if t.active_pane_idx < t.panes.len() {
+            let p = t.panes[t.active_pane_idx]
+            (p.entries.len(), cp.core.ViewMode.label(p.view_mode))
+        } else {
+            (0u64, "Icons")
+        }
+    } else {
+        (0u64, "Icons")
+    }
+}
+
+pub fn window_shell_title(s: AppState, wid: WinId) -> str {
+    if find_window_idx(s, wid) is .Some(wi) {
+        let t = tab_title_at(s, wi, s.win_mgr.windows[wi].active_tab_idx)
+        if t.is_empty() { "CrimsonPath" } else { "CrimsonPath — ${t}" }
+    } else {
+        "CrimsonPath"
+    }
+}
+
+@derive(Copy, Eq)
+priv struct TabBarMetrics {
+    pub bar_x: f32
+    pub bar_y: f32
+    pub bar_w: f32
+    pub tabs_x: f32
+    pub tabs_w: f32
+    pub slot_w: f32
+    pub visible_start: u64
+    pub visible_count: u64
+    pub overflowing: bool
+}
+
+priv fn compute_tab_bar_metrics(s: AppState, wi: u64) -> TabBarMetrics {
+    let w = s.win_mgr.windows[wi]
+    let total = w.tabs.len()
+    let win_w = if w.id == s.win_mgr.active_win { s.win_w } else { w.win_w }
+    let sb = if s.settings.sidebar_hidden {
+        0.0
+    } else {
+        clamp_sidebar_w(if w.id == s.win_mgr.active_win { s.sidebar_w } else { w.sidebar_w }) + SPLITTER_W
+    }
+    let bar_x = sb
+    let bar_y = TOOLBAR_HEIGHT
+    let bar_w = std.num.max(160.0, win_w - sb)
+    let avail_no_ov = std.num.max(80.0, bar_w - TAB_ADD_BTN_W - 12.0)
+    let max_fit_no_ov = std.num.max(1u64, (avail_no_ov / TAB_MIN_W).to_u64())
+    let overflowing = total > max_fit_no_ov
+
+    let reserve_right = TAB_ADD_BTN_W + (if overflowing { TAB_OVERFLOW_BTN_W * 3.0 + 10.0 } else { 0.0 }) + 12.0
+    let tabs_w = std.num.max(80.0, bar_w - reserve_right)
+    let visible_count = if overflowing {
+        std.num.min(total, std.num.max(1u64, (tabs_w / TAB_MIN_W).to_u64()))
+    } else {
+        total
+    }
+    let max_start = if total > visible_count { total - visible_count } else { 0u64 }
+    let visible_start = if w.tab_scroll_offset > max_start { max_start } else { w.tab_scroll_offset }
+    let slot_w = if visible_count > 0u64 { tabs_w / visible_count.to_f32() } else { tabs_w }
+    let tabs_x = bar_x + 6.0
+
+    TabBarMetrics { bar_x, bar_y, bar_w, tabs_x, tabs_w, slot_w, visible_start, visible_count, overflowing }
+}
+
+pub fn ensure_active_tab_in_scroll_view(mut s: AppState, wi: u64) {
+    if wi >= s.win_mgr.windows.len() { return }
+    let m = compute_tab_bar_metrics(s, wi)
+    let act = s.win_mgr.windows[wi].active_tab_idx
+    if act < m.visible_start {
+        s.win_mgr.windows[wi].tab_scroll_offset = act
+    } else if m.visible_count > 0u64 && act >= m.visible_start + m.visible_count {
+        s.win_mgr.windows[wi].tab_scroll_offset = act + 1u64 - m.visible_count
+    } else {
+        s.win_mgr.windows[wi].tab_scroll_offset = m.visible_start
+    }
+}
+
+// ---------- Tab & Window Operations ----------
+
+priv fn make_pane_for_path(mut s: AppState, path: str, mode: cp.core.ViewMode, sort_key: cp.core.SortKey, sort_asc: bool) -> PaneState needs { std.sys.Fs } {
+    let target = if !path.trim().is_empty() && (is_virtual_finder_path(path) || dir_exists(path)) {
+        path.clone()
+    } else {
+        active_pane_path(s)
+    }
+    let pane = PaneState {
+        id: 1u64,
+        path: target,
+        view_mode: mode,
+        sort_key,
+        sort_asc,
+    }
+    pane
+}
+
+priv fn make_closed_record_from_active(s: AppState) -> ClosedTabRecord {
+    let p_path = active_pane_path(s)
+    let vm = if s.active_pane_idx < s.panes.len() { s.panes[s.active_pane_idx].view_mode } else { cp.core.ViewMode.Grid }
+    let sk = if s.active_pane_idx < s.panes.len() { s.panes[s.active_pane_idx].sort_key } else { cp.core.SortKey.Name }
+    let sa = if s.active_pane_idx < s.panes.len() { s.panes[s.active_pane_idx].sort_asc } else { true }
+    let hb = if s.active_pane_idx < s.panes.len() { s.panes[s.active_pane_idx].history_back.clone() } else { [] }
+    let hf = if s.active_pane_idx < s.panes.len() { s.panes[s.active_pane_idx].history_fwd.clone() } else { [] }
+    let extras: Vec<str> = []
+    for i in 0u64..s.panes.len() {
+        if i != s.active_pane_idx {
+            extras.push(s.panes[i].path.clone())
+        }
+    }
+    let custom_title = if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) && s.win_mgr.windows[wi].active_tab_idx < s.win_mgr.windows[wi].tabs.len() {
+        s.win_mgr.windows[wi].tabs[s.win_mgr.windows[wi].active_tab_idx].custom_title.clone()
+    } else { "" }
+    let color = if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) && s.win_mgr.windows[wi].active_tab_idx < s.win_mgr.windows[wi].tabs.len() {
+        s.win_mgr.windows[wi].tabs[s.win_mgr.windows[wi].active_tab_idx].color.clone()
+    } else { "" }
+    ClosedTabRecord {
+        active_tab: s.active_tab,
+        path: p_path,
+        view_mode: vm,
+        sort_key: sk,
+        sort_asc: sa,
+        history_back: hb,
+        history_fwd: hf,
+        layout_kind: s.layout_kind,
+        extra_pane_paths: extras,
+        inspector_open: s.inspector_open,
+        custom_title,
+        color,
+    }
+}
+
+priv fn make_closed_record_from_inactive(tab: BrowserTab, fallback_home: str) -> ClosedTabRecord {
+    let p_path = if tab.active_pane_idx < tab.panes.len() {
+        tab.panes[tab.active_pane_idx].path.clone()
+    } else {
+        fallback_home.clone()
+    }
+    let vm = if tab.active_pane_idx < tab.panes.len() { tab.panes[tab.active_pane_idx].view_mode } else { cp.core.ViewMode.Grid }
+    let sk = if tab.active_pane_idx < tab.panes.len() { tab.panes[tab.active_pane_idx].sort_key } else { cp.core.SortKey.Name }
+    let sa = if tab.active_pane_idx < tab.panes.len() { tab.panes[tab.active_pane_idx].sort_asc } else { true }
+    let hb = if tab.active_pane_idx < tab.panes.len() { tab.panes[tab.active_pane_idx].history_back.clone() } else { [] }
+    let hf = if tab.active_pane_idx < tab.panes.len() { tab.panes[tab.active_pane_idx].history_fwd.clone() } else { [] }
+    let extras: Vec<str> = []
+    for i in 0u64..tab.panes.len() {
+        if i != tab.active_pane_idx {
+            extras.push(tab.panes[i].path.clone())
+        }
+    }
+    ClosedTabRecord {
+        active_tab: tab.active_tab,
+        path: p_path,
+        view_mode: vm,
+        sort_key: sk,
+        sort_asc: sa,
+        history_back: hb,
+        history_fwd: hf,
+        layout_kind: tab.layout_kind,
+        extra_pane_paths: extras,
+        inspector_open: tab.inspector_open,
+        custom_title: tab.custom_title.clone(),
+        color: tab.color.clone(),
+    }
+}
+
+priv fn push_closed_tab(mut s: AppState, move rec: ClosedTabRecord) {
+    s.win_mgr.closed_tabs.push(move rec)
+    if s.win_mgr.closed_tabs.len() > MAX_CLOSED_TABS {
+        if (try s.win_mgr.closed_tabs.remove(0u64)) is .Ok(_) {}
+    }
+}
+
+priv fn vec_insert_tab(mut tabs: Vec<BrowserTab>, idx: u64, move tab: BrowserTab) {
+    let n = tabs.len()
+    tabs.push(move tab)
+    if idx >= n { return }
+    let i = n
+    while i > idx {
+        tabs.swap(i, i - 1u64)
+        i -= 1u64
+    }
+}
+
+priv fn open_new_tab_in_active_window(mut s: AppState, target_path: str, activate: bool) -> u64 needs { std.sys.Fs } {
+    ensure_win_mgr_init(mut s)
+    let .Some(wi) = find_window_idx(s, s.win_mgr.active_win) else { return 0u64 }
+    let cur_vm = s.settings.default_view
+    let cur_sk = if s.active_pane_idx < s.panes.len() { s.panes[s.active_pane_idx].sort_key } else { cp.core.SortKey.Name }
+    let cur_sa = if s.active_pane_idx < s.panes.len() { s.panes[s.active_pane_idx].sort_asc } else { true }
+
+    let pane = make_pane_for_path(mut s, target_path, cur_vm, cur_sk, cur_sa)
+    let new_id = s.win_mgr.next_tab_id
+    s.win_mgr.next_tab_id += 1u64
+    let new_tab = BrowserTab {
+        id: new_id,
+        active_tab: .Folder,
+        layout_kind: .OnePane,
+        active_pane_idx: 0u64,
+        panes: [move pane],
+        inspector_open: s.inspector_open,
+    }
+    let insert_idx = insert_idx_for_unpinned_tab(s.win_mgr.windows[wi])
+    let cur_active = s.win_mgr.windows[wi].active_tab_idx
+    vec_insert_tab(mut s.win_mgr.windows[wi].tabs, insert_idx, move new_tab)
+    let actual_idx = if insert_idx < s.win_mgr.windows[wi].tabs.len() { insert_idx } else { s.win_mgr.windows[wi].tabs.len() - 1u64 }
+    if activate {
+        switch_tab_in_active_window(mut s, actual_idx)
+        refresh_all_panes(mut s)
+    } else {
+        // Sync the newly inserted inactive tab by temporarily swapping it in and back out.
+        switch_tab_in_active_window_unchecked(mut s, actual_idx)
+        refresh_all_panes(mut s)
+        switch_tab_in_active_window_unchecked(mut s, cur_active)
+    }
+    new_id
+}
+
+priv fn close_tab_at_index(mut s: AppState, wi: u64, close_idx: u64) {
+    if wi >= s.win_mgr.windows.len() { return }
+    let n = s.win_mgr.windows[wi].tabs.len()
+    if n == 0u64 || close_idx >= n { return }
+    if tab_is_pinned_at(s.win_mgr.windows[wi], close_idx) {
+        s.win_mgr.windows[wi].tab_ctx_open = false
+        push_toast(mut s, "Unpin tab before closing", false)
+        return
+    }
+    if editor_guard_close_tab(mut s, wi, close_idx) { return }
+    close_tab_at_index_unchecked(mut s, wi, close_idx)
+}
+
+pub fn close_tab_at_index_unchecked(mut s: AppState, wi: u64, close_idx: u64) {
+    if wi >= s.win_mgr.windows.len() { return }
+    let n = s.win_mgr.windows[wi].tabs.len()
+    if n == 0u64 || close_idx >= n { return }
+
+    // Closing the last tab in a window closes the window itself.
+    if n == 1u64 {
+        let wid = s.win_mgr.windows[wi].id
+        close_window_by_id(mut s, wid)
+        return
+    }
+
+    let is_active_win = s.win_mgr.windows[wi].id == s.win_mgr.active_win
+    let cur_idx = s.win_mgr.windows[wi].active_tab_idx
+
+    if is_active_win && close_idx == cur_idx {
+        // Record closed tab, switch to neighbor first, then remove closed slot.
+        let rec = make_closed_record_from_active(s)
+        push_closed_tab(mut s, move rec)
+        let next_idx = if close_idx + 1u64 < n { close_idx + 1u64 } else { close_idx - 1u64 }
+        switch_tab_in_active_window_unchecked(mut s, next_idx)
+        let removed_ok = (try s.win_mgr.windows[wi].tabs.remove(close_idx)).is_ok()
+        if removed_ok && next_idx > close_idx {
+            s.win_mgr.windows[wi].active_tab_idx = next_idx - 1u64
+        }
+        ensure_active_tab_in_scroll_view(mut s, wi)
+    } else {
+        if (try s.win_mgr.windows[wi].tabs.remove(close_idx)) is .Ok(removed) {
+            let rec = make_closed_record_from_inactive(removed, s.home_dir)
+            push_closed_tab(mut s, move rec)
+        }
+        if close_idx < cur_idx {
+            s.win_mgr.windows[wi].active_tab_idx = cur_idx - 1u64
+        }
+        ensure_active_tab_in_scroll_view(mut s, wi)
+    }
+    s.win_mgr.windows[wi].tab_ctx_open = false
+    mem_on_navigation_or_close(mut s)
+}
+
+priv fn reopen_closed_tab(mut s: AppState) needs { std.sys.Fs } {
+    ensure_win_mgr_init(mut s)
+    let .Ok(rec) = try s.win_mgr.closed_tabs.pop() else {
+        push_toast(mut s, "No recently closed tabs", false)
+        return
+    }
+    let .Some(wi) = find_window_idx(s, s.win_mgr.active_win) else { return }
+    let pane = make_pane_for_path(mut s, rec.path, rec.view_mode, rec.sort_key, rec.sort_asc)
+    pane.history_back = rec.history_back
+    pane.history_fwd = rec.history_fwd
+    let panes: Vec<PaneState> = [move pane]
+    let next_pid: u64 = 2u64
+    for ep in rec.extra_pane_paths {
+        let ep_pane = make_pane_for_path(mut s, ep, rec.view_mode, rec.sort_key, rec.sort_asc)
+        ep_pane.id = next_pid
+        next_pid += 1u64
+        panes.push(move ep_pane)
+    }
+    let new_id = s.win_mgr.next_tab_id
+    s.win_mgr.next_tab_id += 1u64
+    let tab = BrowserTab {
+        id: new_id,
+        active_tab: rec.active_tab,
+        layout_kind: rec.layout_kind,
+        active_pane_idx: 0u64,
+        panes: move panes,
+        inspector_open: rec.inspector_open,
+        custom_title: rec.custom_title,
+        color: rec.color,
+    }
+    let insert_idx = insert_idx_for_unpinned_tab(s.win_mgr.windows[wi])
+    vec_insert_tab(mut s.win_mgr.windows[wi].tabs, insert_idx, move tab)
+    let actual_idx = if insert_idx < s.win_mgr.windows[wi].tabs.len() { insert_idx } else { s.win_mgr.windows[wi].tabs.len() - 1u64 }
+    switch_tab_in_active_window(mut s, actual_idx)
+    refresh_all_panes(mut s)
+}
+
+priv fn open_new_window(mut s: AppState, target_path: str, origin: Option<ui.app.Point>) -> WinId needs { std.sys.Fs } {
+    ensure_win_mgr_init(mut s)
+    let path = if !target_path.trim().is_empty() && (is_virtual_finder_path(target_path) || dir_exists(target_path)) {
+        target_path.clone()
+    } else {
+        active_pane_path(s)
+    }
+    let cur_vm = s.settings.default_view
+    let cur_sk = if s.active_pane_idx < s.panes.len() { s.panes[s.active_pane_idx].sort_key } else { cp.core.SortKey.Name }
+    let cur_sa = if s.active_pane_idx < s.panes.len() { s.panes[s.active_pane_idx].sort_asc } else { true }
+
+    let win_num = s.win_mgr.next_win_num
+    s.win_mgr.next_win_num += 1u64
+    let new_wid = WinId.Window(win_num)
+
+    let tab_id = s.win_mgr.next_tab_id
+    s.win_mgr.next_tab_id += 1u64
+    let pane = make_pane_for_path(mut s, path, cur_vm, cur_sk, cur_sa)
+    let tab = BrowserTab {
+        id: tab_id,
+        active_tab: .Folder,
+        layout_kind: .OnePane,
+        active_pane_idx: 0u64,
+        panes: [move pane],
+        inspector_open: s.inspector_open,
+    }
+    let cascaded: Option<ui.app.Point> = match origin {
+        .Some(pt) => .Some(pt)
+        .None => {
+            let step = ((win_num - 1u64) % 8u64).to_f32()
+            .Some(ui.app.Point.new(80.0 + step * 30.0, 60.0 + step * 30.0))
+        }
+    }
+    let rec = WindowRecord {
+        id: new_wid,
+        win_w: s.win_w,
+        win_h: s.win_h,
+        initial_origin: cascaded,
+        sidebar_w: s.sidebar_w,
+        dl_space_panel_open: true,
+        focused: true,
+        tabs: [move tab],
+        active_tab_idx: 0u64,
+    }
+    s.win_mgr.windows.push(move rec)
+    activate_window_into_state(mut s, new_wid)
+    s.win_mgr.focused_win = new_wid
+    refresh_all_panes(mut s)
+    s.win_mgr.dirty_windows.push(new_wid)
+    new_wid
+}
+
+pub fn close_window_by_id(mut s: AppState, wid: WinId) {
+    if editor_guard_close_window(mut s, wid) { return }
+    if copy_jobs_should_warn_close(mut s, wid) { return }
+    ensure_win_mgr_init(mut s)
+    let .Some(wi) = find_window_idx(s, wid) else { return }
+
+    // Capture the last window's state before removing it so session restore preserves it on relaunch.
+    if s.win_mgr.windows.len() == 1u64 {
+        session_capture_before_last_window_close(mut s)
+    }
+
+    // Record tabs in closed-tab history before closing window.
+    if s.win_mgr.active_win == wid {
+        let cur_ti = s.win_mgr.windows[wi].active_tab_idx
+        swap_tab_fields(mut s, wi, cur_ti)
+        swap_window_chrome_fields(mut s, wi)
+    }
+    let removed_opt = try s.win_mgr.windows.remove(wi)
+    if removed_opt is .Ok(removed) {
+        for t in removed.tabs {
+            let rec = make_closed_record_from_inactive(t, s.home_dir)
+            push_closed_tab(mut s, move rec)
+        }
+    }
+
+    if s.win_mgr.windows.is_empty() {
+        s.quit_requested = true
+        return
+    }
+
+    if s.win_mgr.active_win == wid {
+        let next_wi = if wi < s.win_mgr.windows.len() { wi } else { s.win_mgr.windows.len() - 1u64 }
+        let next_wid = s.win_mgr.windows[next_wi].id
+        let next_ti = s.win_mgr.windows[next_wi].active_tab_idx
+        swap_window_chrome_fields(mut s, next_wi)
+        swap_tab_fields(mut s, next_wi, next_ti)
+        s.win_mgr.active_win = next_wid
+        s.win_mgr.focused_win = next_wid
+        s.win_mgr.dirty_windows.push(next_wid)
+    } else if s.win_mgr.focused_win == wid {
+        s.win_mgr.focused_win = s.win_mgr.active_win
+    }
+    mem_on_navigation_or_close(mut s)
+}
+
+priv fn move_tab_to_new_window(mut s: AppState, tab_id: u64, origin: Option<ui.app.Point>) {
+    ensure_win_mgr_init(mut s)
+    let .Some(wi) = find_window_idx(s, s.win_mgr.active_win) else { return }
+    if s.win_mgr.windows[wi].tabs.len() <= 1u64 {
+        push_toast(mut s, "Tab is already in its own window", false)
+        return
+    }
+    let .Some(ti) = tab_index_by_id(s.win_mgr.windows[wi], tab_id) else { return }
+    let src_wid = s.win_mgr.active_win
+    let cur_ti = s.win_mgr.windows[wi].active_tab_idx
+
+    // Ensure the detached tab's live fields are inside `windows[wi].tabs[ti]`.
+    if ti == cur_ti {
+        let next_idx = if ti + 1u64 < s.win_mgr.windows[wi].tabs.len() { ti + 1u64 } else { ti - 1u64 }
+        switch_tab_in_active_window(mut s, next_idx)
+        if s.win_mgr.windows[wi].active_tab_idx == ti {
+            return
+        }
+    }
+    let updated_cur = s.win_mgr.windows[wi].active_tab_idx
+    let .Ok(detached) = try s.win_mgr.windows[wi].tabs.remove(ti) else { return }
+    if ti < updated_cur {
+        s.win_mgr.windows[wi].active_tab_idx = updated_cur - 1u64
+    }
+    s.win_mgr.windows[wi].tab_ctx_open = false
+    ensure_active_tab_in_scroll_view(mut s, wi)
+
+    let win_num = s.win_mgr.next_win_num
+    s.win_mgr.next_win_num += 1u64
+    let new_wid = WinId.Window(win_num)
+    let new_win = WindowRecord {
+        id: new_wid,
+        win_w: s.win_w,
+        win_h: s.win_h,
+        initial_origin: origin,
+        sidebar_w: s.sidebar_w,
+        dl_space_panel_open: true,
+        focused: true,
+        tabs: [move detached],
+        active_tab_idx: 0u64,
+    }
+    s.win_mgr.windows.push(move new_win)
+    activate_window_into_state(mut s, new_wid)
+    s.win_mgr.focused_win = new_wid
+    s.win_mgr.dirty_windows.push(src_wid)
+    s.win_mgr.dirty_windows.push(new_wid)
+}
+
+priv fn merge_all_windows(mut s: AppState) {
+    ensure_win_mgr_init(mut s)
+    if s.win_mgr.windows.len() <= 1u64 {
+        return
+    }
+    let target_wid = s.win_mgr.active_win
+    let moved: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.win_mgr.windows.len() {
+        if s.win_mgr.windows[i].id == target_wid {
+            i += 1u64
+            continue
+        }
+        if (try s.win_mgr.windows.remove(i)) is .Ok(other) {
+            if find_window_idx(s, target_wid) is .Some(twi) {
+                let rev: Vec<BrowserTab> = []
+                while !other.tabs.is_empty() {
+                    if (try other.tabs.pop()) is .Ok(t) {
+                        rev.push(move t)
+                    } else {
+                        break
+                    }
+                }
+                while !rev.is_empty() {
+                    if (try rev.pop()) is .Ok(t) {
+                        s.win_mgr.windows[twi].tabs.push(move t)
+                        moved += 1u64
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if find_window_idx(s, target_wid) is .Some(twi) {
+        normalize_window_pinned_order(mut s, twi)
+        ensure_active_tab_in_scroll_view(mut s, twi)
+    }
+    s.win_mgr.focused_win = target_wid
+    s.win_mgr.dirty_windows.push(target_wid)
+    if moved > 0u64 {
+        let word = if moved == 1u64 { "tab" } else { "tabs" }
+        push_toast(mut s, "Merged ${moved} ${word} into this window", false)
+    }
+}
+
+priv fn reorder_tab(mut s: AppState, from_idx: u64, to_idx: u64) {
+    ensure_win_mgr_init(mut s)
+    let .Some(wi) = find_window_idx(s, s.win_mgr.active_win) else { return }
+    let n = s.win_mgr.windows[wi].tabs.len()
+    if from_idx >= n || to_idx >= n || from_idx == to_idx { return }
+    let clamped_to = clamp_tab_reorder_target(s.win_mgr.windows[wi], from_idx, to_idx)
+    if clamped_to == from_idx { return }
+
+    // Keep active_tab_idx tracking the same tab ID after the move.
+    let active_id = s.win_mgr.windows[wi].tabs[s.win_mgr.windows[wi].active_tab_idx].id
+    let .Ok(moved_tab) = try s.win_mgr.windows[wi].tabs.remove(from_idx) else { return }
+    vec_insert_tab(mut s.win_mgr.windows[wi].tabs, clamped_to, move moved_tab)
+    if tab_index_by_id(s.win_mgr.windows[wi], active_id) is .Some(new_act) {
+        s.win_mgr.windows[wi].active_tab_idx = new_act
+    }
+    ensure_active_tab_in_scroll_view(mut s, wi)
+}
+
+// ---------- Update Dispatcher ----------
+
+pub fn update_tab_msg(
+    mut s: AppState,
+    move msg: TabMsg,
+    mut _cmds: ui.Cmds<AppMsg>,
+) needs { std.sys.Fs } {
+    ensure_win_mgr_init(mut s)
+    let .Some(wi) = find_window_idx(s, s.win_mgr.active_win) else { return }
+
+    match move msg {
+        .NewTab => {
+            s.win_mgr.windows[wi].tab_ctx_open = false
+            s.win_mgr.windows[wi].show_all_tabs = false
+            let _ = open_new_tab_in_active_window(mut s, active_pane_path(s), true)
+        }
+        .OpenPathInNewTab(path) => {
+            s.win_mgr.windows[wi].tab_ctx_open = false
+            s.win_mgr.windows[wi].show_all_tabs = false
+            if is_virtual_finder_path(path) || dir_exists(path) {
+                let _ = open_new_tab_in_active_window(mut s, path, true)
+            }
+        }
+        .DuplicateTab(tab_id) => {
+            s.win_mgr.windows[wi].tab_ctx_open = false
+            if tab_index_by_id(s.win_mgr.windows[wi], tab_id) is .Some(ti) {
+                let p = tab_path_at(s, wi, ti)
+                let _ = open_new_tab_in_active_window(mut s, p, true)
+            }
+        }
+        .SelectTabById(tab_id) => {
+            s.win_mgr.windows[wi].tab_ctx_open = false
+            s.win_mgr.windows[wi].show_all_tabs = false
+            if tab_index_by_id(s.win_mgr.windows[wi], tab_id) is .Some(ti) {
+                switch_tab_in_active_window(mut s, ti)
+            }
+        }
+        .SelectTabIndex(idx) => {
+            s.win_mgr.windows[wi].tab_ctx_open = false
+            s.win_mgr.windows[wi].show_all_tabs = false
+            switch_tab_in_active_window(mut s, idx)
+        }
+        .NextTab => {
+            let n = s.win_mgr.windows[wi].tabs.len()
+            if n > 1u64 {
+                let next = (s.win_mgr.windows[wi].active_tab_idx + 1u64) % n
+                switch_tab_in_active_window(mut s, next)
+            }
+        }
+        .PrevTab => {
+            let n = s.win_mgr.windows[wi].tabs.len()
+            if n > 1u64 {
+                let cur = s.win_mgr.windows[wi].active_tab_idx
+                let prev = if cur == 0u64 { n - 1u64 } else { cur - 1u64 }
+                switch_tab_in_active_window(mut s, prev)
+            }
+        }
+        .CloseActiveTab => {
+            let cur = s.win_mgr.windows[wi].active_tab_idx
+            close_tab_at_index(mut s, wi, cur)
+        }
+        .CloseTab(tab_id) => {
+            if tab_index_by_id(s.win_mgr.windows[wi], tab_id) is .Some(ti) {
+                close_tab_at_index(mut s, wi, ti)
+            }
+        }
+        .CloseOtherTabs(keep_id) => {
+            s.win_mgr.windows[wi].tab_ctx_open = false
+            if tab_index_by_id(s.win_mgr.windows[wi], keep_id) is .Some(keep_idx) {
+                switch_tab_in_active_window(mut s, keep_idx)
+                if s.win_mgr.windows[wi].active_tab_idx == keep_idx {
+                    let i: u64 = 0u64
+                    while i < s.win_mgr.windows[wi].tabs.len() {
+                        if s.win_mgr.windows[wi].tabs[i].id != keep_id && !s.win_mgr.windows[wi].tabs[i].pinned {
+                            let prev_len = s.win_mgr.windows[wi].tabs.len()
+                            close_tab_at_index(mut s, wi, i)
+                            if s.win_mgr.windows[wi].tabs.len() >= prev_len {
+                                break
+                            }
+                        } else {
+                            i += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        .CloseTabsToRight(anchor_id) => {
+            s.win_mgr.windows[wi].tab_ctx_open = false
+            if tab_index_by_id(s.win_mgr.windows[wi], anchor_id) is .Some(anchor_idx) {
+                let i = anchor_idx + 1u64
+                while i < s.win_mgr.windows[wi].tabs.len() {
+                    if !s.win_mgr.windows[wi].tabs[i].pinned {
+                        let prev_len = s.win_mgr.windows[wi].tabs.len()
+                        close_tab_at_index(mut s, wi, i)
+                        if s.win_mgr.windows[wi].tabs.len() >= prev_len {
+                            break
+                        }
+                    } else {
+                        i += 1u64
+                    }
+                }
+            }
+        }
+        .ReopenClosedTab => {
+            s.win_mgr.windows[wi].tab_ctx_open = false
+            reopen_closed_tab(mut s)
+        }
+        .ToggleTabBar => {
+            s.win_mgr.always_show_tab_bar = !s.win_mgr.always_show_tab_bar
+            s.win_mgr.dirty_all_windows = true
+        }
+        .SetTabBarAlwaysShown(show) => {
+            s.win_mgr.always_show_tab_bar = show
+            s.win_mgr.dirty_all_windows = true
+        }
+        .ToggleShowAllTabs => {
+            s.win_mgr.windows[wi].tab_ctx_open = false
+            s.win_mgr.windows[wi].show_all_tabs = !s.win_mgr.windows[wi].show_all_tabs
+        }
+        .CloseShowAllTabs => {
+            s.win_mgr.windows[wi].show_all_tabs = false
+        }
+        .GoDesktop => {
+            let desktop = cp.core.join_path(s.home_dir, "Desktop")
+            close_transient_menus(mut s)
+            s.active_tab = .Folder
+            navigate_pane_to(mut s, s.active_pane_idx, desktop)
+        }
+        .ScrollTabBar(dir) => {
+            let m = compute_tab_bar_metrics(s, wi)
+            let total = s.win_mgr.windows[wi].tabs.len()
+            let max_start = if total > m.visible_count { total - m.visible_count } else { 0u64 }
+            if dir < 0i8 {
+                if s.win_mgr.windows[wi].tab_scroll_offset > 0u64 {
+                    s.win_mgr.windows[wi].tab_scroll_offset -= 1u64
+                }
+            } else if s.win_mgr.windows[wi].tab_scroll_offset < max_start {
+                s.win_mgr.windows[wi].tab_scroll_offset += 1u64
+            }
+        }
+        .DragTab { tab_id, ev } => {
+            match ev.kind {
+                .Start => {
+                    s.win_mgr.windows[wi].tab_ctx_open = false
+                    s.win_mgr.windows[wi].tab_drag_id = .Some(tab_id)
+                    s.win_mgr.windows[wi].tab_drag_start_x = ev.x
+                    s.win_mgr.windows[wi].tab_drag_start_y = ev.y
+                    s.win_mgr.windows[wi].tab_drag_cur_x = ev.x
+                    s.win_mgr.windows[wi].tab_drag_cur_y = ev.y
+                    s.win_mgr.windows[wi].tab_drag_detaching = false
+                    s.win_mgr.windows[wi].tab_drag_over_idx = tab_index_by_id(s.win_mgr.windows[wi], tab_id)
+                    if tab_index_by_id(s.win_mgr.windows[wi], tab_id) is .Some(ti) {
+                        switch_tab_in_active_window(mut s, ti)
+                    }
+                }
+                .Move => {
+                    if s.win_mgr.windows[wi].tab_drag_id == .Some(tab_id) {
+                        s.win_mgr.windows[wi].tab_drag_cur_x = ev.x
+                        s.win_mgr.windows[wi].tab_drag_cur_y = ev.y
+                        let dy = ev.y - s.win_mgr.windows[wi].tab_drag_start_y
+                        let abs_dy = if dy < 0.0 { -dy } else { dy }
+                        let can_detach = s.win_mgr.windows[wi].tabs.len() > 1u64
+                        let detaching = can_detach && abs_dy >= TAB_DETACH_DY
+                        s.win_mgr.windows[wi].tab_drag_detaching = detaching
+                        if !detaching {
+                            let m = compute_tab_bar_metrics(s, wi)
+                            if m.slot_w > 1.0 && m.visible_count > 0u64 {
+                                let clamped_x = std.num.clamp(ev.x - m.tabs_x, 0.0, m.tabs_w - 1.0)
+                                let target_idx = std.num.min(
+                                    s.win_mgr.windows[wi].tabs.len() - 1u64,
+                                    m.visible_start + (clamped_x / m.slot_w).to_u64(),
+                                )
+                                s.win_mgr.windows[wi].tab_drag_over_idx = .Some(target_idx)
+                                if tab_index_by_id(s.win_mgr.windows[wi], tab_id) is .Some(cur_idx) && cur_idx != target_idx {
+                                    reorder_tab(mut s, cur_idx, target_idx)
+                                }
+                            }
+                        }
+                    }
+                }
+                .End => {
+                    let was_detaching = s.win_mgr.windows[wi].tab_drag_id == .Some(tab_id) && s.win_mgr.windows[wi].tab_drag_detaching
+                    s.win_mgr.windows[wi].tab_drag_id = .None
+                    s.win_mgr.windows[wi].tab_drag_detaching = false
+                    s.win_mgr.windows[wi].tab_drag_over_idx = .None
+                    if was_detaching {
+                        move_tab_to_new_window(mut s, tab_id, .None)
+                    }
+                }
+                .Cancel => {
+                    s.win_mgr.windows[wi].tab_drag_id = .None
+                    s.win_mgr.windows[wi].tab_drag_detaching = false
+                    s.win_mgr.windows[wi].tab_drag_over_idx = .None
+                }
+            }
+        }
+        .ReorderTab { from_idx, to_idx } => {
+            reorder_tab(mut s, from_idx, to_idx)
+        }
+        .MoveTabToNewWindow(tab_id) => {
+            move_tab_to_new_window(mut s, tab_id, .None)
+        }
+        .MoveActiveTabToNewWindow => {
+            let tid = active_tab_uid(s)
+            move_tab_to_new_window(mut s, tid, .None)
+        }
+        .MergeAllWindows => {
+            s.win_mgr.windows[wi].tab_ctx_open = false
+            merge_all_windows(mut s)
+        }
+        .OpenTabContextMenu { tab_id, x, y } => {
+            s.ctx_menu_open = false
+            s.layout_popover_open = false
+            s.layout_submenu = 0u8
+            s.win_mgr.windows[wi].tab_ctx_open = true
+            s.win_mgr.windows[wi].tab_ctx_tab_id = tab_id
+            s.win_mgr.windows[wi].tab_ctx_x = x
+            s.win_mgr.windows[wi].tab_ctx_y = y
+        }
+        .CloseTabContextMenu => {
+            s.win_mgr.windows[wi].tab_ctx_open = false
+        }
+        .NewWindow => {
+            let _ = open_new_window(mut s, active_pane_path(s), .None)
+        }
+        .NewWindowAt(path) => {
+            let _ = open_new_window(mut s, path, .None)
+        }
+        .CloseActiveWindow => {
+            let wid = s.win_mgr.active_win
+            close_window_by_id(mut s, wid)
+        }
+        .WindowCloseRequested(wid) => {
+            close_window_by_id(mut s, wid)
+        }
+        .WindowInfoChanged { wid, info } => {
+            if find_window_idx(s, wid) is .Some(widx) {
+                let focus_changed = s.win_mgr.windows[widx].focused != info.focused
+                s.win_mgr.windows[widx].focused = info.focused
+                if info.focused {
+                    s.win_mgr.focused_win = wid
+                }
+                if focus_changed && !s.win_mgr.dirty_windows.contains(wid) {
+                    s.win_mgr.dirty_windows.push(wid)
+                }
+                if info.w > 100.0 && info.h > 100.0 {
+                    if wid == s.win_mgr.active_win {
+                        s.win_w = info.w
+                        s.win_h = info.h
+                    } else {
+                        s.win_mgr.windows[widx].win_w = info.w
+                        s.win_mgr.windows[widx].win_h = info.h
+                    }
+                }
+            }
+        }
+        .FocusWindow(wid) => {
+            if find_window_idx(s, wid).is_some() {
+                activate_window_into_state(mut s, wid)
+                s.win_mgr.focused_win = wid
+            }
+        }
+    }
+    mem_hydrate_active_panes(mut s)
+}
+
+/// Returns whether an `AppMsg` mutates cross-window shared state (requiring sibling windows to redraw).
+pub fn msg_affects_all_windows(msg: AppMsg) -> bool {
+    match msg {
+        .Tag(.SetCtxHoverTag(_)) | .Tag(.ClearCtxHoverTag(_)) => false
+        .ToggleTheme
+        | .ToggleSidebar
+        | .ToggleSection(_)
+        | .ToggleShowHidden
+        | .ToggleFavoritePath(_)
+        | .ToggleFileColorTag { .. }
+        | .Tag(_)
+        | .SetTextScale(_)
+        | .StepIconScale(_)
+        | .SetDownloadsDir(_)
+        | .SetTerminalApp(_)
+        | .SetEditorApp(_)
+        | .ConfirmNewWorkspace
+        | .AddSelectedToWorkspace(_)
+        | .Basics(_)
+        | .RemoveFromWorkspace { .. }
+        | .DeleteWorkspace(_)
+        | .ConfirmNewBookmark
+        | .ToggleBookmarkFavorite(_)
+        | .DeleteBookmark(_)
+        | .ConfirmSaveLayout
+        | .DeleteSavedLayout(_)
+        | .ConfirmNewFolder
+        | .ConfirmRename
+        | .PasteIntoActive
+        | .DuplicateSelected
+        | .MoveSelectedToOtherPane
+        | .CopySelectedToOtherPane
+        | .TrashSelected
+        | .UndoLastOp
+        | .RedoLastOp
+        | .MakeAliasSelected
+        | .Undo(_)
+        | .CopyJob(_)
+        | .ApplyTidyDownloads
+        | .SettingsWin(_)
+        | .WatchTick => true
+        _ => false
+    }
+}
+
+/// Collects watched folder paths across the active tab of every open window.
+pub fn tabs_all_watched_dirs(s: AppState) -> Vec<str> {
+    let dirs: Vec<str> = []
+    for pane in s.panes {
+        if !pane.path.is_empty() && !is_virtual_finder_path(pane.path) && !dirs.contains(pane.path) {
+            dirs.push(pane.path.clone())
+        }
+        for d in pane.expanded_dirs {
+            if !d.is_empty() && !dirs.contains(d) {
+                dirs.push(d.clone())
+            }
+        }
+    }
+    for w in s.win_mgr.windows {
+        if w.id == s.win_mgr.active_win { continue }
+        if w.active_tab_idx < w.tabs.len() {
+            let tab = w.tabs[w.active_tab_idx]
+            for pane in tab.panes {
+                if !pane.path.is_empty() && !is_virtual_finder_path(pane.path) && !dirs.contains(pane.path) {
+                    dirs.push(pane.path.clone())
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// Keeps thumbnails visible in other windows' active tabs from being evicted.
+pub fn tabs_collect_live_thumbs(s: AppState, mut live: Map<str, bool>) {
+    for w in s.win_mgr.windows {
+        if w.id == s.win_mgr.active_win { continue }
+        if w.active_tab_idx < w.tabs.len() {
+            let tab = w.tabs[w.active_tab_idx]
+            for pane in tab.panes {
+                for ent in pane.entries {
+                    live.insert("thumb:${ent.path}", true)
+                }
+            }
+        }
+    }
+}
+
+/// Refreshes the active tab of every open window (called on filesystem change events).
+pub fn refresh_all_windows_active_tabs(mut s: AppState) needs { std.sys.Fs } {
+    ensure_win_mgr_init(mut s)
+    let saved = s.win_mgr.active_win
+    let ids: Vec<WinId> = []
+    for w in s.win_mgr.windows {
+        if w.id != saved { ids.push(w.id) }
+    }
+    // Anything cached may predate the change on disk.
+    cloud_dir_cache_clear(mut s)
+    // There is one async listing slot, so background windows list inline and the front one goes last.
+    // shortcut: an inline list of a slow network folder in a background window blocks the UI; queue them if that bites.
+    let native = s.cloud.native_ready
+    s.cloud.native_ready = false
+    for wid in ids {
+        activate_window_into_state(mut s, wid)
+        if s.active_tab == .Folder {
+            refresh_all_panes(mut s)
+            for pi in 0u64..s.panes.len() {
+                s.panes[pi].macos_meta_done = false
+            }
+        }
+    }
+    s.cloud.native_ready = native
+    activate_window_into_state(mut s, saved)
+    if s.active_tab == .Folder {
+        refresh_all_panes(mut s)
+    }
+}
+
+// ---------- Keyboard Bindings ----------
+
+pub fn bind_tab_keys(s: AppState, mut v: ui.View<AppMsg>) {
+    let _ = s
+    v.key(.Char { ch: 't' }, ui.Mods { cmd: true }, .Tab(.NewTab))
+    v.key(.Char { ch: 't' }, ui.Mods { cmd: true, shift: true }, .Tab(.ReopenClosedTab))
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Tab(.CloseActiveTab))
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true, shift: true }, .Tab(.CloseActiveWindow))
+    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .Tab(.NewWindow))
+    v.key(.Tab, ui.Mods { ctrl: true }, .Tab(.NextTab))
+    v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .Tab(.PrevTab))
+    v.key(.Char { ch: '\\' }, ui.Mods { cmd: true, shift: true }, .Tab(.ToggleShowAllTabs))
+    v.key(.Char { ch: '|' }, ui.Mods { cmd: true, shift: true }, .Tab(.ToggleShowAllTabs))
+    v.key(.Char { ch: 'd' }, ui.Mods { cmd: true, shift: true }, .Tab(.GoDesktop))
+    bind_tabs_ext_keys(s, mut v)
+}
+
+// ---------- Native macOS-Style Tab Bar UI ----------
+
+pub fn draw_tab_bar(s: AppState, mut v: ui.View<AppMsg>) {
+    if !is_tab_bar_visible(s) {
+        return
+    }
+    let .Some(wi) = find_window_idx(s, s.win_mgr.active_win) else { return }
+    let w = s.win_mgr.windows[wi]
+    let total = w.tabs.len()
+    if total == 0u64 { return }
+
+    let th = s.theme
+    let m = compute_tab_bar_metrics(s, wi)
+    let bar_bg_col = if th.dark {
+        ui.Color.from_rgb(0x18181bu32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xefeff2u32, 1.0)
+    }
+    let bar_st = v.style(ui.Style { bg: .Some(bar_bg_col) })
+    let sep_st = v.style(ui.Style { bg: .Some(th.hairline) })
+    let rule_st = v.style(ui.Style { bg: .Some(th.hairline) })
+    let active_bg = if th.dark { th.card_alt_bg } else { th.canvas_bg }
+
+    let end_idx = std.num.min(total, m.visible_start + m.visible_count)
+
+    v.col("tab_bar", ui.Box { style: bar_st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(TAB_BAR_H) }) { mut v =>
+        v.row("tab_strip", ui.Box { w: ui.Sizing.fill(), h: ui.Sizing.fixed(TAB_BAR_H - 1.0), align: .Center, gap: 2.0, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
+            // Visible tabs
+            v.row("tabs_track", ui.Box { w: ui.Sizing.fill(), h: ui.Sizing.fill(), align: .Center, gap: 2.0 }) { mut v =>
+                for ti in m.visible_start..end_idx {
+                    let tab = w.tabs[ti]
+                    let tid = tab.id
+                    let is_active = ti == w.active_tab_idx
+                    let is_pinned = tab.pinned
+                    let tab_col = tab.color.clone()
+                    let is_dragging = w.tab_drag_id == .Some(tid)
+                    let title = tab_title_at(s, wi, ti)
+                    let extra_w: f32 = if tab_col.is_empty() { 34.0 } else { 46.0 }
+                    let max_chars = std.num.max(8u64, ((m.slot_w - extra_w) / 5.8).to_u64())
+                    let clipped_title = cp.core.clip_str(title, max_chars)
+
+                    // Subtle divider between adjacent inactive tabs
+                    if ti > m.visible_start && !is_active && (ti - 1u64) != w.active_tab_idx {
+                        v.rect("tsep_${tid}", ui.Box { style: sep_st, w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(14.0) })
+                    }
+
+                    let tab_bg = tab_tinted_bg(tab_col, is_active, th.dark, if is_active { active_bg } else { ui.Color.clear() })
+                    let tab_bd = tab_tinted_border(tab_col, is_active, th.dark, th.hairline)
+                    let has_color = !tab_col.is_empty()
+                    let tab_style = if is_active {
+                        v.style(ui.Style {
+                            bg: .Some(tab_bg),
+                            border: .Some(tab_bd),
+                            border_w: 1.0,
+                            radius: 6.0,
+                            shadow_blur: 4.0,
+                            shadow_dy: 1.0,
+                            shadow_alpha: if th.dark { 0.18 } else { 0.07 },
+                            opacity: if is_dragging && w.tab_drag_detaching { 0.55 } else { 1.0 },
+                        })
+                    } else {
+                        v.style(ui.Style {
+                            bg: .Some(tab_bg),
+                            hover_bg: .Some(if has_color { tab_tinted_bg(tab_col, true, th.dark, th.sidebar_hover) } else { th.sidebar_hover }),
+                            border: if has_color { .Some(tab_bd) } else { .None },
+                            border_w: if has_color { 1.0 } else { 0.0 },
+                            radius: 6.0,
+                        })
+                    }
+
+                    let close_btn_st = v.style(ui.Style {
+                        radius: 4.0,
+                        hover_bg: .Some(th.card_hover),
+                        opacity: 0.0,
+                        hover_opacity: .Some(1.0),
+                        inherit_hover: true,
+                    })
+                    let lbl_st = v.style(ui.Style {
+                        color: .Some(if is_active { th.text } else { th.text_secondary }),
+                        text_align: .Some(.Center),
+                        font: ui.Font.sized(12.0, if is_active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+                    })
+
+                    v.row("tab_${tid}", ui.Box { style: tab_style, w: ui.Sizing.fill(), h: ui.Sizing.fill(), align: .Center, gap: 4.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                        if is_pinned {
+                            let pin_ink = tab_color_dot(tab_col) ?? (if is_active { th.accent } else { th.text_secondary })
+                            v.row("pin_${tid}", ui.Box { w: ui.Sizing.fixed(16.0), h: ui.Sizing.fixed(16.0), align: .Center, justify: .Center }) { mut v =>
+                                icon_view(mut v, "p", .Pin, 11.0, pin_ink)
+                            }
+                            v.describe(0u8, "Pinned tab")
+                        } else {
+                            // Close button revealed on hover (left side, native macOS Finder style)
+                            v.row("close_${tid}", ui.Box { style: close_btn_st, w: ui.Sizing.fixed(16.0), h: ui.Sizing.fixed(16.0), align: .Center, justify: .Center }) { mut v =>
+                                v.on_click(.Tab(.CloseTab(tid)))
+                                icon_view(mut v, "x", .X, 10.0, th.text_muted)
+                            }
+                            v.describe(0u8, "Close tab ${title}")
+                        }
+                        if tab_color_dot(tab_col) is .Some(dot_col) {
+                            let dot_st = v.style(ui.Style { bg: .Some(dot_col), radius: 4.0 })
+                            v.rect("dot_${tid}", ui.Box { style: dot_st, w: ui.Sizing.fixed(7.0), h: ui.Sizing.fixed(7.0) })
+                        }
+                        v.text_box("title", clipped_title, ui.Sizing.fill(), ui.Sizing.hug(), lbl_st)
+                        // Right balancing spacer keeps folder name optically centered
+                        v.rect("bal_${tid}", ui.Box { w: ui.Sizing.fixed(16.0), h: ui.Sizing.fixed(1.0) })
+                    }
+                    // Attach click, drag, accessibility, and raw input AFTER the tab container closes!
+                    let tab_a11y = "Tab ${title}${if is_pinned { ", pinned" } else { "" }}${if has_color { ", ${tab_col} colour" } else { "" }}${if is_active { ", active" } else { "" }}"
+                    v.describe(if is_active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, tab_a11y)
+                    v.on_click(.Tab(.SelectTabById(tid)))
+                    v.on_drag { ev => .Some(.Tab(.DragTab { tab_id: tid, ev })) }
+                    let folder = tab_path_at(s, wi, ti)
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Down { button: .Right, .. } => .Take
+                            .Up { button: .Right } => .Send(.Tab(.OpenTabContextMenu { tab_id: tid, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }))
+                            // Blood's Mac shell sends no real middle button; ours marks a file drop.
+                            .Down { button: .Middle, .. } => .Take
+                            .Up { button: .Middle } => .Send(.DropOnto(folder.clone()))
+                            _ => .Pass
+                        }
+                    }
+                }
+            }
+
+            // Overflow navigation controls when many tabs are open
+            if m.overflowing {
+                let ov_btn = v.style(ui.Style { hover_bg: .Some(th.sidebar_hover), radius: 5.0 })
+                let can_left = m.visible_start > 0u64
+                let can_right = end_idx < total
+                v.row("tab_prev_ov", ui.Box { style: ov_btn, w: ui.Sizing.fixed(TAB_OVERFLOW_BTN_W), h: ui.Sizing.fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.Tab(.ScrollTabBar(-1i8)))
+                    icon_view(mut v, "prev", .ChevronLeft, 12.0, if can_left { th.text_secondary } else { th.text_muted })
+                }
+                v.describe(0u8, "Scroll tabs left")
+                v.row("tab_next_ov", ui.Box { style: ov_btn, w: ui.Sizing.fixed(TAB_OVERFLOW_BTN_W), h: ui.Sizing.fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.Tab(.ScrollTabBar(1i8)))
+                    icon_view(mut v, "next", .ChevronRight, 12.0, if can_right { th.text_secondary } else { th.text_muted })
+                }
+                v.describe(0u8, "Scroll tabs right")
+                let cnt_box = v.style(ui.Style {
+                    bg: .Some(th.card_alt_bg),
+                    hover_bg: .Some(th.sidebar_hover),
+                    border: .Some(th.hairline),
+                    border_w: 1.0,
+                    radius: 5.0,
+                })
+                let cnt_txt = v.style(ui.Style {
+                    color: .Some(th.text_secondary),
+                    font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+                })
+                v.row("tab_all_ov", ui.Box { style: cnt_box, w: ui.Sizing.hug(), h: ui.Sizing.fixed(22.0), align: .Center, justify: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                    v.on_click(.Tab(.ToggleShowAllTabs))
+                    v.text("n", "${total}", cnt_txt)
+                }
+                v.describe(0u8, "Show all ${total} tabs")
+            }
+
+            // Far-right "+" new tab button
+            let add_st = v.style(ui.Style { hover_bg: .Some(th.sidebar_hover), radius: 6.0 })
+            v.row("tab_add", ui.Box { style: add_st, w: ui.Sizing.fixed(TAB_ADD_BTN_W - 4.0), h: ui.Sizing.fixed(24.0), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.Tab(.NewTab))
+                icon_view(mut v, "plus", .Plus, 14.0, th.text_secondary)
+            }
+            v.describe(0u8, "New tab")
+        }
+        v.rect("tab_bar_rule", ui.Box { style: rule_st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(1.0) })
+    }
+}
+
+// ---------- Tab Overlays: Detach Pill, Context Menu, Show All Tabs ----------
+
+pub fn draw_tab_overlays(s: AppState, mut v: ui.View<AppMsg>) {
+    if !s.win_mgr.initialized { return }
+    let .Some(wi) = find_window_idx(s, s.win_mgr.active_win) else { return }
+    let w = s.win_mgr.windows[wi]
+
+    if w.tab_drag_detaching {
+        draw_tab_detach_hint(s, w, mut v)
+    }
+    if w.show_all_tabs {
+        draw_show_all_tabs_overlay(s, wi, mut v)
+    }
+    if w.tab_ctx_open {
+        draw_tab_context_menu(s, wi, mut v)
+    }
+    draw_tab_rename_modal(s, mut v)
+}
+
+priv fn draw_tab_detach_hint(s: AppState, w: WindowRecord, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let pill = v.style(ui.Style {
+        bg: .Some(th.accent),
+        color: .Some(th.on_accent),
+        radius: 12.0,
+        pad: ui.Insets.xy(12.0, 5.0),
+        shadow_blur: 14.0,
+        shadow_dy: 4.0,
+        shadow_alpha: 0.25,
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+    })
+    let x = std.num.clamp(w.tab_drag_cur_x - 95.0, 12.0, std.num.max(12.0, s.win_w - 220.0))
+    let y = std.num.clamp(w.tab_drag_cur_y + 14.0, 12.0, std.num.max(12.0, s.win_h - 44.0))
+    v.col("tab_detach_layer", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), h: ui.Sizing.fill(), pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.text("hint", "Release to open in new window", pill)
+    }
+}
+
+priv fn tab_menu_row(mut v: ui.View<AppMsg>, th: Theme, key: str, label: str, enabled: bool, move msg: AppMsg) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: if enabled { .Some(th.accent) } else { .Some(ui.Color.clear()) },
+        radius: 6.0,
+    })
+    let ink = if enabled { th.text } else { th.text_muted }
+    let txt_st = v.style(ui.Style {
+        color: .Some(ink),
+        hover_color: if enabled { .Some(th.on_accent) } else { .Some(th.text_muted) },
+        inherit_hover: true,
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+    })
+    v.row(key, ui.Box { style: st, h: ui.Sizing.fixed(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        if enabled {
+            v.on_click(move msg)
+        }
+        v.text_box("lbl", label, ui.Sizing.fill(), ui.Sizing.hug(), txt_st)
+    }
+    v.describe(0u8, label)
+}
+
+priv fn tab_menu_sep(mut v: ui.View<AppMsg>, th: Theme, key: str) {
+    let line = v.style(ui.Style { bg: .Some(th.hairline) })
+    v.col(key, ui.Box { pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+        v.rect("r", ui.Box { style: line, h: ui.Sizing.fixed(1.0) })
+    }
+}
+
+priv fn draw_tab_context_menu(s: AppState, wi: u64, mut v: ui.View<AppMsg>) {
+    let w = s.win_mgr.windows[wi]
+    let tid = w.tab_ctx_tab_id
+    let th = s.theme
+    let tab_count = w.tabs.len()
+    let has_others = tab_count > 1u64
+    let has_right = match tab_index_by_id(w, tid) {
+        .Some(idx) => idx + 1u64 < tab_count
+        .None => false
+    }
+    let has_closed = !s.win_mgr.closed_tabs.is_empty()
+    let multi_win = s.win_mgr.windows.len() > 1u64
+    let is_pinned = match tab_index_by_id(w, tid) {
+        .Some(idx) => tab_is_pinned_at(w, idx)
+        .None => false
+    }
+
+    let menu_w: f32 = 228.0
+    let menu_h: f32 = 360.0
+    let x = std.num.clamp(w.tab_ctx_x, 6.0, std.num.max(6.0, s.win_w - menu_w - 6.0))
+    let y = std.num.clamp(w.tab_ctx_y, 6.0, std.num.max(6.0, s.win_h - menu_h - 6.0))
+
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true })
+    let panel = v.style(ui.Style {
+        bg: .Some(th.glass_bg),
+        glass: .Surface,
+        border: .Some(th.field_border),
+        border_w: 1.0,
+        radius: 11.0,
+        glass_rim: .Some(chrome_rim()),
+        shadow_blur: 18.0,
+        shadow_dy: 6.0,
+        shadow_alpha: 0.28,
+    })
+
+    v.stack("tab_ctx_layer", ui.Box { style: layer, h: ui.Sizing.fill() }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Tab(.CloseTabContextMenu))
+        v.rect("dismiss", ui.Box { h: ui.Sizing.fill() })
+        v.on_click(.Tab(.CloseTabContextMenu))
+        v.col("placement", ui.Box { h: ui.Sizing.fill(), pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.col("tab_ctx_menu", ui.Box { style: panel, w: ui.Sizing.fixed(menu_w), h: ui.Sizing.hug(), pad: ui.Insets.xy(5.0, 8.0) }) { mut v =>
+                draw_tab_ext_context_items(s, wi, tid, mut v)
+                tab_menu_sep(mut v, th, "sep0")
+                tab_menu_row(mut v, th, "new_tab", "New Tab", true, .Tab(.NewTab))
+                tab_menu_row(mut v, th, "dup_tab", "Duplicate Tab", true, .Tab(.DuplicateTab(tid)))
+                tab_menu_sep(mut v, th, "sep1")
+                tab_menu_row(mut v, th, "move_win", "Move Tab to New Window", has_others, .Tab(.MoveTabToNewWindow(tid)))
+                tab_menu_row(mut v, th, "merge_all", "Merge All Windows", multi_win, .Tab(.MergeAllWindows))
+                tab_menu_sep(mut v, th, "sep2")
+                tab_menu_row(mut v, th, "close_tab", "Close Tab", !is_pinned, .Tab(.CloseTab(tid)))
+                tab_menu_row(mut v, th, "close_others", "Close Other Tabs", has_others, .Tab(.CloseOtherTabs(tid)))
+                tab_menu_row(mut v, th, "close_right", "Close Tabs to the Right", has_right, .Tab(.CloseTabsToRight(tid)))
+                tab_menu_sep(mut v, th, "sep3")
+                tab_menu_row(mut v, th, "reopen", "Reopen Closed Tab", has_closed, .Tab(.ReopenClosedTab))
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Key { key: .Escape, .. } => .Send(.Tab(.CloseTabContextMenu))
+                    .Down { button: .Left, .. } => .Take
+                    _ => .Pass
+                }
+            }
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Key { key: .Escape, .. } => .Send(.Tab(.CloseTabContextMenu))
+            _ => .Pass
+        }
+    }
+}
+
+priv fn draw_show_all_tabs_overlay(s: AppState, wi: u64, mut v: ui.View<AppMsg>) {
+    let w = s.win_mgr.windows[wi]
+    let th = s.theme
+    let veil = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x0a0a10u32, if th.dark { 0.68 } else { 0.42 })) })
+    let panel = v.style(ui.Style {
+        bg: .Some(th.canvas_bg),
+        border: .Some(th.field_border),
+        border_w: 1.0,
+        radius: 16.0,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: 0.30,
+    })
+    let pw = std.num.min(920.0, std.num.max(360.0, s.win_w - 80.0))
+    let ph = std.num.min(620.0, std.num.max(280.0, s.win_h - 100.0))
+    let cols_n = if pw >= 760.0 { 3u64 } else if pw >= 480.0 { 2u64 } else { 1u64 }
+    let tracks: Vec<ui.GridTrack> = []
+    for _ in 0u64..cols_n { tracks.push(.Fr { n: 1.0 }) }
+
+    v.stack("all_tabs_overlay", ui.Box { style: veil, h: ui.Sizing.fill() }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Tab(.CloseShowAllTabs))
+        v.rect("backdrop", ui.Box { h: ui.Sizing.fill() })
+        v.on_click(.Tab(.CloseShowAllTabs))
+        v.col("center", ui.Box { h: ui.Sizing.fill(), align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: ui.Sizing.fixed(pw), h: ui.Sizing.fixed(ph), gap: 14.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                v.row("hdr", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    let title_st = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(16.0, ui.FACE_BOLD) })
+                    let sub_st = v.style(ui.Style { color: .Some(th.text_muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+                    v.text("ttl", "All Tabs", title_st)
+                    v.text_box("cnt", "${w.tabs.len()} open", ui.Sizing.fill(), ui.Sizing.hug(), sub_st)
+                    let add_btn = v.style(ui.Style { bg: .Some(th.accent_soft), hover_bg: .Some(th.accent), color: .Some(th.accent_bright), hover_color: .Some(th.on_accent), radius: 8.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+                    v.button_styled("new_tab", "+ New Tab", add_btn, .Tab(.NewTab))
+                    if s.win_mgr.windows.len() > 1u64 {
+                        let m_btn = v.style(ui.Style { bg: .Some(th.card_alt_bg), hover_bg: .Some(th.card_hover), color: .Some(th.text_secondary), radius: 8.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+                        v.button_styled("merge", "Merge All Windows", m_btn, .Tab(.MergeAllWindows))
+                    }
+                    let done_btn = v.style(ui.Style { bg: .Some(th.card_alt_bg), hover_bg: .Some(th.card_hover), color: .Some(th.text), radius: 8.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+                    v.button_styled("done", "Done", done_btn, .Tab(.CloseShowAllTabs))
+                }
+                v.scroll("grid_scroll", ui.Box { h: ui.Sizing.fill() }) { mut v =>
+                    v.grid("tab_cards", ui.Box { gap: 12.0 }, tracks.view_of()) { mut v =>
+                        for ti in 0u64..w.tabs.len() {
+                            let tid = w.tabs[ti].id
+                            let is_active = ti == w.active_tab_idx
+                            let title = tab_title_at(s, wi, ti)
+                            let path = tab_path_at(s, wi, ti)
+                            let compact = cp.core.compact_path(path, s.home_dir)
+                            let (cnt, vm_lbl) = tab_meta_at(s, wi, ti)
+
+                            let card_st = v.style(ui.Style {
+                                bg: .Some(if is_active { th.accent_soft } else { th.card_bg }),
+                                hover_bg: .Some(if is_active { th.accent_soft } else { th.card_hover }),
+                                border: .Some(if is_active { th.accent } else { th.hairline }),
+                                border_w: if is_active { 2.0 } else { 1.0 },
+                                radius: 12.0,
+                            })
+                            let c_title = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD) })
+                            let c_path = v.style(ui.Style { color: .Some(th.text_muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+                            let c_meta = v.style(ui.Style { color: .Some(th.text_secondary), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+                            let x_st = v.style(ui.Style { hover_bg: .Some(th.card_alt_bg), radius: 6.0 })
+
+                            v.col("card_${tid}", ui.Box { style: card_st, h: ui.Sizing.fixed(132.0), gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                                v.row("top", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                                    if w.tabs[ti].pinned {
+                                        icon_view(mut v, "pin", .Pin, 13.0, tab_color_dot(w.tabs[ti].color) ?? th.accent)
+                                    }
+                                    if tab_color_dot(w.tabs[ti].color) is .Some(dc) {
+                                        let ds = v.style(ui.Style { bg: .Some(dc), radius: 4.0 })
+                                        v.rect("dot", ui.Box { style: ds, w: ui.Sizing.fixed(8.0), h: ui.Sizing.fixed(8.0) })
+                                    }
+                                    icon_view(mut v, "fld", .FolderFill, 18.0, ui.Color.from_rgb(0x55a9e6u32, 1.0))
+                                    v.text_box("t", cp.core.clip_str(title, 20u64), ui.Sizing.fill(), ui.Sizing.hug(), c_title)
+                                    if !w.tabs[ti].pinned {
+                                        v.row("cls", ui.Box { style: x_st, w: ui.Sizing.fixed(20.0), h: ui.Sizing.fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+                                            v.on_click(.Tab(.CloseTab(tid)))
+                                            icon_view(mut v, "x", .X, 11.0, th.text_muted)
+                                        }
+                                        v.describe(0u8, "Close tab ${title}")
+                                    }
+                                }
+                                v.col("preview_bar", ui.Box { h: ui.Sizing.fill(), justify: .Center, align: .Center }) { mut v =>
+                                    browser_folder_art(th.dark, mut v, 44.0, 34.0)
+                                }
+                                v.row("bot", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                                    v.text_box("p", cp.core.clip_str(compact, 24u64), ui.Sizing.fill(), ui.Sizing.hug(), c_path)
+                                    v.text("m", "${cnt} items · ${vm_lbl}", c_meta)
+                                }
+                            }
+                            v.on_click(.Tab(.SelectTabById(tid)))
+                        }
+                    }
+                }
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Key { key: .Escape, .. } => .Send(.Tab(.CloseShowAllTabs))
+                    .Down { button: .Left, .. } => .Take
+                    _ => .Pass
+                }
+            }
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Key { key: .Escape, .. } => .Send(.Tab(.CloseShowAllTabs))
+            _ => .Pass
+        }
+    }
+}

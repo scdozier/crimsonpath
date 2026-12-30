@@ -1,0 +1,259 @@
+namespace crimsonpath
+
+priv fn dt_render_check(s: AppState) {
+    let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    assert shell.quads > 0u64
+    assert shell.runs > 0u64
+}
+
+test "parse_path_bar_command accepts only the 6 fixed commands with optional trailing dot and rejects shell strings" {
+    assert parse_path_bar_command("code") is .Some(_)
+    assert parse_path_bar_command("code .") is .Some(_)
+    assert parse_path_bar_command("CODE  .") is .Some(_)
+    assert parse_path_bar_command("cursor .") is .Some(_)
+    assert parse_path_bar_command("xed") is .Some(_)
+    assert parse_path_bar_command("xed .") is .Some(_)
+    assert parse_path_bar_command("zed") is .Some(_)
+    assert parse_path_bar_command("warp .") is .Some(_)
+    assert parse_path_bar_command("terminal") is .Some(_)
+    assert parse_path_bar_command("terminal .") is .Some(_)
+
+    // Arbitrary shell commands or extra args MUST NEVER match
+    assert parse_path_bar_command("ls -la").is_none()
+    assert parse_path_bar_command("rm -rf /").is_none()
+    assert parse_path_bar_command("code . && whoami").is_none()
+    assert parse_path_bar_command("terminal; echo hi").is_none()
+    assert parse_path_bar_command("open .").is_none()
+    assert parse_path_bar_command("").is_none()
+}
+
+test "path bar command execution records QA launch, rejects missing apps clearly, and existing path wins over command" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-dt-pathbar-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let proj = "${root}/my-project"
+        std.sys.Fs.make_dir_all("${proj}/src")?
+        std.sys.Fs.make_dir_all("${proj}/zed")? // Existing folder named 'zed' MUST win over zed command!
+        std.sys.write_text("${proj}/src/main.blood", "fn main() {}\n")?
+
+        let db = "${root}/prof.db"
+        let s = open_app_state_with_root(db, root, 1_767_000_000_000_000_000i64, true, .Some(proj.clone()))
+        // Deterministic installed app set: Terminal + VS Code installed, Cursor + Zed NOT installed
+        s.devtools.installed_override = .Some(["Terminal", "VS Code"])
+        s.devtools.apps_probed = false
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // 1. Open path bar (Cmd-L) -> shows dropdown with commands + subfolders
+        update(mut s, .OpenPathBarEdit, mut cmds)
+        assert s.panes[0].path_bar_editing
+        assert s.panes[0].path_bar_input.is_empty()
+        assert !s.devtools.path_bar_items.is_empty()
+        dt_render_check(s)
+        s.theme = Theme.light()
+        dt_render_check(s)
+        s.theme = Theme.dark()
+
+        // 2. Typing "co" shows VS Code command as completion, Tab completes to "code ."
+        update(mut s, .SetPathBarInput("co"), mut cmds)
+        assert !s.devtools.path_bar_items.is_empty()
+        update(mut s, .CompletePathBar, mut cmds)
+        assert s.panes[0].path_bar_input == "code ."
+
+        // 3. Submit "code ." in QA mode records launch instead of launching
+        update(mut s, .SubmitPathBar, mut cmds)
+        assert !s.panes[0].path_bar_editing
+        assert s.devtools.qa_launches.len() == 1u64
+        assert s.devtools.qa_launches[0].app == "VS Code"
+        assert s.devtools.qa_launches[0].path == proj
+        assert s.devtools.pending_launch.is_none()
+
+        // 4. Typing "cursor ." when Cursor is NOT installed gives a clear message and records no launch
+        update(mut s, .OpenPathBarEdit, mut cmds)
+        update(mut s, .SetPathBarInput("cursor ."), mut cmds)
+        update(mut s, .SubmitPathBar, mut cmds)
+        assert s.devtools.qa_launches.len() == 1u64
+        assert s.status_toast.contains("not installed")
+
+        // 5. Existing folder named "zed" WINS over the "zed" command!
+        update(mut s, .OpenPathBarEdit, mut cmds)
+        update(mut s, .SetPathBarInput("zed"), mut cmds)
+        update(mut s, .SubmitPathBar, mut cmds)
+        assert active_pane_path(s) == "${proj}/zed"
+        assert s.devtools.qa_launches.len() == 1u64
+
+        // 6. Up/Down choose & Esc cancels
+        update(mut s, .OpenPathBarEdit, mut cmds)
+        assert s.devtools.path_bar_items.len() >= 2u64
+        update(mut s, .Devtools(.StepPathBarCursor(1i8)), mut cmds)
+        assert s.devtools.path_bar_cursor == 1u64
+        update(mut s, .Devtools(.StepPathBarCursor(-1i8)), mut cmds)
+        assert s.devtools.path_bar_cursor == 0u64
+        update(mut s, .ClosePathBarEdit, mut cmds)
+        assert !s.panes[0].path_bar_editing
+
+        // 7. Dropping a file on the path bar jumps to its folder and selects it
+        devtools_jump_to_dropped_path(mut s, 0u64, "${proj}/src/main.blood")
+        assert active_pane_path(s) == "${proj}/src"
+        assert s.panes[0].selected_paths.len() == 1u64
+        assert s.panes[0].selected_paths[0] == "${proj}/src/main.blood"
+
+        // 8. Dropping a folder jumps directly into it
+        devtools_jump_to_dropped_path(mut s, 0u64, proj)
+        assert active_pane_path(s) == proj
+    }
+}
+
+test "Open in Terminal / Editor target single selected folder or current folder, and Git popover + empty menu + Settings render in dark and light" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-dt-ui-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let sub = "${root}/subpkg"
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text("${root}/readme.md", "# hi\n")?
+
+        let db = "${root}/prof.db"
+        let s = open_app_state_with_root(db, root, 1_767_000_000_000_000_000i64, true, .Some(root.clone()))
+        s.devtools.installed_override = .Some(["Terminal", "Ghostty", "VS Code", "Sublime Text", "IntelliJ IDEA"])
+        s.devtools.apps_probed = false
+        s.settings.terminal_app = "Ghostty"
+        s.settings.editor_app = "IntelliJ IDEA"
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // No selection -> opens current folder
+        update(mut s, .Devtools(.OpenInTerminal(.None)), mut cmds)
+        assert s.devtools.qa_launches.len() == 1u64
+        assert s.devtools.qa_launches[0].app == "Ghostty"
+        assert s.devtools.qa_launches[0].path == root
+
+        // Single selected folder -> opens that selected folder
+        s.panes[0].selected_paths = [sub.clone()]
+        update(mut s, .Devtools(.OpenInEditor(.None)), mut cmds)
+        assert s.devtools.qa_launches.len() == 2u64
+        assert s.devtools.qa_launches[1].app == "IntelliJ IDEA"
+        assert s.devtools.qa_launches[1].path == sub
+
+        // Single selected FILE -> opens current folder (not the file)
+        s.panes[0].selected_paths = ["${root}/readme.md"]
+        update(mut s, .Devtools(.OpenInEditor(.None)), mut cmds)
+        assert s.devtools.qa_launches.len() == 3u64
+        assert s.devtools.qa_launches[2].path == root
+
+        // Initialize a real git repo in root so git pill + popover test the real pipeline
+        let g1 = std.sys.command("git"); g1.args = ["init", "-b", "main"]; g1.cwd = root.clone()
+        let _ = std.sys.Process.run(g1)?
+        let g2 = std.sys.command("git"); g2.args = ["config", "user.email", "t@e.com"]; g2.cwd = root.clone()
+        let _ = std.sys.Process.run(g2)?
+        let g3 = std.sys.command("git"); g3.args = ["config", "user.name", "T"]; g3.cwd = root.clone()
+        let _ = std.sys.Process.run(g3)?
+        std.sys.write_text("${root}/.gitignore", "prof.db*\n")?
+        let g4 = std.sys.command("git"); g4.args = ["add", "readme.md", ".gitignore"]; g4.cwd = root.clone()
+        let _ = std.sys.Process.run(g4)?
+        let g5 = std.sys.command("git"); g5.args = ["commit", "-m", "init"]; g5.cwd = root.clone()
+        let _ = std.sys.Process.run(g5)?
+        std.sys.write_text("${root}/readme.md", "# edited\n")?
+        std.sys.write_text("${root}/new.txt", "untracked\n")?
+        devtools_refresh_pane_git(mut s, 0u64)
+        assert s.panes[0].git_info is .Some(_)
+        if s.panes[0].git_info is .Some(gi) {
+            assert gi.branch == "main"
+            assert gi.dirty_count == 2u64
+            assert gi.changed_count == 1u64
+            assert gi.new_count == 1u64
+            assert gi.deleted_count == 0u64
+        }
+        update(mut s, .Devtools(.ToggleGitPopover { pane: 0u64 }), mut cmds)
+        assert s.devtools.git_popover_open
+        dt_render_check(s)
+        s.theme = Theme.light()
+        dt_render_check(s)
+        s.theme = Theme.dark()
+
+        update(mut s, .Devtools(.CopyGitBranch { pane: 0u64 }), mut cmds)
+        assert !s.devtools.git_popover_open
+        assert s.devtools.qa_last_copied_branch == "main"
+        assert s.pending_clipboard_write.is_none()
+
+        // Empty space menu renders cleanly in dark & light
+        update(mut s, .Import(.OpenFolderContextMenu { pane: 0u64, x: 400.0, y: 300.0 }), mut cmds)
+        assert s.import_state.folder_menu_open
+        dt_render_check(s)
+        s.theme = Theme.light()
+        dt_render_check(s)
+        update(mut s, .Import(.CloseFolderContextMenu), mut cmds)
+        assert !s.import_state.folder_menu_open
+
+        // Settings shows only installed terminals & editors
+        update(mut s, .OpenSettings, mut cmds)
+        assert s.devtools.installed_terminals.len() == 2u64
+        assert s.devtools.installed_editors.len() == 3u64
+        dt_render_check(s)
+        s.theme = Theme.dark()
+        dt_render_check(s)
+
+        // Merging stale node_modules keeps them unticked (selected == false, safety == .YourCall)
+        let stale: Vec<cp.core.CleanCandidate> = [
+            cp.core.CleanCandidate {
+                id: 99u64,
+                title: "node_modules — old-web",
+                reason: "Project ~/old-web · Last touched Jan 15, 2024",
+                category: .DeveloperCaches,
+                safety: .YourCall,
+                total_bytes: 12_345u64,
+                paths: ["${root}/old-web/node_modules"],
+                selected: true, // even if passed true, merge forces selected = false
+            },
+        ]
+        devtools_merge_stale_node_modules(mut s, stale)
+        let found_nm = false
+        for c in s.clean_candidates {
+            if c.title == "node_modules — old-web" {
+                found_nm = true
+                assert !c.selected
+                assert c.safety == .YourCall
+            }
+        }
+        assert found_nm
+    }
+}
+
+test "ConfirmAddAiProject rejects /tmp and /private/tmp paths and allows normal project folders" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp5test-ai-add-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let real_proj = "${root}/good_proj"
+        std.sys.Fs.make_dir_all(real_proj)?
+
+        let db = "${root}/prof.db"
+        let s = open_app_state_with_root(db, root, 1_767_000_000_000_000_000i64, true, .Some(real_proj.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+        let base_favs = s.settings.favorites.len()
+
+        let blocked: Vec<str> = ["/tmp", "/tmp/", "/tmp/foo", "/private/tmp", "/private/tmp/", "/private/tmp/foo"]
+        for bad in blocked {
+            update(mut s, .OpenAddAiProjectModal, mut cmds)
+            assert s.ai_add_project_open
+            update(mut s, .SetAddAiProjectPath(bad.clone()), mut cmds)
+            update(mut s, .ConfirmAddAiProject, mut cmds)
+            assert !s.ai_add_project_open
+            assert !s.settings.favorites.contains(bad)
+            assert s.settings.favorites.len() == base_favs
+            assert s.status_toast.contains("/tmp") && s.status_toast.contains("cannot be added")
+        }
+
+        // Normal user project folder is still accepted.
+        update(mut s, .OpenAddAiProjectModal, mut cmds)
+        update(mut s, .SetAddAiProjectPath(real_proj.clone()), mut cmds)
+        update(mut s, .ConfirmAddAiProject, mut cmds)
+        assert !s.ai_add_project_open
+        assert s.settings.favorites.contains(real_proj)
+        assert s.status_toast.contains("Added project")
+    }
+}

@@ -1,0 +1,1817 @@
+namespace crimsonpath
+
+pub const EDITOR_LINE_H: f32 = 21.0
+pub const EDITOR_OVERSCAN_LINES: u64 = 6u64
+pub const EDITOR_LEX_STRIDE: u64 = 128u64
+pub const EDITOR_UNDO_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const EDITOR_UNDO_MAX_ENTRIES: u64 = 512u64
+pub const EDITOR_TREE_W: f32 = 228.0
+priv const EDITOR_TREE_MAX_CHILDREN: u64 = 400u64
+priv const EDITOR_BINARY_PREVIEW_CAP: u64 = 131072u64
+
+@derive(Eq, Show)
+pub struct EditorUndoDelta {
+    pub start: u64 = 0u64
+    pub inserted_len: u64 = 0u64
+    pub deleted_text: str = ""
+    pub prev_cursor: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct EditorTreeRow {
+    pub path: str = ""
+    pub name: str = ""
+    pub depth: u64 = 0u64
+    pub is_dir: bool = false
+    pub expanded: bool = false
+}
+
+@derive(Eq, Show)
+pub enum EditorPendingAction {
+    None
+    OpenFile(str)
+    OpenDraft(str)
+    NewDraft
+    SwitchTab { target_idx: u64 }
+    CloseTab { wi: u64, close_idx: u64 }
+    CloseWindow(WinId)
+    QuitApp
+    OpenFilePanel
+    DiscardDraft
+}
+
+@derive(Eq, Show)
+pub enum EditorPrompt {
+    None
+    UnsavedChanges { action: EditorPendingAction, title: str }
+    DiskConflict { path: str, title: str, disk_size: u64, disk_mtime_ns: i64 }
+}
+
+pub struct EditorState {
+    // Disk stat captured at load/save time for external modification conflict guard
+    pub loaded_mtime_ns: i64 = 0i64
+    pub loaded_size: u64 = 0u64
+    pub has_loaded_stat: bool = false
+
+    // Non-UTF-8 / binary protection
+    pub encoding_lossy: bool = false
+    pub read_only: bool = false
+    pub encoding_reason: str = ""
+
+    // Document kind & syntax language
+    pub is_markdown: bool = true
+    pub syntax_lang: str = ""
+
+    // Drafts persistence (<profile_dir>/drafts/)
+    pub is_draft: bool = false
+    pub draft_path: Option<str> = .None
+    pub draft_seq: u64 = 1u64
+    pub drafts_dir_override: str = ""
+
+    // Folder tree sidebar (Issue #7)
+    pub tree_open: bool = false
+    pub tree_root: str = ""
+    pub tree_expanded: Vec<str> = []
+    pub tree_rows: Vec<EditorTreeRow> = []
+    pub tree_scroll_y: f32 = 0.0
+
+    // Virtualized source editor & cached line index / syntax lexer checkpoints
+    pub scroll_y: f32 = 0.0
+    pub cached_doc_rev: u64 = 0u64
+    pub cached_text_len: u64 = 0u64
+    pub line_starts: Vec<u64> = []
+    pub line_ends: Vec<u64> = []
+    pub word_count: u64 = 0u64
+    pub read_mins: u64 = 1u64
+    pub lex_lang_cached: str = ""
+    pub lex_checkpoints: Vec<syntax.Lexer> = []
+
+    // Cached Markdown AST to avoid re-parsing or cloning on every scroll/frame
+    pub parsed_md_rev: u64 = 0u64
+    pub parsed_md_len: u64 = 0u64
+    pub parsed_md_valid: bool = false
+    pub parsed_md_doc: MdParsedDoc = MdParsedDoc {}
+
+    // Byte-capped compact delta undo stack
+    pub undo_entries: Vec<EditorUndoDelta> = []
+    pub undo_bytes: u64 = 0u64
+    pub undo_max_bytes: u64 = EDITOR_UNDO_MAX_BYTES
+
+    // Data-loss confirmation prompts
+    pub prompt: EditorPrompt = .None
+    pub pending_after_save: EditorPendingAction = .None
+
+    // Deferred native macOS panels, metadata-preserving safe saves & dirty-state sync
+    pub pending_open_panel: bool = false
+    pub pending_save_as_panel: bool = false
+    pub pending_save_copy_utf8_panel: bool = false
+    pub last_native_dirty_synced: i32 = -1
+    pub native_safesave_ready: bool = false
+    pub pending_disk_save: Option<PendingEditorSave> = .None
+}
+
+pub enum EditorMsg {
+    RequestOpenFile
+    RequestNewDraft
+    RequestSaveAs
+    RequestSaveCopyUtf8
+    RequestDiscardDraft
+    OpenDraftFile(str)
+    DeleteDraftFile(str)
+    SaveAsTo(str)
+    SaveCopyUtf8To(str)
+    Scroll(f32)
+    ToggleTree
+    TreeToggleDir(str)
+    TreeOpenFile(str)
+    TreeScroll(f32)
+    UnsavedSave
+    UnsavedDontSave
+    UnsavedCancel
+    ConflictOverwrite
+    ConflictReload
+    ConflictCancel
+    DropFile(str)
+}
+
+// ---------- File Classification & Syntax Language ----------
+
+pub fn editor_is_markdown_path(path: str) -> bool {
+    let ext = cp.core.ascii_lower(cp.core.file_extension(cp.core.path_basename(path)))
+    ext == "md" || ext == "markdown" || ext == "mdx"
+}
+
+pub fn editor_is_supported_openwith_path(path: str) -> bool {
+    let base = cp.core.ascii_lower(cp.core.path_basename(path))
+    if base.is_empty() { return false }
+    if base == "makefile" || base == "dockerfile" || base == "readme" || base == "license"
+        || base == ".gitignore" || base == ".env" || base == ".editorconfig"
+        || base == ".zshrc" || base == ".bashrc" {
+        return true
+    }
+    let ext = cp.core.ascii_lower(cp.core.file_extension(base))
+    if ext.is_empty() { return false }
+    match ext {
+        "md" | "markdown" | "mdx"
+        | "txt" | "text" | "log" | "ini" | "conf" | "cfg" | "env" | "gitignore"
+        | "xml" | "csv" | "tsv" | "diff" | "patch"
+        | "blood" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts"
+        | "py" | "py3" | "swift" | "go" | "c" | "h" | "m" | "mm" | "cpp" | "cc" | "cxx"
+        | "hpp" | "hxx" | "kt" | "kts" | "java" | "rb" | "php" | "lua" | "zig" | "hs"
+        | "ml" | "ex" | "exs" | "erl" | "clj" | "scala" | "r" | "jl"
+        | "json" | "jsonc" | "json5" | "toml" | "yaml" | "yml"
+        | "sh" | "bash" | "zsh" | "fish" | "ksh"
+        | "html" | "htm" | "css" | "scss" | "less" | "sql" | "graphql" | "proto"
+        | "cmake" | "nix" | "vim" | "el" | "lisp" | "scm" => true
+        _ => false
+    }
+}
+
+pub fn editor_syntax_lang_for_path(path: str) -> str {
+    let base = cp.core.ascii_lower(cp.core.path_basename(path))
+    if base == "makefile" || base == "dockerfile" { return "sh" }
+    let ext = cp.core.ascii_lower(cp.core.file_extension(base))
+    if ext.is_empty() || ext == "txt" || ext == "text" || ext == "log" || ext == "md" || ext == "markdown" || ext == "mdx" {
+        return ""
+    }
+    let resolved = syntax.lang_from_name(ext)
+    if resolved != .Plain {
+        return ext
+    }
+    match ext {
+        "go" | "java" | "rb" | "php" | "lua" | "zig" | "hs" | "ml" | "ex" | "exs"
+        | "scala" | "css" | "scss" | "less" | "html" | "htm" | "xml" | "ini" | "conf"
+        | "cfg" | "env" | "proto" | "graphql" | "cmake" | "nix" => "generic"
+        _ => ""
+    }
+}
+
+pub fn editor_language_label(path_opt: Option<str>, is_markdown: bool, is_draft: bool, lang: str) -> str {
+    if is_draft { return "Draft" }
+    if is_markdown { return "Markdown" }
+    if lang.is_empty() {
+        let ext = match path_opt {
+            .Some(p) => cp.core.ascii_lower(cp.core.file_extension(cp.core.path_basename(p))),
+            .None => "",
+        }
+        return if ext.is_empty() { "Plain Text" } else { cp.core.ascii_upper(ext) }
+    }
+    match syntax.lang_from_name(lang) {
+        .Blood => "Blood"
+        .Rust => "Rust"
+        .Swift => "Swift"
+        .Kotlin => "Kotlin"
+        .WebScript => "JavaScript / TypeScript"
+        .Python => "Python"
+        .Shell => "Shell"
+        .Json => "JSON"
+        .C => "C / Objective-C"
+        .Sql => "SQL"
+        .Config => "Config"
+        .Diff => "Diff"
+        .Generic => {
+            let ext = match path_opt {
+                .Some(p) => cp.core.ascii_upper(cp.core.file_extension(cp.core.path_basename(p))),
+                .None => "Code",
+            }
+            if ext.is_empty() { "Code" } else { ext }
+        }
+        .Plain => "Plain Text"
+    }
+}
+
+pub fn editor_tone_color(t: Theme, tone: syntax.Tone) -> ui.Color {
+    match tone {
+        .Keyword | .Type => t.accent,
+        .StringLit | .Addition => t.green,
+        .Number | .Constant => t.warning,
+        .Function | .Property | .Info => t.blue,
+        .Comment | .Punctuation => t.text_muted,
+        .Deletion => t.danger,
+        .Operator | .Parameter | .Variable => t.text_secondary,
+        .Plain | .Space => t.text,
+    }
+}
+
+/// Highlights a single line using `pkg/syntax` (useful both in UI and tests).
+pub fn editor_highlight_single_line(lang: str, line: str) -> Vec<syntax.Span> {
+    let spans: Vec<syntax.Span> = []
+    if lang.is_empty() || line.is_empty() {
+        return spans
+    }
+    let lex = syntax.start(lang)
+    syntax.lex_line(mut lex, line, mut spans)
+    spans
+}
+
+// ---------- Line Index, Lexer Checkpoints & Virtualization ----------
+
+priv fn editor_count_words_fast(text: str) -> u64 {
+    let n = text.len()
+    let in_word = false
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        let ws = b == ' ' || b == '\n' || b == '\r' || b == '\t'
+        if ws {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+pub fn editor_sync_index(mut s: AppState) {
+    let n = s.md_text.len()
+    let lines_valid = s.editor.cached_doc_rev == s.md_doc_rev
+        && s.editor.cached_text_len == n
+        && !s.editor.line_starts.is_empty()
+        && s.editor.lex_lang_cached == s.editor.syntax_lang
+    if !lines_valid {
+        let starts: Vec<u64> = [0u64]
+        let ends: Vec<u64> = []
+        let i: u64 = 0u64
+        while i < n {
+            if s.md_text.byte(i) == '\n' {
+                ends.push(i)
+                starts.push(i + 1u64)
+            }
+            i += 1u64
+        }
+        ends.push(n)
+
+        s.editor.line_starts = move starts
+        s.editor.line_ends = move ends
+        s.editor.cached_doc_rev = s.md_doc_rev
+        s.editor.cached_text_len = n
+        let wc = editor_count_words_fast(s.md_text)
+        s.editor.word_count = wc
+        s.editor.read_mins = std.num.max(1u64, (wc + 199u64) / 200u64)
+
+        // Rebuild 128-line syntax lexer checkpoints (64 bytes each; ~5 KB for 10,000 lines).
+        s.editor.lex_checkpoints.clear()
+        s.editor.lex_lang_cached = s.editor.syntax_lang.clone()
+        if !s.editor.syntax_lang.is_empty() {
+            let lex = syntax.start(s.editor.syntax_lang)
+            let dummy: Vec<syntax.Span> = []
+            let line_count = s.editor.line_starts.len()
+            for li in 0u64..line_count {
+                if li % EDITOR_LEX_STRIDE == 0u64 {
+                    s.editor.lex_checkpoints.push(lex)
+                }
+                let ls = s.editor.line_starts[li]
+                let le = s.editor.line_ends[li]
+                let line_v: view str = s.md_text[ls..le]
+                dummy.clear()
+                syntax.lex_line(mut lex, line_v, mut dummy)
+            }
+        }
+    }
+
+    // Refresh cached Markdown AST only for Markdown files when in Preview/Split mode.
+    if s.editor.is_markdown && s.md_mode != .Edit {
+        if !s.editor.parsed_md_valid || s.editor.parsed_md_rev != s.md_doc_rev || s.editor.parsed_md_len != n {
+            s.editor.parsed_md_doc = parse_markdown_doc(s.md_text)
+            s.editor.parsed_md_valid = true
+            s.editor.parsed_md_rev = s.md_doc_rev
+            s.editor.parsed_md_len = n
+        }
+    } else if !s.editor.is_markdown {
+        s.editor.parsed_md_doc = MdParsedDoc {}
+        s.editor.parsed_md_valid = false
+        s.editor.parsed_md_rev = 0u64
+        s.editor.parsed_md_len = 0u64
+    }
+}
+
+pub fn editor_line_count(s: AppState) -> u64 {
+    if s.editor.cached_doc_rev == s.md_doc_rev && s.editor.cached_text_len == s.md_text.len() && !s.editor.line_starts.is_empty() {
+        return s.editor.line_starts.len()
+    }
+    let count: u64 = 1u64
+    let n = s.md_text.len()
+    for i in 0u64..n {
+        if s.md_text.byte(i) == '\n' { count += 1u64 }
+    }
+    count
+}
+
+pub fn editor_line_bounds(s: AppState, li: u64) -> (u64, u64) {
+    if s.editor.cached_doc_rev == s.md_doc_rev && s.editor.cached_text_len == s.md_text.len()
+        && li < s.editor.line_starts.len() && li < s.editor.line_ends.len() {
+        return (s.editor.line_starts[li], s.editor.line_ends[li])
+    }
+    let cur_line: u64 = 0u64
+    let start: u64 = 0u64
+    let n = s.md_text.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.md_text.byte(i) == '\n' {
+            if cur_line == li { return (start, i) }
+            cur_line += 1u64
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if cur_line == li { (start, n) } else { (n, n) }
+}
+
+pub fn editor_viewport_height(s: AppState) -> f32 {
+    let win_h = if s.win_h > 200.0 { s.win_h } else { 860.0 }
+    let tab_h = if is_tab_bar_visible(s) { TAB_BAR_H } else { 0.0 }
+    let header_h: f32 = 54.0
+    let banner_h: f32 = if s.editor.encoding_lossy || s.editor.read_only { 40.0 } else { 0.0 }
+    let fmt_h: f32 = if s.editor.is_markdown { 38.0 } else { 0.0 }
+    std.num.max(120.0, win_h - TOOLBAR_HEIGHT - tab_h - STATUS_BAR_H - header_h - banner_h - fmt_h)
+}
+
+/// Computes the exact virtualized line window `[first..end)` for the Editor viewport.
+pub fn editor_visible_line_window(s: AppState) -> (ui.ListAt, f32) {
+    let total = editor_line_count(s)
+    if total == 0u64 {
+        return (ui.ListAt.none(), 0.0)
+    }
+    let vh = editor_viewport_height(s)
+    let total_h = total.to_f32() * EDITOR_LINE_H + 24.0
+    let max_scroll = std.num.max(0.0, total_h - vh)
+    let sy = std.num.clamp(s.editor.scroll_y, 0.0, max_scroll)
+    let anchor = std.num.min(total - 1u64, (sy / EDITOR_LINE_H).to_u64())
+    let anchor_top = sy - anchor.to_f32() * EDITOR_LINE_H
+    let first = if anchor > EDITOR_OVERSCAN_LINES { anchor - EDITOR_OVERSCAN_LINES } else { 0u64 }
+    let vis_count = (vh / EDITOR_LINE_H).to_u64() + 2u64
+    let end = std.num.min(total, anchor + vis_count + EDITOR_OVERSCAN_LINES)
+    let at = ui.ListAt {
+        first,
+        end,
+        anchor,
+        top: anchor_top,
+        sticky: .None,
+        count: total,
+    }
+    (at, max_scroll)
+}
+
+pub fn editor_scroll_by(mut s: AppState, dy: f32) {
+    if !std.f32.is_finite(dy) { return }
+    let (_, max_scroll) = editor_visible_line_window(s)
+    s.editor.scroll_y = std.num.clamp(s.editor.scroll_y + dy, 0.0, max_scroll)
+}
+
+pub fn editor_cursor_line_index(s: AppState) -> u64 {
+    let cur = std.num.min(s.md_cursor, s.md_text.len())
+    if s.editor.cached_doc_rev == s.md_doc_rev && s.editor.cached_text_len == s.md_text.len() && !s.editor.line_starts.is_empty() {
+        let lo: u64 = 0u64
+        let hi = s.editor.line_starts.len() - 1u64
+        while lo < hi {
+            let mid = lo + (hi - lo + 1u64) / 2u64
+            if s.editor.line_starts[mid] <= cur {
+                lo = mid
+            } else {
+                hi = mid - 1u64
+            }
+        }
+        return lo
+    }
+    let li: u64 = 0u64
+    for i in 0u64..cur {
+        if s.md_text.byte(i) == '\n' { li += 1u64 }
+    }
+    li
+}
+
+pub fn editor_ensure_cursor_visible(mut s: AppState) {
+    let li = editor_cursor_line_index(s)
+    let vh = editor_viewport_height(s)
+    let (_, max_scroll) = editor_visible_line_window(s)
+    let line_top = li.to_f32() * EDITOR_LINE_H
+    let line_bot = line_top + EDITOR_LINE_H
+    let sy = std.num.clamp(s.editor.scroll_y, 0.0, max_scroll)
+    let next_sy = if line_top < sy {
+        line_top
+    } else if line_bot > sy + vh - 24.0 {
+        line_bot - std.num.max(EDITOR_LINE_H, vh - 24.0)
+    } else {
+        sy
+    }
+    s.editor.scroll_y = std.num.clamp(next_sy, 0.0, max_scroll)
+}
+
+pub fn editor_click_to_cursor(s: AppState, x_pt: f32, y_pt: f32) -> u64 {
+    let total = editor_line_count(s)
+    if total == 0u64 { return 0u64 }
+    let doc_y = y_pt + s.editor.scroll_y
+    let line_ix = if doc_y <= 0.0 { 0u64 } else { (doc_y / EDITOR_LINE_H).to_u64() }
+    let clamped_line = std.num.min(line_ix, total - 1u64)
+    let (ls, le) = editor_line_bounds(s, clamped_line)
+    let approx_col = if x_pt <= 0.0 { 0u64 } else { (x_pt / 7.8).to_u64() }
+    let line_len = le - ls
+    let col = s.md_text[ls..le].floor_char_boundary(std.num.min(approx_col, line_len))
+    ls + col
+}
+
+pub fn editor_has_valid_md_cache(s: AppState) -> bool {
+    s.editor.parsed_md_valid
+        && s.editor.parsed_md_rev == s.md_doc_rev
+        && s.editor.parsed_md_len == s.md_text.len()
+}
+
+pub fn editor_cached_markdown_doc(s: AppState) -> MdParsedDoc {
+    if editor_has_valid_md_cache(s) {
+        return s.editor.parsed_md_doc.clone()
+    }
+    parse_markdown_doc(s.md_text)
+}
+
+// ---------- Byte-Capped Compact Delta Undo ----------
+
+priv fn editor_delta_bytes(d: EditorUndoDelta) -> u64 {
+    d.deleted_text.len() + 64u64
+}
+
+pub fn editor_clear_undo(mut s: AppState) {
+    s.editor.undo_entries.clear()
+    s.editor.undo_bytes = 0u64
+    s.md_history.clear()
+}
+
+pub fn editor_push_undo_direct(
+    mut s: AppState,
+    start: u64,
+    inserted_len: u64,
+    move deleted_text: str,
+    prev_cursor: u64,
+) {
+    let delta = EditorUndoDelta {
+        start,
+        inserted_len,
+        deleted_text: move deleted_text,
+        prev_cursor,
+    }
+    let cost = editor_delta_bytes(delta)
+    let cap = if s.editor.undo_max_bytes > 0u64 { s.editor.undo_max_bytes } else { EDITOR_UNDO_MAX_BYTES }
+    if cost > cap {
+        editor_clear_undo(mut s)
+        return
+    }
+    while !s.editor.undo_entries.is_empty()
+        && (s.editor.undo_bytes + cost > cap || s.editor.undo_entries.len() >= EDITOR_UNDO_MAX_ENTRIES) {
+        if (try s.editor.undo_entries.remove(0u64)) is .Ok(evicted) {
+            let ec = editor_delta_bytes(evicted)
+            s.editor.undo_bytes = if s.editor.undo_bytes >= ec { s.editor.undo_bytes - ec } else { 0u64 }
+        } else {
+            break
+        }
+    }
+    s.editor.undo_bytes += cost
+    s.editor.undo_entries.push(move delta)
+}
+
+pub fn editor_push_undo_diff(mut s: AppState, old_text: str, new_text: str, prev_cursor: u64) {
+    let old_n = old_text.len()
+    let new_n = new_text.len()
+    let min_n = std.num.min(old_n, new_n)
+    let prefix: u64 = 0u64
+    while prefix < min_n && old_text.byte(prefix) == new_text.byte(prefix) {
+        prefix += 1u64
+    }
+    prefix = old_text.floor_char_boundary(prefix)
+    prefix = new_text.floor_char_boundary(prefix)
+
+    let suffix: u64 = 0u64
+    let max_suf = std.num.min(old_n - prefix, new_n - prefix)
+    while suffix < max_suf && old_text.byte(old_n - 1u64 - suffix) == new_text.byte(new_n - 1u64 - suffix) {
+        suffix += 1u64
+    }
+    // Back off suffix if it split a UTF-8 continuation byte.
+    while suffix > 0u64 && (!old_text.is_char_boundary(old_n - suffix) || !new_text.is_char_boundary(new_n - suffix)) {
+        suffix -= 1u64
+    }
+
+    let old_end = old_n - suffix
+    let new_end = new_n - suffix
+    if prefix == old_end && prefix == new_end { return }
+    let deleted = old_text[prefix..old_end].clone()
+    let ins_len = new_end - prefix
+    editor_push_undo_direct(mut s, prefix, ins_len, move deleted, prev_cursor)
+}
+
+pub fn editor_apply_undo(mut s: AppState) needs { std.sys.Fs } {
+    if s.editor.read_only { return }
+    let .Ok(d) = try s.editor.undo_entries.pop() else { return }
+    let cost = editor_delta_bytes(d)
+    s.editor.undo_bytes = if s.editor.undo_bytes >= cost { s.editor.undo_bytes - cost } else { 0u64 }
+
+    let cur_len = s.md_text.len()
+    let st = std.num.min(d.start, cur_len)
+    let rm_end = std.num.min(st + d.inserted_len, cur_len)
+    let prev = "${s.md_text[..st]}${d.deleted_text}${s.md_text[rm_end..]}"
+    s.md_cursor = std.num.min(d.prev_cursor, prev.len())
+    editor_set_text_edited(mut s, move prev)
+}
+
+// ---------- Disk Stat & Non-UTF-8 / Binary Inspection ----------
+
+pub fn editor_stat_file(path: str) -> Option<(i64, u64)> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(path)?) } catch { _ => .None }
+    match st_opt {
+        .Some(st) => .Some((st.modified.ns, st.len))
+        .None => .None
+    }
+}
+
+pub fn editor_bytes_have_nul(raw: [u8]) -> bool {
+    let lim = std.num.min(raw.len(), 65536u64)
+    for i in 0u64..lim {
+        if raw[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn editor_sanitize_lossy_preview(raw: [u8]) -> str {
+    let slice_len = std.num.min(raw.len(), EDITOR_BINARY_PREVIEW_CAP)
+    let decoded = std.text.from_utf8_lossy(raw[..slice_len])
+    if raw.len() > EDITOR_BINARY_PREVIEW_CAP {
+        "${decoded}\n\n[Preview truncated at ${EDITOR_BINARY_PREVIEW_CAP} bytes — file opened read-only]"
+    } else {
+        decoded
+    }
+}
+
+// ---------- Drafts Persistence (<profile_dir>/drafts/) ----------
+
+pub fn editor_drafts_dir(s: AppState) -> str {
+    if !s.editor.drafts_dir_override.is_empty() {
+        return s.editor.drafts_dir_override.clone()
+    }
+    if !s.db_path.is_empty() {
+        let prof = cp.core.path_parent(s.db_path)
+        if !prof.is_empty() {
+            return cp.core.join_path(prof, "drafts")
+        }
+    }
+    if !s.home_dir.is_empty() {
+        return cp.core.join_path(s.home_dir, ".crimsonpath-drafts")
+    }
+    "/tmp/crimsonpath-drafts"
+}
+
+pub fn editor_list_drafts(s: AppState) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let dir = editor_drafts_dir(s)
+    let out: Vec<(str, str)> = []
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
+    let .Some(entries) = entries_opt else { return out }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind == .File && !e.name.starts_with(".") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort_by { a, b => cp.core.natural_cmp_str(a, b) }
+    for nm in names {
+        out.push((nm.clone(), cp.core.join_path(dir, nm)))
+    }
+    out
+}
+
+pub fn editor_autosave_draft(s: AppState) needs { std.sys.Fs } {
+    if !s.editor.is_draft { return }
+    let .Some(dp) = s.editor.draft_path else { return }
+    let dir = cp.core.path_parent(dp)
+    if !dir.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+    }
+    let _ = try std.sys.write_text(dp, s.md_text)
+}
+
+pub fn editor_create_new_draft_unchecked(mut s: AppState) needs { std.sys.Fs } {
+    let dir = editor_drafts_dir(s)
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let seq = s.editor.draft_seq
+    s.editor.draft_seq += 1u64
+    let draft_name = "draft-${seq}.txt"
+    let draft_file = cp.core.join_path(dir, draft_name)
+    while (try { std.sys.Fs.exists(draft_file)? } catch { _ => false }) {
+        let nseq = s.editor.draft_seq
+        s.editor.draft_seq += 1u64
+        draft_name = "draft-${nseq}.txt"
+        draft_file = cp.core.join_path(dir, draft_name)
+    }
+    let _ = try std.sys.write_text(draft_file, "")
+
+    s.md_open_path = .None
+    s.md_title = "Untitled Draft"
+    s.md_saved_text = ""
+    s.md_text = ""
+    s.md_cursor = 0u64
+    s.md_focused = true
+    s.md_dirty = false
+    s.md_headings.clear()
+    editor_clear_undo(mut s)
+    s.md_doc_rev += 1u64
+    s.md_mode = .Edit
+    s.md_images_key = ""
+
+    s.editor.is_draft = true
+    s.editor.draft_path = .Some(draft_file)
+    s.editor.is_markdown = false
+    s.editor.syntax_lang = ""
+    s.editor.encoding_lossy = false
+    s.editor.read_only = false
+    s.editor.encoding_reason = ""
+    s.editor.has_loaded_stat = false
+    s.editor.loaded_mtime_ns = 0i64
+    s.editor.loaded_size = 0u64
+    s.editor.scroll_y = 0.0
+    s.editor.prompt = .None
+    s.editor.pending_after_save = .None
+    s.active_tab = .MarkdownDoc
+    close_transient_menus(mut s)
+    editor_sync_index(mut s)
+    if s.editor.tree_open { editor_tree_refresh(mut s) }
+}
+
+pub fn editor_open_existing_draft(mut s: AppState, draft_file: str) needs { std.sys.Fs } {
+    if s.md_dirty {
+        editor_prompt_unsaved(mut s, .OpenDraft(draft_file.clone()))
+        return
+    }
+    editor_open_existing_draft_unchecked(mut s, draft_file)
+}
+
+priv fn editor_open_existing_draft_unchecked(mut s: AppState, draft_file: str) needs { std.sys.Fs } {
+    let text = match try std.sys.Fs.read_regular_bounded(draft_file, 16u64 * 1024u64 * 1024u64) {
+        .Ok(raw) => std.text.from_utf8_slice(raw.view_of()) catch { _ => "" }
+        .Err(_) => ""
+    }
+    s.md_open_path = .None
+    s.md_title = cp.core.path_basename(draft_file)
+    s.md_saved_text = ""
+    s.md_text = text.clone()
+    s.md_cursor = text.len()
+    s.md_focused = true
+    s.md_dirty = !text.is_empty()
+    s.md_headings.clear()
+    editor_clear_undo(mut s)
+    s.md_doc_rev += 1u64
+    s.md_mode = .Edit
+    s.editor.is_draft = true
+    s.editor.draft_path = .Some(draft_file.clone())
+    s.editor.is_markdown = false
+    s.editor.syntax_lang = ""
+    s.editor.encoding_lossy = false
+    s.editor.read_only = false
+    s.editor.encoding_reason = ""
+    s.editor.has_loaded_stat = false
+    s.editor.scroll_y = 0.0
+    s.active_tab = .MarkdownDoc
+    editor_sync_index(mut s)
+}
+
+pub fn editor_discard_draft_unchecked(mut s: AppState) needs { std.sys.Fs } {
+    if s.editor.draft_path is .Some(dp) {
+        let _ = try std.sys.Fs.remove(dp)
+    }
+    s.md_open_path = .None
+    s.md_title = ""
+    s.md_saved_text = ""
+    s.md_text = ""
+    s.md_cursor = 0u64
+    s.md_focused = false
+    s.md_dirty = false
+    s.md_headings.clear()
+    editor_clear_undo(mut s)
+    s.md_doc_rev += 1u64
+    s.editor.is_draft = false
+    s.editor.draft_path = .None
+    s.editor.is_markdown = true
+    s.editor.syntax_lang = ""
+    s.editor.encoding_lossy = false
+    s.editor.read_only = false
+    s.editor.encoding_reason = ""
+    s.editor.has_loaded_stat = false
+    s.editor.scroll_y = 0.0
+    s.editor.prompt = .None
+    s.editor.pending_after_save = .None
+    editor_sync_index(mut s)
+    push_toast(mut s, "Draft discarded", false)
+}
+
+// ---------- Core Open / Edit / Save with Full Data-Loss Guards ----------
+
+pub fn editor_set_text_edited(mut s: AppState, move next_text: str) needs { std.sys.Fs } {
+    s.md_text = move next_text
+    s.md_dirty = if s.editor.is_draft { !s.md_text.is_empty() } else { s.md_text != s.md_saved_text }
+    s.md_doc_rev += 1u64
+    if s.editor.is_markdown {
+        s.md_headings = cp.core.extract_markdown_headings(s.md_text)
+        queue_markdown_svgs(mut s)
+    } else {
+        s.md_headings.clear()
+    }
+    editor_sync_index(mut s)
+    editor_ensure_cursor_visible(mut s)
+    if s.editor.is_draft {
+        editor_autosave_draft(s)
+    }
+}
+
+pub fn editor_open_file_unchecked(mut s: AppState, path: str) needs { std.sys.Fs } {
+    if cloud_is_item_cloud_only(s, path) {
+        push_toast(mut s, "Item is in iCloud — download it before opening in Editor", false)
+        return
+    }
+    let raw_res = try std.sys.Fs.read_regular_bounded(path, 32u64 * 1024u64 * 1024u64)
+    let .Ok(raw) = raw_res else {
+        push_toast(mut s, "Cannot read file: ${cp.core.path_basename(path)}", false)
+        return
+    }
+    let has_nul = editor_bytes_have_nul(raw.view_of())
+    let utf8_res = try std.text.from_utf8_slice(raw.view_of())
+    let lossy = false
+    let reason = ""
+    let text = match utf8_res {
+        .Ok(valid) => {
+            if has_nul {
+                lossy = true
+                reason = "Binary file detected (contains NUL bytes) — opened read-only to protect original bytes."
+                editor_sanitize_lossy_preview(raw.view_of())
+            } else {
+                move valid
+            }
+        }
+        .Err(_) => {
+            lossy = true
+            reason = if has_nul {
+                "Binary / non-UTF-8 file detected — opened read-only to protect original bytes."
+            } else {
+                "Non-UTF-8 encoding detected — opened read-only to prevent corrupting original bytes."
+            }
+            editor_sanitize_lossy_preview(raw.view_of())
+        }
+    }
+
+    let stat_opt = editor_stat_file(path)
+    let is_md = !lossy && editor_is_markdown_path(path)
+    let lang = if is_md || lossy { "" } else { editor_syntax_lang_for_path(path) }
+
+    s.md_open_path = .Some(path.clone())
+    s.md_title = cp.core.path_basename(path)
+    s.md_saved_text = text.clone()
+    s.md_headings = if is_md { cp.core.extract_markdown_headings(text) } else { [] }
+    s.md_text = move text
+    s.md_cursor = 0u64
+    s.md_focused = false
+    s.md_dirty = false
+    editor_clear_undo(mut s)
+    s.md_doc_rev += 1u64
+    s.md_mode = if is_md { .Preview } else { .Edit }
+    s.md_images_key = ""
+
+    match stat_opt {
+        .Some((mt, sz)) => {
+            s.editor.loaded_mtime_ns = mt
+            s.editor.loaded_size = sz
+            s.editor.has_loaded_stat = true
+        }
+        .None => {
+            s.editor.loaded_mtime_ns = 0i64
+            s.editor.loaded_size = 0u64
+            s.editor.has_loaded_stat = false
+        }
+    }
+    s.editor.encoding_lossy = lossy
+    s.editor.read_only = lossy
+    s.editor.encoding_reason = reason
+    s.editor.is_markdown = is_md
+    s.editor.syntax_lang = lang
+    s.editor.is_draft = false
+    s.editor.draft_path = .None
+    s.editor.scroll_y = 0.0
+    s.editor.prompt = .None
+    s.editor.pending_after_save = .None
+
+    let parent_dir = cp.core.path_parent(path)
+    if !parent_dir.is_empty() && parent_dir != s.editor.tree_root {
+        s.editor.tree_root = parent_dir
+        s.editor.tree_expanded.clear()
+        s.editor.tree_scroll_y = 0.0
+    }
+
+    s.active_tab = .MarkdownDoc
+    s.status_toast = ""
+    s.toast_can_undo = false
+    close_transient_menus(mut s)
+    s.peek_open = false
+    s.search_open = false
+
+    editor_sync_index(mut s)
+    if is_md {
+        queue_markdown_svgs(mut s)
+    }
+    if s.editor.tree_open {
+        editor_tree_refresh(mut s)
+    }
+}
+
+pub fn editor_open_file_guarded(mut s: AppState, path: str) needs { std.sys.Fs } {
+    if s.md_dirty {
+        editor_prompt_unsaved(mut s, .OpenFile(path.clone()))
+        return
+    }
+    editor_open_file_unchecked(mut s, path)
+}
+
+pub fn editor_handle_safe_save_error(mut s: AppState, path: str, err: SafeSaveError) needs { std.sys.Fs } {
+    match err {
+        .Conflict | .Missing => {
+            let (disk_mt, disk_sz) = editor_stat_file(path) ?? (0i64, 0u64)
+            s.editor.prompt = .DiskConflict {
+                path: path.clone(),
+                title: s.md_title.clone(),
+                disk_size: disk_sz,
+                disk_mtime_ns: disk_mt,
+            }
+        }
+        .NotRegular => push_toast(mut s, "Save refused: target is a symlink or not a regular file", false)
+        .ReadOnly => push_toast(mut s, "Save failed: file is read-only", false)
+        .NotUtf8 => push_toast(mut s, "Save refused: original file is not valid UTF-8", false)
+        .Io { error } => push_toast(mut s, "Save failed: ${error.kind}", false)
+    }
+}
+
+pub fn editor_handle_save_as_error(mut s: AppState, label: str, err: SafeSaveError) {
+    match err {
+        .NotRegular => push_toast(mut s, "${label} refused: target is a symlink or not a regular file", false)
+        .ReadOnly => push_toast(mut s, "${label} failed: target file is read-only", false)
+        .Io { error } => push_toast(mut s, "${label} failed: ${error.kind}", false)
+        _ => push_toast(mut s, "${label} failed", false)
+    }
+}
+
+pub fn editor_finish_write_disk_state(mut s: AppState, path: str, move prev: Vec<u8>) needs { std.sys.Fs } {
+    s.md_saved_text = s.md_text.clone()
+    s.md_dirty = false
+    if editor_stat_file(path) is .Some((mt, sz)) {
+        s.editor.loaded_mtime_ns = mt
+        s.editor.loaded_size = sz
+        s.editor.has_loaded_stat = true
+    }
+    push_undo(mut s, cp.core.UndoRecord {
+        id: s.undo_stack.len() + 1u64,
+        label: "Save ${s.md_title}",
+        ops: [.WriteText { path: path.clone(), prev_bytes: move prev }],
+        created_ns: s.now_ns,
+    })
+    refresh_all_panes(mut s)
+    push_toast(mut s, "Saved ${s.md_title}", true)
+}
+
+pub fn editor_finish_save_as_state(mut s: AppState, dest_path: str, old_draft: Option<str>) needs { std.sys.Fs } {
+    if s.editor.is_draft {
+        if old_draft is .Some(dp) && dp != dest_path {
+            let _ = try std.sys.Fs.remove(dp)
+        }
+    }
+    s.md_open_path = .Some(dest_path.clone())
+    s.md_title = cp.core.path_basename(dest_path)
+    s.md_saved_text = s.md_text.clone()
+    s.md_dirty = false
+    s.editor.is_draft = false
+    s.editor.draft_path = .None
+    let is_md = editor_is_markdown_path(dest_path)
+    s.editor.is_markdown = is_md
+    s.editor.syntax_lang = if is_md { "" } else { editor_syntax_lang_for_path(dest_path) }
+    if editor_stat_file(dest_path) is .Some((mt, sz)) {
+        s.editor.loaded_mtime_ns = mt
+        s.editor.loaded_size = sz
+        s.editor.has_loaded_stat = true
+    }
+    s.editor.tree_root = cp.core.path_parent(dest_path)
+    editor_sync_index(mut s)
+    if s.editor.tree_open { editor_tree_refresh(mut s) }
+    refresh_all_panes(mut s)
+    push_toast(mut s, "Saved ${s.md_title}", false)
+    let pending = std.mem.replace(mut s.editor.pending_after_save, .None)
+    if pending != .None {
+        editor_execute_pending_action(mut s, move pending)
+    }
+}
+
+pub fn editor_run_pending_action(mut s: AppState, move action: EditorPendingAction) needs { std.sys.Fs } {
+    editor_execute_pending_action(mut s, move action)
+}
+
+pub fn editor_save_write_disk(mut s: AppState, path: str, force_overwrite: bool) -> bool needs { std.sys.Fs } {
+    if s.editor.encoding_lossy || s.editor.read_only {
+        push_toast(mut s, "File is read-only (non-UTF-8). Use Save Copy as UTF-8…", false)
+        return false
+    }
+    if s.editor.native_safesave_ready {
+        s.editor.pending_disk_save = .Some(.WriteExisting { path: path.clone(), force_overwrite })
+        return false
+    }
+    let prev = std.bytes.of_str(s.md_saved_text)
+    let save_err: Option<SafeSaveError> = try {
+        if force_overwrite {
+            let _ = safe_save_or_create_fs(path, std.bytes.of_str(s.md_text))?
+        } else {
+            let _ = safe_save_existing_fs(path, prev.view_of(), s.md_text)?
+        }
+        .None
+    } catch { e => .Some(e) }
+    if save_err is .Some(err) {
+        editor_handle_safe_save_error(mut s, path, err)
+        return false
+    }
+    editor_finish_write_disk_state(mut s, path, move prev)
+    true
+}
+
+pub fn editor_save_guarded(mut s: AppState) -> bool needs { std.sys.Fs } {
+    if s.editor.encoding_lossy || s.editor.read_only {
+        push_toast(mut s, "Read-only file cannot be overwritten. Use Save Copy as UTF-8…", false)
+        return false
+    }
+    if s.editor.is_draft && s.md_open_path.is_none() {
+        s.editor.pending_save_as_panel = true
+        return false
+    }
+    let .Some(path) = s.md_open_path else { return false }
+    editor_save_write_disk(mut s, path, false)
+}
+
+pub fn editor_save_as_path(mut s: AppState, dest_path: str) -> bool needs { std.sys.Fs } {
+    if dest_path.trim().is_empty() { return false }
+    if s.editor.encoding_lossy || s.editor.read_only {
+        return editor_save_copy_utf8(mut s, dest_path)
+    }
+    if s.editor.native_safesave_ready {
+        s.editor.pending_disk_save = .Some(.SaveAs { dest_path: dest_path.clone() })
+        return false
+    }
+    let old_draft = s.editor.draft_path.clone()
+    let save_err: Option<SafeSaveError> = try {
+        let _ = safe_save_or_create_fs(dest_path, std.bytes.of_str(s.md_text))?
+        .None
+    } catch { e => .Some(e) }
+    if save_err is .Some(err) {
+        editor_handle_save_as_error(mut s, "Save As", err)
+        return false
+    }
+    editor_finish_save_as_state(mut s, dest_path, old_draft)
+    true
+}
+
+pub fn editor_save_copy_utf8(mut s: AppState, dest_path: str) -> bool needs { std.sys.Fs } {
+    if dest_path.trim().is_empty() { return false }
+    if s.md_open_path is .Some(orig) && orig == dest_path {
+        push_toast(mut s, "Choose a different filename to protect original non-UTF-8 bytes", false)
+        return false
+    }
+    if s.editor.native_safesave_ready {
+        s.editor.pending_disk_save = .Some(.SaveCopyUtf8 { dest_path: dest_path.clone() })
+        return false
+    }
+    let save_err: Option<SafeSaveError> = try {
+        let _ = safe_save_or_create_fs(dest_path, std.bytes.of_str(s.md_text))?
+        .None
+    } catch { e => .Some(e) }
+    if save_err is .Some(err) {
+        editor_handle_save_as_error(mut s, "Save Copy", err)
+        return false
+    }
+    editor_open_file_unchecked(mut s, dest_path)
+    refresh_all_panes(mut s)
+    push_toast(mut s, "Saved UTF-8 copy: ${s.md_title}", false)
+    true
+}
+
+// ---------- Unsaved Prompt & Multi-Tab / Window / Quit Guards ----------
+
+pub fn editor_prompt_unsaved(mut s: AppState, move action: EditorPendingAction) {
+    let title = if s.md_title.is_empty() { "Untitled" } else { s.md_title.clone() }
+    s.editor.prompt = .UnsavedChanges { action: move action, title }
+}
+
+pub fn editor_any_dirty_across_app(s: AppState) -> bool {
+    if s.md_dirty { return true }
+    if !s.win_mgr.initialized { return false }
+    for wi in 0u64..s.win_mgr.windows.len() {
+        let is_active_win = s.win_mgr.windows[wi].id == s.win_mgr.active_win
+        let cur_ti = s.win_mgr.windows[wi].active_tab_idx
+        for ti in 0u64..s.win_mgr.windows[wi].tabs.len() {
+            if is_active_win && ti == cur_ti { continue }
+            if s.win_mgr.windows[wi].tabs[ti].md_dirty { return true }
+        }
+    }
+    false
+}
+
+/// Returns true if switching tabs was intercepted by an unsaved-edits prompt.
+pub fn editor_guard_tab_switch(mut s: AppState, target_idx: u64) -> bool {
+    if !s.md_dirty { return false }
+    if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) {
+        if s.win_mgr.windows[wi].active_tab_idx == target_idx { return false }
+    }
+    editor_prompt_unsaved(mut s, .SwitchTab { target_idx })
+    true
+}
+
+/// Returns true if closing tab `(wi, close_idx)` was intercepted by an unsaved-edits prompt.
+pub fn editor_guard_close_tab(mut s: AppState, wi: u64, close_idx: u64) -> bool {
+    if wi >= s.win_mgr.windows.len() || close_idx >= s.win_mgr.windows[wi].tabs.len() {
+        return false
+    }
+    let is_active_win = s.win_mgr.windows[wi].id == s.win_mgr.active_win
+    let cur_ti = s.win_mgr.windows[wi].active_tab_idx
+    if is_active_win && close_idx == cur_ti {
+        if s.md_dirty {
+            editor_prompt_unsaved(mut s, .CloseTab { wi, close_idx })
+            return true
+        }
+        return false
+    }
+    if s.win_mgr.windows[wi].tabs[close_idx].md_dirty {
+        let wid = s.win_mgr.windows[wi].id
+        activate_window_into_state(mut s, wid)
+        switch_tab_in_active_window_unchecked(mut s, close_idx)
+        editor_prompt_unsaved(mut s, .CloseTab { wi, close_idx })
+        return true
+    }
+    false
+}
+
+/// Returns true if closing window `wid` was intercepted by an unsaved-edits prompt.
+pub fn editor_guard_close_window(mut s: AppState, wid: WinId) -> bool {
+    ensure_win_mgr_init(mut s)
+    let .Some(wi) = find_window_idx(s, wid) else { return false }
+    let is_active_win = s.win_mgr.active_win == wid
+    let cur_ti = s.win_mgr.windows[wi].active_tab_idx
+    if is_active_win && s.md_dirty {
+        editor_prompt_unsaved(mut s, .CloseWindow(wid))
+        return true
+    }
+    for ti in 0u64..s.win_mgr.windows[wi].tabs.len() {
+        if is_active_win && ti == cur_ti { continue }
+        if s.win_mgr.windows[wi].tabs[ti].md_dirty {
+            activate_window_into_state(mut s, wid)
+            switch_tab_in_active_window_unchecked(mut s, ti)
+            editor_prompt_unsaved(mut s, .CloseWindow(wid))
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if quitting the app was intercepted by an unsaved-edits prompt.
+pub fn editor_guard_quit(mut s: AppState) -> bool {
+    if s.md_dirty {
+        editor_prompt_unsaved(mut s, .QuitApp)
+        return true
+    }
+    if !s.win_mgr.initialized { return false }
+    for wi in 0u64..s.win_mgr.windows.len() {
+        let wid = s.win_mgr.windows[wi].id
+        let is_active_win = wid == s.win_mgr.active_win
+        let cur_ti = s.win_mgr.windows[wi].active_tab_idx
+        for ti in 0u64..s.win_mgr.windows[wi].tabs.len() {
+            if is_active_win && ti == cur_ti { continue }
+            if s.win_mgr.windows[wi].tabs[ti].md_dirty {
+                activate_window_into_state(mut s, wid)
+                switch_tab_in_active_window_unchecked(mut s, ti)
+                editor_prompt_unsaved(mut s, .QuitApp)
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn editor_discard_current_edits(mut s: AppState) needs { std.sys.Fs } {
+    if s.editor.is_draft {
+        // Keep the auto-saved draft file on disk, just clear dirty flag so navigation can proceed cleanly.
+        s.md_dirty = false
+    } else {
+        s.md_text = s.md_saved_text.clone()
+        s.md_dirty = false
+        s.md_cursor = s.md_text.floor_char_boundary(std.num.min(s.md_cursor, s.md_text.len()))
+        editor_clear_undo(mut s)
+        s.md_doc_rev += 1u64
+        editor_sync_index(mut s)
+    }
+}
+
+priv fn editor_execute_pending_action(mut s: AppState, move action: EditorPendingAction) needs { std.sys.Fs } {
+    match move action {
+        .None => ()
+        .OpenFile(path) => editor_open_file_unchecked(mut s, path)
+        .OpenDraft(dp) => editor_open_existing_draft_unchecked(mut s, dp)
+        .NewDraft => editor_create_new_draft_unchecked(mut s)
+        .SwitchTab { target_idx } => switch_tab_in_active_window_unchecked(mut s, target_idx)
+        .CloseTab { wi, close_idx } => close_tab_at_index_unchecked(mut s, wi, close_idx)
+        .CloseWindow(wid) => close_window_by_id(mut s, wid)
+        .QuitApp => {
+            if !editor_guard_quit(mut s) {
+                copy_jobs_request_quit(mut s)
+            }
+        }
+        .OpenFilePanel => {
+            s.editor.pending_open_panel = true
+        }
+        .DiscardDraft => editor_discard_draft_unchecked(mut s)
+    }
+}
+
+pub fn editor_resolve_unsaved(mut s: AppState, choice: u8) needs { std.sys.Fs } {
+    let prompt = std.mem.replace(mut s.editor.prompt, .None)
+    let .UnsavedChanges { action, .. } = move prompt else { return }
+    if choice == 0u8 {
+        // Cancel: keep edits untouched
+        s.editor.pending_after_save = .None
+        return
+    }
+    if choice == 1u8 {
+        // Don't Save: discard unsaved edits and proceed
+        s.editor.pending_after_save = .None
+        editor_discard_current_edits(mut s)
+        editor_execute_pending_action(mut s, move action)
+        return
+    }
+    // choice == 2u8: Save first, then proceed (if no disk conflict / save-as pause occurred)
+    s.editor.pending_after_save = move action
+    if editor_save_guarded(mut s) {
+        let next = std.mem.replace(mut s.editor.pending_after_save, .None)
+        editor_execute_pending_action(mut s, move next)
+    }
+}
+
+pub fn editor_resolve_conflict(mut s: AppState, choice: u8) needs { std.sys.Fs } {
+    let prompt = std.mem.replace(mut s.editor.prompt, .None)
+    let .DiskConflict { path, .. } = move prompt else { return }
+    if choice == 0u8 {
+        // Cancel: keep user's in-memory edits, don't touch disk
+        s.editor.pending_after_save = .None
+        push_toast(mut s, "Save canceled — disk file unchanged", false)
+        return
+    }
+    if choice == 1u8 {
+        // Reload from Disk
+        s.editor.pending_after_save = .None
+        editor_open_file_unchecked(mut s, path)
+        push_toast(mut s, "Reloaded from disk", false)
+        return
+    }
+    // choice == 2u8: Overwrite
+    if editor_save_write_disk(mut s, path, true) {
+        let next = std.mem.replace(mut s.editor.pending_after_save, .None)
+        if next != .None {
+            editor_execute_pending_action(mut s, move next)
+        }
+    }
+}
+
+// ---------- Folder Tree Sidebar (Issue #7) ----------
+
+pub fn editor_tree_default_root(s: AppState) -> str {
+    if !s.editor.tree_root.is_empty() {
+        return s.editor.tree_root.clone()
+    }
+    if s.md_open_path is .Some(p) {
+        let par = cp.core.path_parent(p)
+        if !par.is_empty() { return par }
+    }
+    let ap = active_pane_path(s)
+    if !ap.is_empty() && !is_virtual_finder_path(ap) {
+        return ap
+    }
+    s.home_dir.clone()
+}
+
+priv fn editor_tree_collect_dir(
+    dir: str,
+    depth: u64,
+    show_hidden: bool,
+    expanded: Vec<str>,
+    mut out: Vec<EditorTreeRow>,
+) needs { std.sys.Fs } {
+    if depth > 8u64 || out.len() >= 1200u64 { return }
+    let list_opt: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
+    let .Some(entries) = list_opt else { return }
+    let dirs: Vec<str> = []
+    let files: Vec<str> = []
+    for e in entries {
+        if !show_hidden && e.name.starts_with(".") { continue }
+        let ext = cp.core.ascii_lower(cp.core.file_extension(e.name))
+        let is_pkg = cp.core.is_known_package_ext(ext)
+        if e.kind == .Dir && !is_pkg {
+            dirs.push(e.name.clone())
+        } else {
+            files.push(e.name.clone())
+        }
+    }
+    dirs.sort_by { a, b => cp.core.natural_cmp_str(a, b) }
+    files.sort_by { a, b => cp.core.natural_cmp_str(a, b) }
+
+    let added: u64 = 0u64
+    for dname in dirs {
+        if added >= EDITOR_TREE_MAX_CHILDREN || out.len() >= 1200u64 { break }
+        let full = cp.core.join_path(dir, dname)
+        let is_exp = expanded.contains(full)
+        out.push(EditorTreeRow {
+            path: full.clone(),
+            name: dname.clone(),
+            depth,
+            is_dir: true,
+            expanded: is_exp,
+        })
+        added += 1u64
+        if is_exp {
+            editor_tree_collect_dir(full, depth + 1u64, show_hidden, expanded, mut out)
+        }
+    }
+    for fname in files {
+        if added >= EDITOR_TREE_MAX_CHILDREN || out.len() >= 1200u64 { break }
+        let full = cp.core.join_path(dir, fname)
+        out.push(EditorTreeRow {
+            path: full,
+            name: fname.clone(),
+            depth,
+            is_dir: false,
+            expanded: false,
+        })
+        added += 1u64
+    }
+}
+
+pub fn editor_tree_refresh(mut s: AppState) needs { std.sys.Fs } {
+    let root = editor_tree_default_root(s)
+    s.editor.tree_root = root.clone()
+    let rows: Vec<EditorTreeRow> = []
+    if !root.is_empty() {
+        editor_tree_collect_dir(root, 0u64, s.settings.show_hidden, s.editor.tree_expanded, mut rows)
+    }
+    s.editor.tree_rows = move rows
+}
+
+pub fn editor_tree_toggle_open(mut s: AppState) needs { std.sys.Fs } {
+    s.editor.tree_open = !s.editor.tree_open
+    if s.editor.tree_open {
+        editor_tree_refresh(mut s)
+    }
+}
+
+pub fn editor_tree_toggle_dir(mut s: AppState, dir_path: str) needs { std.sys.Fs } {
+    if s.editor.tree_expanded.contains(dir_path) {
+        let next: Vec<str> = []
+        for p in s.editor.tree_expanded {
+            if p != dir_path { next.push(p.clone()) }
+        }
+        s.editor.tree_expanded = move next
+    } else {
+        s.editor.tree_expanded.push(dir_path.clone())
+    }
+    editor_tree_refresh(mut s)
+}
+
+// ---------- Drop Handler, Message Dispatch & Native Panel Flush ----------
+
+pub fn editor_handle_file_drop(mut s: AppState, path: str) needs { std.sys.Fs } {
+    if path.trim().is_empty() { return }
+    if dir_exists(path) && !is_package_path_fallback(path) {
+        s.active_tab = .MarkdownDoc
+        close_transient_menus(mut s)
+        s.peek_open = false
+        s.search_open = false
+        s.editor.tree_root = path.clone()
+        s.editor.tree_expanded.clear()
+        s.editor.tree_open = true
+        editor_tree_refresh(mut s)
+        push_toast(mut s, "Opened folder in Editor tree", false)
+        return
+    }
+    if s.md_dirty {
+        s.active_tab = .MarkdownDoc
+        close_transient_menus(mut s)
+        s.peek_open = false
+        s.search_open = false
+    }
+    editor_open_file_guarded(mut s, path)
+}
+
+pub fn update_editor_msg(mut s: AppState, move msg: EditorMsg) needs { std.sys.Fs } {
+    match move msg {
+        .RequestOpenFile => {
+            if s.md_dirty {
+                editor_prompt_unsaved(mut s, .OpenFilePanel)
+            } else {
+                s.editor.pending_open_panel = true
+            }
+        }
+        .RequestNewDraft => {
+            if s.md_dirty {
+                editor_prompt_unsaved(mut s, .NewDraft)
+            } else {
+                editor_create_new_draft_unchecked(mut s)
+            }
+        }
+        .RequestSaveAs => {
+            s.editor.pending_save_as_panel = true
+        }
+        .RequestSaveCopyUtf8 => {
+            s.editor.pending_save_copy_utf8_panel = true
+        }
+        .RequestDiscardDraft => {
+            if s.editor.is_draft {
+                editor_discard_draft_unchecked(mut s)
+            }
+        }
+        .OpenDraftFile(dp) => {
+            editor_open_existing_draft(mut s, dp)
+        }
+        .DeleteDraftFile(dp) => {
+            let _ = try std.sys.Fs.remove(dp)
+            if s.editor.is_draft && s.editor.draft_path == .Some(dp) {
+                editor_discard_draft_unchecked(mut s)
+            } else {
+                push_toast(mut s, "Draft deleted", false)
+            }
+        }
+        .SaveAsTo(dest) => {
+            let _ = editor_save_as_path(mut s, dest)
+        }
+        .SaveCopyUtf8To(dest) => {
+            let _ = editor_save_copy_utf8(mut s, dest)
+        }
+        .Scroll(dy) => {
+            editor_scroll_by(mut s, dy)
+        }
+        .ToggleTree => {
+            editor_tree_toggle_open(mut s)
+        }
+        .TreeToggleDir(dp) => {
+            editor_tree_toggle_dir(mut s, dp)
+        }
+        .TreeOpenFile(fp) => {
+            editor_open_file_guarded(mut s, fp)
+        }
+        .TreeScroll(dy) => {
+            let max_s = std.num.max(0.0, s.editor.tree_rows.len().to_f32() * 24.0 - editor_viewport_height(s) + 36.0)
+            s.editor.tree_scroll_y = std.num.clamp(s.editor.tree_scroll_y + dy, 0.0, max_s)
+        }
+        .UnsavedSave => editor_resolve_unsaved(mut s, 2u8)
+        .UnsavedDontSave => editor_resolve_unsaved(mut s, 1u8)
+        .UnsavedCancel => editor_resolve_unsaved(mut s, 0u8)
+        .ConflictOverwrite => editor_resolve_conflict(mut s, 2u8)
+        .ConflictReload => editor_resolve_conflict(mut s, 1u8)
+        .ConflictCancel => editor_resolve_conflict(mut s, 0u8)
+        .DropFile(fp) => editor_handle_file_drop(mut s, fp)
+    }
+}
+
+pub fn flush_editor_macos_ops(mut s: AppState) -> bool needs { std.sys.Fs, CpMacOs, CpSafeSave } {
+    let updated = false
+
+    if editor_flush_pending_safe_save(mut s) {
+        updated = true
+    }
+
+    // Keep AppKit's dirty flag & window documentEdited dot in sync with any dirty tab across windows.
+    let dirty_flag: i32 = if editor_any_dirty_across_app(s) { 1 } else { 0 }
+    if dirty_flag != s.editor.last_native_dirty_synced {
+        let _ = CpMacOs.set_editor_dirty(dirty_flag)
+        s.editor.last_native_dirty_synced = dirty_flag
+    }
+
+    if s.editor.pending_open_panel {
+        s.editor.pending_open_panel = false
+        if !s.qa_audit_mode {
+            let init_dir = editor_tree_default_root(s)
+            let ib = std.bytes.of_str(init_dir)
+            let out_b = std.Vec.zeroed_u8(4096u64)
+            let rc = CpMacOs.md_open_file_panel(ib.view_of(), mut out_b.view_of_mut())
+            if rc > 0 {
+                let picked = std.text.from_utf8_lossy(out_b.view_of()[..rc.to_u64()]).trim()
+                if !picked.is_empty() {
+                    editor_open_file_guarded(mut s, picked)
+                    updated = true
+                }
+            }
+        }
+    }
+
+    if s.editor.pending_save_as_panel {
+        s.editor.pending_save_as_panel = false
+        if !s.qa_audit_mode {
+            let init_dir = editor_tree_default_root(s)
+            let init_name = if s.md_title.is_empty() || s.md_title == "Untitled Draft" {
+                "untitled.txt"
+            } else {
+                s.md_title.clone()
+            }
+            let db = std.bytes.of_str(init_dir)
+            let nb = std.bytes.of_str(init_name)
+            let tb = std.bytes.of_str("Save As")
+            let out_b = std.Vec.zeroed_u8(4096u64)
+            let rc = CpMacOs.md_save_file_panel(db.view_of(), nb.view_of(), tb.view_of(), mut out_b.view_of_mut())
+            if rc > 0 {
+                let picked = std.text.from_utf8_lossy(out_b.view_of()[..rc.to_u64()]).trim()
+                if !picked.is_empty() {
+                    let _ = editor_save_as_path(mut s, picked)
+                    let _ = editor_flush_pending_safe_save(mut s)
+                    updated = true
+                }
+            } else {
+                s.editor.pending_after_save = .None
+            }
+        }
+    }
+
+    if s.editor.pending_save_copy_utf8_panel {
+        s.editor.pending_save_copy_utf8_panel = false
+        if !s.qa_audit_mode {
+            let init_dir = match s.md_open_path {
+                .Some(p) => cp.core.path_parent(p),
+                .None => editor_tree_default_root(s),
+            }
+            let base = if s.md_title.is_empty() { "copy.txt" } else { "utf8-${s.md_title}" }
+            let db = std.bytes.of_str(init_dir)
+            let nb = std.bytes.of_str(base)
+            let tb = std.bytes.of_str("Save Copy as UTF-8")
+            let out_b = std.Vec.zeroed_u8(4096u64)
+            let rc = CpMacOs.md_save_file_panel(db.view_of(), nb.view_of(), tb.view_of(), mut out_b.view_of_mut())
+            if rc > 0 {
+                let picked = std.text.from_utf8_lossy(out_b.view_of()[..rc.to_u64()]).trim()
+                if !picked.is_empty() {
+                    let _ = editor_save_copy_utf8(mut s, picked)
+                    let _ = editor_flush_pending_safe_save(mut s)
+                    updated = true
+                }
+            }
+        }
+    }
+
+    updated
+}
+
+// ---------- UI Drawing Helpers ----------
+
+pub fn draw_editor_readonly_banner(s: AppState, mut v: ui.View<AppMsg>) {
+    if !s.editor.encoding_lossy && !s.editor.read_only { return }
+    let th = s.theme
+    let bg = v.style(ui.Style { bg: .Some(th.warning_soft) })
+    let txt = v.style(ui.Style { color: .Some(th.warning), font: ui.Font.sized(scaled_pt(12.0, s.settings.text_scale), ui.FACE_MEDIUM) })
+    let btn = v.style(ui.Style {
+        bg: .Some(th.warning),
+        hover_bg: .Some(th.accent),
+        color: .Some(th.on_accent),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 4.0),
+        font: ui.Font.sized(scaled_pt(11.5, s.settings.text_scale), ui.FACE_SEMIBOLD),
+    })
+    let msg = if s.editor.encoding_reason.is_empty() {
+        "Non-UTF-8 file opened read-only to protect original bytes."
+    } else {
+        s.editor.encoding_reason.clone()
+    }
+    v.row("editor_readonly_banner", ui.Box { style: bg, align: .Center, justify: .SpaceBetween, gap: 10.0, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+        v.text_box("warn_msg", msg, ui.Sizing.fill(), ui.Sizing.hug(), txt)
+        v.button_styled("save_utf8_copy", "Save Copy as UTF-8…", btn, .Editor(.RequestSaveCopyUtf8))
+    }
+}
+
+pub fn draw_editor_empty_state(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let surface = v.style(ui.Style { bg: .Some(th.canvas_bg) })
+    let drop_st = v.style(ui.Style {
+        bg: .Some(th.card_bg),
+        border: .Some(chrome_outer_contour(th)),
+        border_w: 1.5,
+        corners: .Squircle,
+        radius: 14.0,
+    })
+    let heading = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(scaled_pt(19.0, s.settings.text_scale), ui.FACE_SEMIBOLD), text_align: .Some(.Center) })
+    let sub = v.style(ui.Style { color: .Some(th.text_secondary), font: ui.Font.sized(scaled_pt(13.0, s.settings.text_scale), ui.FACE_REGULAR), text_align: .Some(.Center) })
+    let hint = v.style(ui.Style { color: .Some(th.text_muted), font: ui.Font.sized(scaled_pt(12.0, s.settings.text_scale), ui.FACE_REGULAR), text_align: .Some(.Center) })
+    let primary = v.style(ui.Style {
+        bg: .Some(th.primary_fill),
+        hover_bg: .Some(th.accent),
+        color: .Some(th.on_accent),
+        radius: 8.0,
+        pad: ui.Insets.xy(16.0, 8.0),
+        font: ui.Font.sized(scaled_pt(13.0, s.settings.text_scale), ui.FACE_MEDIUM),
+    })
+    let secondary = v.style(ui.Style {
+        bg: .Some(th.card_alt_bg),
+        hover_bg: .Some(th.card_hover),
+        color: .Some(th.text),
+        radius: 8.0,
+        pad: ui.Insets.xy(16.0, 8.0),
+        font: ui.Font.sized(scaled_pt(13.0, s.settings.text_scale), ui.FACE_MEDIUM),
+    })
+    v.col("editor_empty", ui.Box { style: surface, h: ui.Sizing.fill(), align: .Center, justify: .Center, pad: ui.Insets.all(28.0) }) { mut v =>
+        v.col("editor_drop_zone", ui.Box { style: drop_st, w: ui.Sizing.fixed(std.num.min(480.0, std.num.max(280.0, s.win_w - 320.0))), align: .Center, gap: 14.0, pad: ui.Insets.xy(28.0, 32.0) }) { mut v =>
+            icon_view_weighted(mut v, "empty_icon", .FileText, 40.0, 32.0, ui.FACE_REGULAR, th.accent)
+            v.text_box("empty_title", "CrimsonPath Editor", ui.Sizing.fill(), ui.Sizing.hug(), heading)
+            v.text_box("empty_sub", "Edit Markdown with live preview, or code and plain text with syntax highlighting.", ui.Sizing.fill(), ui.Sizing.hug(), sub)
+            v.row("empty_actions", ui.Box { w: ui.Sizing.hug(), gap: 10.0, align: .Center }) { mut v =>
+                v.button_styled("open_file_btn", "Open File…", primary, .Editor(.RequestOpenFile))
+                v.button_styled("new_draft_btn", "New Draft", secondary, .Editor(.RequestNewDraft))
+            }
+            v.text_box("drop_hint", "Or drop any Markdown, code, or text file here", ui.Sizing.fill(), ui.Sizing.hug(), hint)
+        }
+    }
+}
+
+pub fn draw_editor_tree(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let bg = v.style(ui.Style { bg: .Some(th.toolbar_bg) })
+    let hdr_st = v.style(ui.Style { color: .Some(th.text_secondary), font: ui.Font.sized(scaled_pt(11.5, s.settings.text_scale), ui.FACE_SEMIBOLD), text_trim: .Cap })
+    let root_lbl = cp.core.path_basename(s.editor.tree_root)
+    let shown_root = if root_lbl.is_empty() { "Folder" } else { root_lbl }
+    let row_h: f32 = 24.0
+    let total = s.editor.tree_rows.len()
+    let vh = editor_viewport_height(s)
+    let max_s = std.num.max(0.0, total.to_f32() * row_h - vh + 36.0)
+    let sy = std.num.clamp(s.editor.tree_scroll_y, 0.0, max_s)
+    let anchor = if total == 0u64 { 0u64 } else { std.num.min(total - 1u64, (sy / row_h).to_u64()) }
+    let top = sy - anchor.to_f32() * row_h
+    let first = if anchor > 4u64 { anchor - 4u64 } else { 0u64 }
+    let end = std.num.min(total, anchor + (vh / row_h).to_u64() + 6u64)
+    let at = ui.ListAt { first, end, anchor, top, sticky: .None, count: total }
+
+    v.col("editor_tree", ui.Box { style: bg, w: ui.Sizing.fixed(EDITOR_TREE_W), h: ui.Sizing.fill() }) { mut v =>
+        v.row("tree_hdr", ui.Box { h: ui.Sizing.fixed(30.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            icon_view(mut v, "tree_folder", .FolderOpen, 13.0, th.accent)
+            v.text_box("tree_root", shown_root, ui.Sizing.fill(), ui.Sizing.hug(), hdr_st)
+        }
+        md_rule(s, mut v, "tree_rule")
+        if total == 0u64 {
+            let empty_st = v.style(ui.Style { color: .Some(th.text_muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+            v.col("tree_empty", ui.Box { pad: ui.Insets.all(12.0) }) { mut v =>
+                v.text_box("empty_lbl", "Folder is empty", ui.Sizing.fill(), ui.Sizing.hug(), empty_st)
+            }
+        } else {
+            v.list("tree_list", ui.Box { h: ui.Sizing.fill(), pad: ui.Insets.xy(6.0, 4.0) }, at) { mut v =>
+                for ri in first..end {
+                    let row = s.editor.tree_rows[ri]
+                    let is_open = s.md_open_path == .Some(row.path.clone())
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(if is_open { th.accent_soft } else { ui.Color.clear() }),
+                        hover_bg: .Some(if is_open { th.accent_soft } else { th.card_hover }),
+                        radius: 6.0,
+                    })
+                    let ink = if is_open { th.accent_bright } else { th.text }
+                    let lbl_st = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(scaled_pt(12.0, s.settings.text_scale), if is_open { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }), text_trim: .Cap })
+                    let indent = 6.0 + row.depth.to_f32() * 14.0
+                    v.row("trow_${ri}", ui.Box { style: row_st, h: ui.Sizing.fixed(row_h), align: .Center, gap: 5.0, pad: ui.Insets { left: indent, right: 6.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                        if row.is_dir {
+                            v.on_click(.Editor(.TreeToggleDir(row.path.clone())))
+                            icon_view(mut v, "chev", if row.expanded { .ChevronDown } else { .ChevronRight }, 10.0, th.text_muted)
+                            icon_view(mut v, "ic", .Folder, 13.0, th.accent)
+                        } else {
+                            v.on_click(.Editor(.TreeOpenFile(row.path.clone())))
+                            v.spacer("sp", ui.Sizing.fixed(10.0), ui.Sizing.fixed(10.0))
+                            icon_view(mut v, "ic", .FileText, 12.5, if is_open { th.accent } else { th.text_secondary })
+                        }
+                        v.text_box("nm", row.name, ui.Sizing.fill(), ui.Sizing.hug(), lbl_st)
+                    }
+                }
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Wheel { dy, .. } => .Send(.Editor(.TreeScroll(dy)))
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_editor_line_tokens(
+    s: AppState,
+    mut v: ui.View<AppMsg>,
+    raw: str,
+    spans: [syntax.Span],
+    caret_at: Option<u64>,
+    plain_ink: ui.StyleId,
+    caret_st: ui.StyleId,
+    clip_st: ui.StyleId,
+) {
+    if spans.len == 0u64 {
+        v.row("line_clip", ui.Box { style: clip_st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(EDITOR_LINE_H), align: .Center }) { mut v =>
+            match caret_at {
+                .Some(at) => {
+                    let c = raw.floor_char_boundary(at)
+                    v.text("source", "${raw[..c]}│${raw[c..]}", plain_ink)
+                }
+                .None => v.text("source", if raw.is_empty() { " " } else { raw }, plain_ink),
+            }
+        }
+        return
+    }
+    let caret_drawn = false
+    v.row("tokens", ui.Box { style: clip_st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(EDITOR_LINE_H), gap: 0.0, align: .Center }) { mut v =>
+        for si in 0u64..spans.len {
+            let sp = spans[si]
+            let st = v.style(ui.Style { color: .Some(editor_tone_color(s.theme, sp.tone)), font: ui.Font.sized(13.0, ui.FACE_MONO) })
+            if caret_at is .Some(at) && !caret_drawn && at >= sp.start && at <= sp.end {
+                caret_drawn = true
+                let c = raw.floor_char_boundary(at)
+                if c > sp.start {
+                    v.text("tok_${si}_a", raw[sp.start..c], st)
+                }
+                v.text("caret", "│", caret_st)
+                if c < sp.end {
+                    v.text("tok_${si}_b", raw[c..sp.end], st)
+                }
+            } else {
+                v.text("tok_${si}", raw[sp.start..sp.end], st)
+            }
+        }
+        if caret_at is .Some(_) && !caret_drawn {
+            v.text("caret_end", "│", caret_st)
+        }
+    }
+}
+
+/// Virtualized source editor: builds UI nodes ONLY for lines visible in the viewport (plus overscan)
+/// and applies `pkg/syntax` highlighting for code/text files.
+pub fn draw_editor_source(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let surface = v.style(ui.Style { bg: .Some(th.code_bg) })
+    let ink = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(13.0, ui.FACE_MONO) })
+    let caret_st = v.style(ui.Style { color: .Some(th.accent), font: ui.Font.sized(13.0, ui.FACE_BOLD) })
+    let gutter = v.style(ui.Style { color: .Some(th.text_muted), font: ui.Font.sized(11.0, ui.FACE_MONO), text_align: .Some(.Right) })
+    let (at, _) = editor_visible_line_window(s)
+    let first = at.first
+    let end = at.end
+    let has_syntax = !s.editor.syntax_lang.is_empty()
+
+    // Prepare syntax lexer at line `first` using nearest 128-line checkpoint.
+    let lex = syntax.start(s.editor.syntax_lang)
+    if has_syntax && first > 0u64 {
+        let cp_idx = first / EDITOR_LEX_STRIDE
+        let start_from: u64 = 0u64
+        if s.editor.lex_lang_cached == s.editor.syntax_lang && cp_idx < s.editor.lex_checkpoints.len() {
+            lex = s.editor.lex_checkpoints[cp_idx]
+            start_from = cp_idx * EDITOR_LEX_STRIDE
+        }
+        let dummy: Vec<syntax.Span> = []
+        for skip_li in start_from..first {
+            let (ls, le) = editor_line_bounds(s, skip_li)
+            let line_v: view str = s.md_text[ls..le]
+            dummy.clear()
+            syntax.lex_line(mut lex, line_v, mut dummy)
+        }
+    }
+
+    let gutter_w: f32 = if at.count >= 10000u64 { 48.0 } else if at.count >= 1000u64 { 40.0 } else { 32.0 }
+
+    v.col("md_editor", ui.Box { style: surface, h: ui.Sizing.fill() }) { mut v =>
+        if s.editor.is_markdown {
+            v.row("format", ui.Box { gap: 2.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                chrome_icon(mut v, th, "bold", .Bold, "", .MdInsert("**bold**"))
+                chrome_icon(mut v, th, "italic", .Italic, "", .MdInsert("*italic*"))
+                chrome_icon(mut v, th, "heading", .Heading, "", .MdInsert("\n# "))
+                chrome_icon(mut v, th, "bullet", .List, "", .MdInsert("\n- "))
+                chrome_icon(mut v, th, "task", .CheckSquare, "", .MdInsert("\n- [ ] "))
+                chrome_icon(mut v, th, "code", .Code, "", .MdInsert("`code`"))
+                chrome_icon(mut v, th, "quote", .Quote, "", .MdInsert("\n> "))
+                chrome_icon(mut v, th, "link", .Link2, "", .MdInsert("[label](https://)"))
+            }
+            md_rule(s, mut v, "editor_rule")
+        }
+        v.list("source_scroll", ui.Box { h: ui.Sizing.fill(), pad: ui.Insets.all(12.0) }, at) { mut v =>
+            let spans: Vec<syntax.Span> = []
+            let clip_st = v.style(ui.Style { clip_children: true })
+            let active_line_bg = v.style(ui.Style { bg: .Some(th.card_hover), radius: 4.0 })
+            let plain_line_bg = v.style(ui.Style {})
+            for li in first..end {
+                let (ls, le) = editor_line_bounds(s, li)
+                let raw = s.md_text[ls..le]
+                let caret_at: Option<u64> = if s.md_focused && !s.editor.read_only && s.md_cursor >= ls && s.md_cursor <= le {
+                    .Some(s.md_cursor - ls)
+                } else {
+                    .None
+                }
+                spans.clear()
+                if has_syntax {
+                    syntax.lex_line(mut lex, raw, mut spans)
+                }
+                let line_bg = if caret_at.is_some() { active_line_bg } else { plain_line_bg }
+                v.row("line_${li}", ui.Box { style: line_bg, h: ui.Sizing.fixed(EDITOR_LINE_H), gap: 10.0, align: .Center }) { mut v =>
+                    v.text_box("number", "${li + 1u64}", ui.Sizing.fixed(gutter_w), ui.Sizing.hug(), gutter)
+                    draw_editor_line_tokens(s, mut v, raw, spans.view_of(), caret_at, ink, caret_st, clip_st)
+                }
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Wheel { dy, .. } => ui.Reply.Send(.Editor(.Scroll(dy))),
+                .Down { button: .Left, .. } => ui.Reply.Send(.MdClickPos { x_pt: ev.x - gutter_w - 22.0, y_pt: ev.y - 12.0 }),
+                .Focus => ui.Reply.Send(.MdFocus(true)),
+                .Blur => ui.Reply.Send(.MdFocus(false)),
+                .Text { text } => ui.Reply.Send(.MdInsert(text.clone())),
+                .Key { key, .. } => match key {
+                    .Enter => ui.Reply.Send(.MdInsert("\n")),
+                    .Space => ui.Reply.Send(.MdInsert(" ")),
+                    .Tab => ui.Reply.Send(.MdInsert("    ")),
+                    .Backspace => ui.Reply.Send(.MdBackspace),
+                    .Delete => ui.Reply.Send(.MdDeleteForward),
+                    .Left => ui.Reply.Send(.MdMoveCursor(if ev.mods.cmd { 4u8 } else { 0u8 })),
+                    .Right => ui.Reply.Send(.MdMoveCursor(if ev.mods.cmd { 5u8 } else { 1u8 })),
+                    .Up => ui.Reply.Send(.MdMoveCursor(2u8)),
+                    .Down => ui.Reply.Send(.MdMoveCursor(3u8)),
+                    .Home => ui.Reply.Send(.MdMoveCursor(4u8)),
+                    .End => ui.Reply.Send(.MdMoveCursor(5u8)),
+                    .Char { ch } if ev.mods.cmd && (ch == 122u32 || ch == 90u32) => ui.Reply.Send(.MdUndo),
+                    .Char { ch } if ev.mods.cmd && (ch == 115u32 || ch == 83u32) => ui.Reply.Send(.MdSave),
+                    _ => ui.Reply.Pass,
+                },
+                _ => ui.Reply.Pass,
+            }
+        }
+    }
+}
+
+pub fn draw_editor_overlays(s: AppState, mut v: ui.View<AppMsg>) {
+    match s.editor.prompt {
+        .None => ()
+        .UnsavedChanges { title, .. } => {
+            let th = s.theme
+            let primary = md_chip(s, mut v, th.primary_fill, th.on_accent)
+            let danger = md_chip(s, mut v, th.danger_soft, th.danger)
+            let neutral = md_chip(s, mut v, th.card_alt_bg, th.text)
+            ov_shell(s, mut v, "editor_unsaved_prompt", "Do you want to save changes to \"${title}\"?", 440.0, 0.0, false) { mut v =>
+                ov_copy(s, mut v, "body", "Your changes will be lost if you don't save them.")
+                v.row("actions", ui.Box { justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.button_styled("dont_save", "Don't Save", danger, .Editor(.UnsavedDontSave))
+                    v.row("right_btns", ui.Box { w: ui.Sizing.hug(), gap: 8.0 }) { mut v =>
+                        v.button_styled("cancel", "Cancel", neutral, .Editor(.UnsavedCancel))
+                        v.button_styled("save", "Save", primary, .Editor(.UnsavedSave))
+                    }
+                }
+            }
+        }
+        .DiskConflict { title, disk_size, .. } => {
+            let th = s.theme
+            let primary = md_chip(s, mut v, th.primary_fill, th.on_accent)
+            let danger = md_chip(s, mut v, th.danger_soft, th.danger)
+            let neutral = md_chip(s, mut v, th.card_alt_bg, th.text)
+            ov_shell(s, mut v, "editor_conflict_prompt", "\"${title}\" changed on disk", 460.0, 0.0, false) { mut v =>
+                ov_copy(s, mut v, "body", "Another program modified this file on disk (${cp.core.format_bytes(disk_size)}) after you opened it. Overwriting will replace the external changes.")
+                v.row("actions", ui.Box { justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.button_styled("overwrite", "Overwrite", danger, .Editor(.ConflictOverwrite))
+                    v.row("right_btns", ui.Box { w: ui.Sizing.hug(), gap: 8.0 }) { mut v =>
+                        v.button_styled("cancel", "Cancel", neutral, .Editor(.ConflictCancel))
+                        v.button_styled("reload", "Reload from Disk", primary, .Editor(.ConflictReload))
+                    }
+                }
+            }
+        }
+    }
+}

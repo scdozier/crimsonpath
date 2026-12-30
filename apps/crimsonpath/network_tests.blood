@@ -1,0 +1,378 @@
+namespace crimsonpath
+
+priv fn net_test_on(
+    mut s: AppState,
+    move msg: AppMsg,
+    move c: ui.Cmds<AppMsg>,
+) -> ui.Cmds<AppMsg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    update(mut s, move msg, mut c)
+    c
+}
+
+priv fn net_test_render_both_themes(mut s: AppState) {
+    let sess = ui.Session.open<AppMsg>(2048u64, 1360.0, 860.0)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    s.theme = Theme.dark()
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    assert shell.quads > 0u64
+
+    s.theme = Theme.light()
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    assert shell.quads > 0u64
+}
+
+test "network url validation accepts supported schemes, rejects invalid urls, and strips passwords" {
+    let (ok1, u1, e1) = network_validate_and_sanitize_url("SMB://NAS.local/Media")
+    assert ok1
+    assert u1 == "smb://NAS.local/Media"
+    assert e1.is_empty()
+
+    let (ok2, u2, _) = network_validate_and_sanitize_url("afp://timecapsule.local/Backups")
+    assert ok2 && u2 == "afp://timecapsule.local/Backups"
+
+    let (ok3, u3, _) = network_validate_and_sanitize_url("nfs://build.local/srv/cache")
+    assert ok3 && u3 == "nfs://build.local/srv/cache"
+
+    let (ok4, u4, _) = network_validate_and_sanitize_url("cifs://files.local/share")
+    assert ok4 && u4 == "cifs://files.local/share"
+
+    let (ok5, u5, _) = network_validate_and_sanitize_url("vnc://studio.local:5900")
+    assert ok5 && u5 == "vnc://studio.local:5900"
+
+    let (ok6, u6, _) = network_validate_and_sanitize_url("rfb://studio.local")
+    assert ok6 && u6 == "rfb://studio.local"
+
+    // Embedded passwords MUST be stripped and never stored or forwarded.
+    let (ok_pw, u_pw, _) = network_validate_and_sanitize_url("smb://alice:supersecret@nas.local/Projects")
+    assert ok_pw
+    assert u_pw == "smb://alice@nas.local/Projects"
+    assert !u_pw.contains("supersecret")
+
+    // Invalid inputs
+    let (bad1, _, err1) = network_validate_and_sanitize_url("")
+    assert !bad1 && !err1.is_empty()
+
+    let (bad2, _, err2) = network_validate_and_sanitize_url("nas.local/share")
+    assert !bad2 && err2.contains("smb://")
+
+    let (bad3, _, err3) = network_validate_and_sanitize_url("https://example.com")
+    assert !bad3 && err3.contains("Unsupported")
+
+    let (bad4, _, _) = network_validate_and_sanitize_url("smb://")
+    assert !bad4
+
+    let (bad5, _, _) = network_validate_and_sanitize_url("smb://my nas.local/share")
+    assert !bad5
+
+    assert network_extract_host("smb://alice@nas.local:445/Media") == "nas.local"
+    assert network_protocol_label("smbfs") == "SMB"
+    assert network_protocol_label("afpfs") == "AFP"
+    assert network_protocol_label("vnc") == "Screen Sharing"
+}
+
+test "network bonjour tsv parsing, host grouping, and mounted volume coordination" {
+    let svc_tsv = "Synology NAS\t_smb._tcp\tlocal.\tsmb\tsmb://Synology%20NAS._smb._tcp.local\nMac Studio\t_rfb._tcp\tlocal.\tvnc\tvnc://Mac%20Studio._rfb._tcp.local\nMac Studio\t_smb._tcp\tlocal.\tsmb\tsmb://Mac%20Studio._smb._tcp.local\nTime Capsule\t_afpovertcp._tcp\tlocal.\tafp\tafp://Time%20Capsule._afpovertcp._tcp.local\n"
+    let services = parse_network_services_tsv(svc_tsv)
+    assert services.len() == 4u64
+
+    let mnt_tsv = "Media\t/Volumes/Media\tsmb://synology-nas.local/Media\tsmbfs\tsynology-nas.local\t1\n"
+    let mounts = parse_network_mounts_tsv(mnt_tsv)
+    assert mounts.len() == 1u64
+    assert mounts[0u64].mount_path == "/Volumes/Media"
+    assert mounts[0u64].host == "synology-nas.local"
+
+    let groups = network_group_services(services, mounts)
+    assert groups.len() == 3u64
+
+    // Synology NAS matches the mounted volume /Volumes/Media
+    assert groups[0u64].name == "Synology NAS"
+    assert groups[0u64].mounted_path == .Some("/Volumes/Media")
+
+    // Mac Studio groups SMB + Screen Sharing, preferring SMB as primary connect URL
+    assert groups[1u64].name == "Mac Studio"
+    assert groups[1u64].primary_scheme == "smb"
+    assert groups[1u64].primary_url == "smb://Mac%20Studio._smb._tcp.local"
+    assert groups[1u64].screen_share_url == .Some("vnc://Mac%20Studio._rfb._tcp.local")
+    assert groups[1u64].protocols_label.contains("SMB")
+    assert groups[1u64].protocols_label.contains("Screen Sharing")
+
+    // Time Capsule keeps AFP
+    assert groups[2u64].name == "Time Capsule"
+    assert groups[2u64].primary_scheme == "afp"
+    assert groups[2u64].mounted_path.is_none()
+
+    // Places volume coordination never duplicates network mounts and ignores local USB volumes
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_net_coord")?
+        defer { tmp.close_quiet() }
+        let s = open_app_state("", tmp.path(), 1_700_000_000_000_000_000i64, true)
+        s.places.volumes = [
+            MountedVolume { name: "USB Drive", path: "/Volumes/USB Drive", is_network: false, ejectable: true },
+            MountedVolume { name: "Media", path: "/Volumes/Media", is_network: true, ejectable: true },
+            MountedVolume { name: "Media", path: "/Volumes/Media/", is_network: true, ejectable: true },
+        ]
+        s.network.mounts = mounts
+        network_sync_mounts_from_places(mut s)
+        assert s.network.mounts.len() == 1u64
+        assert s.network.mounts[0u64].mount_path == "/Volumes/Media"
+        assert s.network.mounts[0u64].remote_url == "smb://synology-nas.local/Media"
+    }
+}
+
+test "network discovery lifecycle active only while finder://network is visible" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_net_life")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let s = open_app_state("", home, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Not on Network initially
+        assert !network_any_pane_open(s)
+
+        // Open finder://network
+        update(mut s, .OpenLocation(finder_network_uri()), mut cmds)
+        assert active_pane_path(s) == "finder://network"
+        assert finder_location_title(s, finder_network_uri()) == "Network"
+        assert current_toolbar_title(s) == "Network"
+        assert network_any_pane_open(s)
+
+        // Switching to a non-folder tab stops discovery
+        update(mut s, .SelectTab(.Installed), mut cmds)
+        assert !network_any_pane_open(s)
+
+        // Returning to Folder resumes discovery
+        update(mut s, .SelectTab(.Folder), mut cmds)
+        assert network_any_pane_open(s)
+
+        // Navigating away stops discovery immediately
+        update(mut s, .OpenLocation(home), mut cmds)
+        assert !network_any_pane_open(s)
+    }
+}
+
+test "connect to server recent & favorite servers persist in sqlite and handle mount outcomes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_net_persist")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let db = cp.core.join_path(root, "cp2test-net.db")
+        let fake_mount = cp.core.join_path(root, "cp2test-share")
+        std.sys.Fs.make_dir_all(fake_mount)?
+        std.sys.write_text(cp.core.join_path(fake_mount, "cp2test-readme.txt"), "hello")?
+
+        let s = open_app_state(db, root, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Open dialog, enter invalid URL -> clear error, no connect queued
+        update(mut s, .Network(.OpenConnectDialog), mut cmds)
+        assert s.network.connect_open
+        update(mut s, .Network(.SetConnectInput("http://bad-scheme")), mut cmds)
+        update(mut s, .Network(.SubmitConnect), mut cmds)
+        assert !s.network.connect_error.is_empty()
+        assert !s.network.connecting
+        assert s.settings.recent_servers.is_empty()
+
+        // Enter URL with accidental password -> password stripped before storing & connecting
+        update(mut s, .Network(.SetConnectInput("smb://dev:secret123@nas.local/Projects")), mut cmds)
+        update(mut s, .Network(.AddCurrentToFavorites), mut cmds)
+        assert s.settings.favorite_servers.len() == 1u64
+        assert s.settings.favorite_servers[0u64] == "smb://dev@nas.local/Projects"
+        assert !s.settings.favorite_servers[0u64].contains("secret123")
+
+        update(mut s, .Network(.SubmitConnect), mut cmds)
+        assert s.network.connecting
+        assert s.network.pending_connect_url == .Some("smb://dev@nas.local/Projects")
+        assert s.settings.recent_servers.len() == 1u64
+        assert s.settings.recent_servers[0u64] == "smb://dev@nas.local/Projects"
+
+        // Mount cancel clears connecting cleanly without error
+        network_handle_mount_result(mut s, "smb://dev@nas.local/Projects", .Canceled)
+        assert !s.network.connecting
+        assert s.network.connect_error.is_empty()
+        assert s.network.connect_open
+
+        // Mount failure surfaces clear error & toast
+        network_handle_mount_result(mut s, "smb://dev@nas.local/Projects", .Failed("Connection refused."))
+        assert !s.network.connecting
+        assert s.network.connect_error == "Connection refused."
+        assert s.status_toast == "Connection refused."
+
+        // Mount success closes dialog and navigates active pane to mount point
+        network_handle_mount_result(mut s, "smb://dev@nas.local/Projects", .Connected(fake_mount.clone()))
+        assert !s.network.connect_open
+        assert !s.network.connecting
+        assert active_pane_path(s) == fake_mount
+
+        // Add second favorite, remove first favorite, verify persistence across SQLite reopen
+        update(mut s, .Network(.OpenConnectDialog), mut cmds)
+        update(mut s, .Network(.SetConnectInput("afp://capsule.local/Backups")), mut cmds)
+        update(mut s, .Network(.AddCurrentToFavorites), mut cmds)
+        assert s.settings.favorite_servers.len() == 2u64
+        update(mut s, .Network(.SelectFavoriteServer(0u64)), mut cmds)
+        update(mut s, .Network(.RemoveSelectedFavorite), mut cmds)
+        assert s.settings.favorite_servers.len() == 1u64
+        assert s.settings.favorite_servers[0u64] == "afp://capsule.local/Backups"
+
+        // Reopen profile from SQLite
+        let s2 = open_app_state(db, root, 1_700_000_000_000_000_000i64, true)
+        assert s2.settings.recent_servers == ["smb://dev@nas.local/Projects"]
+        assert s2.settings.favorite_servers == ["afp://capsule.local/Backups"]
+
+        // Clear recent servers persists
+        update(mut s2, .Network(.ClearRecentServers), mut cmds)
+        let s3 = open_app_state(db, root, 1_700_000_000_000_000_000i64, true)
+        assert s3.settings.recent_servers.is_empty()
+    }
+}
+
+test "network eject transitions and activating mounted vs unmounted servers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_net_eject")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let share = cp.core.join_path(root, "cp2test-mounted-share")
+        std.sys.Fs.make_dir_all(share)?
+        std.sys.write_text(cp.core.join_path(share, "cp2test-file.txt"), "data")?
+
+        let s = open_app_state("", root, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(finder_network_uri()), mut cmds)
+
+        s.network.mounts = [
+            NetworkMount {
+                name: "Studio Media",
+                mount_path: share.clone(),
+                remote_url: "smb://studio-nas.local/Studio%20Media",
+                fs_type: "smbfs",
+                host: "studio-nas.local",
+                ejectable: true,
+            },
+        ]
+        s.network.services = [
+            NetworkService {
+                name: "Studio NAS",
+                service_type: "_smb._tcp",
+                domain: "local.",
+                scheme: "smb",
+                connect_url: "smb://Studio%20NAS._smb._tcp.local",
+            },
+            NetworkService {
+                name: "Mac Mini",
+                service_type: "_smb._tcp",
+                domain: "local.",
+                scheme: "smb",
+                connect_url: "smb://Mac%20Mini._smb._tcp.local",
+            },
+        ]
+
+        // Eject queues cleanly without duplicates
+        update(mut s, .Network(.EjectMount(share.clone())), mut cmds)
+        update(mut s, .Network(.EjectMount(share.clone())), mut cmds)
+        assert s.places.pending_eject_paths.len() == 1u64
+        assert s.places.pending_eject_paths[0u64] == share
+
+        // Activating an unmounted discovered server queues native NetFS connect
+        update(mut s, .Network(.ActivateHost("Mac Mini")), mut cmds)
+        assert s.network.connecting
+        assert s.network.pending_connect_url == .Some("smb://Mac%20Mini._smb._tcp.local")
+
+        // Activating an already-mounted server navigates directly to its mount point
+        s.network.connecting = false
+        s.network.pending_connect_url = .None
+        update(mut s, .Network(.ActivateHost("Studio NAS")), mut cmds)
+        assert active_pane_path(s) == share
+        assert !s.network.connecting
+    }
+}
+
+test "real keyboard routing: Cmd+K opens Connect to Server, Cmd+F focuses Search, and views render in light and dark" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_net_keys")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let s = open_app_state("", root, 1_700_000_000_000_000_000i64, true)
+        let sess = ui.Session.open<AppMsg>(2048u64, 1360.0, 860.0)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        // Initial render so key bindings attach
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+
+        // Cmd+K -> Connect to Server (NOT Global Search!)
+        let _ = sess.scene.input_with(
+            mut s,
+            .Key { key: .Char { ch: 107u32 }, mods: ui.Mods { cmd: true } },
+            draw_app,
+            net_test_on,
+        )
+        assert s.network.connect_open
+        assert !s.search_open
+
+        // Seed recent & favorite servers and render Connect to Server dialog in Dark & Light
+        s.settings.favorite_servers = ["smb://nas.local/Media"]
+        s.settings.recent_servers = ["smb://nas.local/Media", "vnc://studio.local"]
+        net_test_render_both_themes(mut s)
+
+        // Escape closes Connect to Server
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(
+            mut s,
+            .Key { key: .Escape, mods: ui.Mods {} },
+            draw_app,
+            net_test_on,
+        )
+        assert !s.network.connect_open
+
+        // Cmd+F -> FocusToolbarSearch (NOT Connect to Server!)
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(
+            mut s,
+            .Key { key: .Char { ch: 102u32 }, mods: ui.Mods { cmd: true } },
+            draw_app,
+            net_test_on,
+        )
+        assert s.pending_focus_search
+        assert !s.network.connect_open
+
+        // Shift+Cmd+K navigates to finder://network and renders cleanly in both Dark & Light
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(
+            mut s,
+            .Key { key: .Char { ch: 107u32 }, mods: ui.Mods { cmd: true, shift: true } },
+            draw_app,
+            net_test_on,
+        )
+        assert active_pane_path(s) == "finder://network"
+        s.network.services = [
+            NetworkService {
+                name: "Synology NAS",
+                service_type: "_smb._tcp",
+                domain: "local.",
+                scheme: "smb",
+                connect_url: "smb://Synology%20NAS._smb._tcp.local",
+            },
+        ]
+        s.network.mounts = [
+            NetworkMount {
+                name: "Studio Media",
+                mount_path: root,
+                remote_url: "smb://synology-nas.local/Studio%20Media",
+                fs_type: "smbfs",
+                host: "synology-nas.local",
+                ejectable: true,
+            },
+        ]
+        net_test_render_both_themes(mut s)
+    }
+}

@@ -1,0 +1,799 @@
+namespace crimsonpath
+
+pub const GLASS_EVT_NONE: i32 = 0
+pub const GLASS_EVT_APPEARANCE_CHANGED: i32 = 1
+pub const GLASS_EVT_WINDOW_ACTIVE: i32 = 2
+pub const GLASS_EVT_TOGGLE_SIDEBAR: i32 = 10
+pub const GLASS_EVT_NAV_BACK: i32 = 11
+pub const GLASS_EVT_NAV_FWD: i32 = 12
+pub const GLASS_EVT_SET_VIEW_MODE: i32 = 13
+pub const GLASS_EVT_TOGGLE_SORT_ASC: i32 = 14
+pub const GLASS_EVT_SET_SORT_KEY: i32 = 15
+pub const GLASS_EVT_TOGGLE_LAYOUT_POPOVER: i32 = 16
+pub const GLASS_EVT_TIDY_DOWNLOADS: i32 = 17
+pub const GLASS_EVT_FILTER_TEXT: i32 = 18
+pub const GLASS_EVT_GLOBAL_SEARCH: i32 = 19
+pub const GLASS_EVT_TOGGLE_TAG: i32 = 20
+pub const GLASS_EVT_NEW_FOLDER: i32 = 21
+pub const GLASS_EVT_NEW_WORKSPACE: i32 = 22
+pub const GLASS_EVT_TOGGLE_INSPECTOR: i32 = 23
+pub const GLASS_EVT_TOGGLE_HIDDEN: i32 = 25
+pub const GLASS_EVT_TOGGLE_THEME: i32 = 26
+pub const GLASS_EVT_OPEN_SETTINGS: i32 = 27
+pub const GLASS_EVT_OPEN_TERMINAL: i32 = 28
+pub const GLASS_EVT_OPEN_EDITOR: i32 = 29
+pub const GLASS_EVT_SEARCH_SUBMIT: i32 = 30
+pub const GLASS_EVT_SEARCH_CLEAR: i32 = 31
+pub const GLASS_EVT_OPEN_TAGS_POPOVER: i32 = 32
+pub const GLASS_EVT_TOGGLE_DL_SPACE: i32 = 33
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct GlassBridgeEvent {
+    pub kind: i32 = 0
+    pub arg1: i32 = 0
+    pub arg2: i32 = 0
+    pub cg_wid: i32 = 0
+}
+
+extern service CpGlass {
+    fn init() -> i32 = "cp_glass_init"
+    fn system_is_dark() -> i32 = "cp_glass_system_is_dark"
+    fn set_appearance_mode(mode: i32) -> i32 = "cp_glass_set_appearance_mode"
+    fn poll_event(mut out: GlassBridgeEvent) -> i32 = "cp_glass_poll_event"
+    fn take_filter_text(mut out_buf: [u8]) -> i32 = "cp_glass_take_filter_text"
+    fn palette(
+        dark: i32,
+        mut out_rgb: [u32],
+        mut out_alpha: [f32],
+        mut out_flags: i32,
+    ) -> i32 = "cp_glass_palette"
+    fn sync_window(
+        cg_wid: i32,
+        dark: i32,
+        sidebar_w: f32,
+        sidebar_hidden: i32,
+        is_folder: i32,
+        is_downloads: i32,
+        dl_space_open: i32,
+        can_back: i32,
+        can_fwd: i32,
+        view_mode: i32,
+        sort_key: i32,
+        sort_asc: i32,
+        layout_popover_open: i32,
+        has_selection: i32,
+        modal_open: i32,
+        title: [u8],
+        filter: [u8],
+        selected: [u8],
+        tags: [u8],
+    ) -> i32 = "cp_glass_sync_window"
+    fn focus_search(cg_wid: i32) -> i32 = "cp_glass_focus_search"
+    fn show_sidebar_menu(cg_wid: i32, x: f32, y: f32) -> i32 = "cp_glass_show_sidebar_menu"
+    fn window_is_active(cg_wid: i32) -> i32 = "cp_glass_window_is_active"
+    fn customize_toolbar(cg_wid: i32) -> i32 = "cp_glass_customize_toolbar"
+    fn set_dev_tooltips(cg_wid: i32, term: [u8], editor: [u8]) -> i32 = "cp_glass_set_dev_tooltips"
+    fn set_tag_defs(cg_wid: i32, spec: [u8]) -> i32 = "cp_glass_set_tag_defs"
+    fn take_tag_name(mut out_buf: [u8]) -> i32 = "cp_glass_take_tag_name"
+    fn show_tags_popover(cg_wid: i32) -> i32 = "cp_glass_show_tags_popover"
+    fn capture_tags_popover_png(cg_wid: i32, out_path: [u8]) -> i32 = "cp_glass_capture_tags_popover_png"
+}
+
+@derive(Copy, Eq, Show)
+pub enum StorageLevel {
+    Normal
+    Low
+    Critical
+}
+
+pub struct SidebarStorageMetrics {
+    pub total_bytes: u64 = 0u64
+    pub free_bytes: u64 = 0u64
+    pub used_bytes: u64 = 0u64
+    pub used_frac: f32 = 0.0
+    pub level: StorageLevel = .Normal
+    pub subtitle: str = "Macintosh HD"
+}
+
+pub fn compute_sidebar_storage(total_in: u64, free_in: u64) -> SidebarStorageMetrics {
+    if total_in == 0u64 {
+        let sub = if free_in > 0u64 {
+            "${cp.core.format_bytes(free_in)} free"
+        } else {
+            "Macintosh HD"
+        }
+        return SidebarStorageMetrics {
+            total_bytes: 0u64,
+            free_bytes: free_in,
+            used_bytes: 0u64,
+            used_frac: 0.0,
+            level: .Normal,
+            subtitle: sub,
+        }
+    }
+    let free = std.num.min(total_in, free_in)
+    let used = total_in - free
+    let used_frac = std.num.clamp(used.to_f32() / total_in.to_f32(), 0.0, 1.0)
+    let free_frac = free.to_f32() / total_in.to_f32()
+    let ten_gb: u64 = 10_000_000_000u64
+    let twenty_five_gb: u64 = 25_000_000_000u64
+    let level: StorageLevel = if free_frac < 0.08 || free < ten_gb {
+        .Critical
+    } else if free_frac < 0.15 || free < twenty_five_gb {
+        .Low
+    } else {
+        .Normal
+    }
+    let sub = "${cp.core.format_bytes(free)} free of ${cp.core.format_bytes(total_in)}"
+    SidebarStorageMetrics {
+        total_bytes: total_in,
+        free_bytes: free,
+        used_bytes: used,
+        used_frac,
+        level,
+        subtitle: sub,
+    }
+}
+
+pub fn is_active_window_focused(s: AppState) -> bool {
+    if !s.win_mgr.initialized {
+        return true
+    }
+    if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) {
+        return s.win_mgr.windows[wi].focused
+    }
+    true
+}
+
+pub fn sync_golden_gate_theme_live(mut s: AppState) needs { CpGlass } {
+    let rgb = Vec.with_capacity<u32>(22u64)
+    let alpha = Vec.with_capacity<f32>(22u64)
+    for _ in 0u64..22u64 {
+        rgb.push(0u32)
+        alpha.push(1.0)
+    }
+    let dark_i: i32 = if s.theme.dark { 1 } else { 0 }
+    let flags: i32 = 0
+    let n = CpGlass.palette(dark_i, mut rgb.view_of_mut(), mut alpha.view_of_mut(), mut flags)
+    if n >= 15 {
+        let rt = (flags & 1) != 0
+        let hc = (flags & 2) != 0
+        s.theme = Theme.from_golden_gate_full(s.theme.dark, rgb.view_of(), alpha.view_of(), rt, hc)
+    }
+}
+
+pub fn view_mode_to_i32(mode: cp.core.ViewMode) -> i32 {
+    match mode {
+        .Grid => 0
+        .List => 1
+        .GroupByKind => 2
+        .GroupByDate => 3
+    }
+}
+
+pub fn view_mode_from_i32(raw: i32) -> cp.core.ViewMode {
+    if raw == 1 { .List }
+    else if raw == 2 { .GroupByKind }
+    else if raw == 3 { .GroupByDate }
+    else { .Grid }
+}
+
+pub fn sort_key_to_i32(key: cp.core.SortKey) -> i32 {
+    match key {
+        .Name => 0
+        .Kind => 1
+        .DateModified => 2
+        .DateAdded => 3
+        .Size => 4
+        _ => 0
+    }
+}
+
+pub fn sort_key_from_i32(raw: i32) -> cp.core.SortKey {
+    if raw == 1 { .Kind }
+    else if raw == 2 { .DateModified }
+    else if raw == 3 { .DateAdded }
+    else if raw == 4 { .Size }
+    else { .Name }
+}
+
+priv fn tag_name_from_index(idx: i32) -> Option<str> {
+    let tags = finder_color_tags()
+    if idx >= 0 && idx.to_u64() < tags.len() {
+        let (name, _hex) = tags[idx.to_u64()]
+        return .Some(name.clone())
+    }
+    .None
+}
+
+priv fn is_downloads_path(s: AppState, path: str) -> bool {
+    path == s.settings.downloads_dir
+        || path == cp.core.join_path(s.home_dir, "Downloads")
+        || cp.core.path_basename(path) == "Downloads"
+}
+
+priv fn selected_tags_csv(s: AppState) -> str {
+    let .Some(pane) = active_pane_view(s) else { return "" }
+    if pane.selected_paths.is_empty() { return "" }
+    let applied = tags_applied_on_targets(s, pane.selected_paths)
+    let all_on: Vec<str> = []
+    for (nm, every) in applied {
+        if every { all_on.push(nm.clone()) }
+    }
+    std.text.join(all_on, ",")
+}
+
+pub fn sync_glass_for_window(mut s: AppState) needs { CpGlass } {
+    let sb_w = clamp_sidebar_w(s.sidebar_w) + SPLITTER_W
+    let sb_hidden: i32 = if s.settings.sidebar_hidden { 1 } else { 0 }
+    let dark_i: i32 = if s.theme.dark { 1 } else { 0 }
+    let is_folder: i32 = if s.active_tab == .Folder { 1 } else { 0 }
+
+    let can_back: i32 = 0
+    let can_fwd: i32 = 0
+    let view_mode: i32 = 0
+    let sort_key: i32 = 0
+    let sort_asc: i32 = 1
+    let is_dl: i32 = 0
+    let has_sel: i32 = 0
+    let filter_txt = ""
+    let sel_joined = ""
+
+    if active_pane_view(s) is .Some(p) {
+        can_back = if s.active_tab == .MarkdownDoc || !p.history_back.is_empty() { 1 } else { 0 }
+        can_fwd = if !p.history_fwd.is_empty() { 1 } else { 0 }
+        view_mode = view_mode_to_i32(p.view_mode)
+        sort_key = sort_key_to_i32(p.sort_key)
+        sort_asc = if p.sort_asc { 1 } else { 0 }
+        is_dl = if is_downloads_path(s, p.path) { 1 } else { 0 }
+        has_sel = if !p.selected_paths.is_empty() { 1 } else { 0 }
+        filter_txt = if s.search_open { s.search_query.clone() } else { p.filter_text.clone() }
+        sel_joined = std.text.join(p.selected_paths.clone(), "\n")
+    } else if s.active_tab == .MarkdownDoc {
+        can_back = 1
+    }
+
+    let cg_wid = if s.win_mgr.initialized {
+        if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) {
+            let wcg = s.win_mgr.windows[wi].cg_wid
+            if wcg > 0 { wcg } else { s.mac_cg_wid }
+        } else {
+            s.mac_cg_wid
+        }
+    } else {
+        s.mac_cg_wid
+    }
+
+    if s.win_mgr.initialized && cg_wid > 0 {
+        let live_active = CpGlass.window_is_active(cg_wid) != 0
+        if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) {
+            if s.win_mgr.windows[wi].focused != live_active {
+                s.win_mgr.windows[wi].focused = live_active
+                if !s.win_mgr.dirty_windows.contains(s.win_mgr.active_win) {
+                    s.win_mgr.dirty_windows.push(s.win_mgr.active_win)
+                }
+            }
+        }
+    }
+
+    let title_b = std.bytes.of_str(current_toolbar_title(s))
+    let filter_b = std.bytes.of_str(filter_txt)
+    let sel_b = std.bytes.of_str(sel_joined)
+    let tags_b = std.bytes.of_str(selected_tags_csv(s))
+    let pop_open: i32 = if s.layout_popover_open { 1 } else { 0 }
+    let modal_i: i32 = if any_modal_open(s) { 1 } else { 0 }
+    let dl_space_i: i32 = if s.dl_space_panel_open { 1 } else { 0 }
+    let _ = CpGlass.set_appearance_mode(settings_appearance_mode_to_i32(settings_effective_appearance_mode(s)))
+
+    let _ = CpGlass.sync_window(
+        cg_wid,
+        dark_i,
+        sb_w,
+        sb_hidden,
+        is_folder,
+        is_dl,
+        dl_space_i,
+        can_back,
+        can_fwd,
+        view_mode,
+        sort_key,
+        sort_asc,
+        pop_open,
+        has_sel,
+        modal_i,
+        title_b.view_of(),
+        filter_b.view_of(),
+        sel_b.view_of(),
+        tags_b.view_of(),
+    )
+
+    let term_b = std.bytes.of_str(devtools_terminal_label(s))
+    let ed_b = std.bytes.of_str(devtools_editor_label(s))
+    let _ = CpGlass.set_dev_tooltips(cg_wid, term_b.view_of(), ed_b.view_of())
+    tags_sync_toolbar(mut s, cg_wid)
+
+    if s.pending_focus_search {
+        s.pending_focus_search = false
+        let _ = CpGlass.focus_search(cg_wid)
+    }
+    if s.pending_customize_toolbar {
+        s.pending_customize_toolbar = false
+        let _ = CpGlass.customize_toolbar(cg_wid)
+    }
+    if std.mem.take(mut s.pending_sidebar_empty_menu) is .Some((mx, my)) {
+        let _ = CpGlass.show_sidebar_menu(cg_wid, mx, my)
+    }
+}
+
+/// Applies one pure (non-text-buffer) toolbar bridge event to the target window.
+/// Returns `true` if all windows should be invalidated.
+pub fn glass_apply_simple_event(
+    mut state: AppState,
+    ev: GlassBridgeEvent,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    ensure_win_mgr_init(mut state)
+    let target_wid = find_window_by_cg_wid(state, ev.cg_wid) ?? state.win_mgr.focused_win
+    if find_window_idx(state, target_wid).is_some() {
+        activate_window_into_state(mut state, target_wid)
+    }
+    let cmds = ui.Cmds.new<AppMsg>()
+    let need_all = false
+
+    if ev.kind == GLASS_EVT_WINDOW_ACTIVE {
+        if find_window_idx(state, target_wid) is .Some(wi) {
+            let act = ev.arg1 != 0
+            state.win_mgr.windows[wi].focused = act
+            if act {
+                state.win_mgr.focused_win = target_wid
+                if state.active_tab == .Folder {
+                    for pi in 0u64..state.panes.len() {
+                        if (state.panes[pi].entries_evicted || !state.panes[pi].macos_meta_done) && !state.panes[pi].path.is_empty() {
+                            sync_pane(mut state, pi)
+                        }
+                    }
+                }
+            }
+        }
+    } else if ev.kind == GLASS_EVT_TOGGLE_SIDEBAR {
+        update(mut state, .ToggleSidebar, mut cmds)
+        need_all = true
+    } else if ev.kind == GLASS_EVT_NAV_BACK {
+        update(mut state, .NavigateBack, mut cmds)
+    } else if ev.kind == GLASS_EVT_NAV_FWD {
+        update(mut state, .NavigateFwd, mut cmds)
+    } else if ev.kind == GLASS_EVT_SET_VIEW_MODE {
+        let mode = view_mode_from_i32(ev.arg1)
+        update(mut state, .SetPaneViewMode { pane: state.active_pane_idx, mode }, mut cmds)
+    } else if ev.kind == GLASS_EVT_TOGGLE_SORT_ASC {
+        update(mut state, .TogglePaneSortAsc(state.active_pane_idx), mut cmds)
+    } else if ev.kind == GLASS_EVT_SET_SORT_KEY {
+        let key = sort_key_from_i32(ev.arg1)
+        update(mut state, .SetPaneSort { pane: state.active_pane_idx, key }, mut cmds)
+    } else if ev.kind == GLASS_EVT_TOGGLE_LAYOUT_POPOVER {
+        update(mut state, .ToggleLayoutPopover, mut cmds)
+    } else if ev.kind == GLASS_EVT_TIDY_DOWNLOADS {
+        update(mut state, .OpenTidyDownloads, mut cmds)
+    } else if ev.kind == GLASS_EVT_SEARCH_CLEAR {
+        update(mut state, .Search(.ExitSearch), mut cmds)
+    } else if ev.kind == GLASS_EVT_GLOBAL_SEARCH {
+        update(mut state, .OpenGlobalSearch, mut cmds)
+    } else if ev.kind == GLASS_EVT_OPEN_TAGS_POPOVER {
+        update(mut state, .Tag(.ToolbarOpenPopover), mut cmds)
+    } else if ev.kind == GLASS_EVT_TOGGLE_DL_SPACE {
+        update(mut state, .Pages(.ToggleDownloadsSpacePanel), mut cmds)
+    } else if ev.kind == GLASS_EVT_NEW_FOLDER {
+        update(mut state, .OpenNewFolderModal, mut cmds)
+    } else if ev.kind == GLASS_EVT_NEW_WORKSPACE {
+        update(mut state, .OpenNewWorkspaceModal, mut cmds)
+    } else if ev.kind == GLASS_EVT_TOGGLE_INSPECTOR {
+        update(mut state, .ToggleInspector, mut cmds)
+    } else if ev.kind == GLASS_EVT_TOGGLE_HIDDEN {
+        update(mut state, .ToggleShowHidden, mut cmds)
+        need_all = true
+    } else if ev.kind == GLASS_EVT_TOGGLE_THEME {
+        update(mut state, .ToggleTheme, mut cmds)
+        need_all = true
+    } else if ev.kind == GLASS_EVT_OPEN_SETTINGS {
+        update(mut state, .OpenSettings, mut cmds)
+    } else if ev.kind == GLASS_EVT_OPEN_TERMINAL {
+        update(mut state, .Devtools(.OpenInTerminal(.None)), mut cmds)
+    } else if ev.kind == GLASS_EVT_OPEN_EDITOR {
+        update(mut state, .Devtools(.OpenInEditor(.None)), mut cmds)
+    }
+    need_all
+}
+
+pub fn drain_glass_bridge_events(
+    mut state: AppState,
+    mut r: ui.app.Runner<WinId, AppMsg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, CpGlass } {
+    ensure_win_mgr_init(mut state)
+    let ev = GlassBridgeEvent {}
+    let handled_wids: Vec<WinId> = []
+    let need_all = false
+
+    while CpGlass.poll_event(mut ev) != 0 {
+        let target_wid = find_window_by_cg_wid(state, ev.cg_wid) ?? state.win_mgr.focused_win
+        if find_window_idx(state, target_wid).is_some() {
+            activate_window_into_state(mut state, target_wid)
+        }
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        if ev.kind == GLASS_EVT_APPEARANCE_CHANGED {
+            settings_sync_system_appearance_live(mut state)
+            need_all = true
+        } else if ev.kind == GLASS_EVT_FILTER_TEXT {
+            let fbuf = std.Vec.zeroed_u8(1024u64)
+            let flen = CpGlass.take_filter_text(mut fbuf.view_of_mut())
+            if flen >= 0 {
+                let text = if flen > 0 {
+                    std.text.from_utf8_lossy(fbuf.view_of()[..flen.to_u64()])
+                } else {
+                    ""
+                }
+                state.search.draft_query = text.clone()
+                if text.is_empty() && state.search_open {
+                    update(mut state, .Search(.ExitSearch), mut cmds)
+                }
+            }
+        } else if ev.kind == GLASS_EVT_SEARCH_SUBMIT {
+            let fbuf = std.Vec.zeroed_u8(1024u64)
+            let flen = CpGlass.take_filter_text(mut fbuf.view_of_mut())
+            if flen > 0 {
+                let text = std.text.from_utf8_lossy(fbuf.view_of()[..flen.to_u64()])
+                let mode = if ev.arg1 == 1 { SearchMatchMode.Contents } else { SearchMatchMode.Name }
+                update(mut state, .Search(.SubmitToolbarSearch { query: text, mode }), mut cmds)
+            }
+        } else if ev.kind == GLASS_EVT_TOGGLE_TAG {
+            let tbuf = std.Vec.zeroed_u8(256u64)
+            let tlen = CpGlass.take_tag_name(mut tbuf.view_of_mut())
+            if tlen > 0 {
+                let tag_name = std.text.from_utf8_lossy(tbuf.view_of()[..tlen.to_u64()]).trim()
+                if !tag_name.is_empty() {
+                    update(mut state, .Tag(.ToolbarPickTag(tag_name)), mut cmds)
+                }
+            }
+        } else {
+            if glass_apply_simple_event(mut state, ev) {
+                need_all = true
+            }
+        }
+
+        let after_wid = state.win_mgr.active_win
+        if !handled_wids.contains(after_wid) {
+            handled_wids.push(after_wid)
+        }
+    }
+
+    if need_all || state.win_mgr.dirty_all_windows {
+        state.win_mgr.dirty_all_windows = false
+        state.win_mgr.dirty_windows.clear()
+        r.invalidate_all()
+    } else {
+        for wid in handled_wids {
+            r.invalidate(wid)
+        }
+        let extras = std.mem.take(mut state.win_mgr.dirty_windows)
+        for wid in extras {
+            r.invalidate(wid)
+        }
+    }
+}
+
+// ---------- Native Liquid Glass Sidebar & Toolbar Slot Rendering ----------
+
+priv fn glass_sidebar_section_header(
+    mut v: ui.View<AppMsg>,
+    s: AppState,
+    title: str,
+    addable: bool,
+    focused: bool,
+) -> bool {
+    let th = s.theme
+    let closed = s.settings.collapsed_sections.contains(title)
+    let ink = appearance_sidebar_header_ink(th, focused)
+    let header = v.style(ui.Style { radius: 6.0 })
+    let pad = ui.Insets { left: 8.0, right: 4.0, top: 9.0, bottom: 3.0, specified: true }
+    v.row(title, ui.Box { style: header, h: ui.Sizing.fixed(28.0), align: .Center, gap: 4.0, pad }) { mut v =>
+        v.on_click(.ToggleSection(title.clone()))
+        chrome_text_cap(mut v, "label", title, ui.Sizing.fill(), ink, 11.5, ui.FACE_SEMIBOLD)
+        if addable {
+            let add_st = v.style(ui.Style {
+                opacity: 0.0,
+                hover_opacity: .Some(1.0),
+                inherit_hover: true,
+                hover_bg: .Some(appearance_sidebar_hover_bg(th, false, focused)),
+                corners: .Circle,
+            })
+            v.row("add", ui.Box { style: add_st, w: ui.Sizing.fixed(20.0), h: ui.Sizing.fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.OpenNewWorkspaceModal)
+                icon_view_weighted(mut v, "plus", .Plus, 15.0, 12.5, ui.FACE_SEMIBOLD, ink)
+            }
+        }
+        let reveal = v.style(ui.Style { opacity: if closed { 1.0 } else { 0.80 }, hover_opacity: .Some(1.0), inherit_hover: true })
+        v.row("chevron", ui.Box { style: reveal, w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+            icon_view_weighted(mut v, "glyph", if closed { .ChevronRight } else { .ChevronDown }, 13.0, 11.0, ui.FACE_SEMIBOLD, ink)
+        }
+    }
+    !closed
+}
+
+priv fn glass_sidebar_row(
+    mut v: ui.View<AppMsg>,
+    th: Theme,
+    key: str,
+    label: str,
+    icon: Option<IconKind>,
+    tint: ui.Color,
+    dot: ui.Color,
+    badge: Option<u64>,
+    selected: bool,
+    focused: bool,
+    path: str,
+    ringed: bool,
+    cloud_ring: Option<ui.ImageId>,
+    move msg: AppMsg,
+) {
+    let sel_bg = appearance_sidebar_selection_bg(th, focused)
+    let hov_bg = appearance_sidebar_hover_bg(th, selected, focused)
+    let ink = appearance_sidebar_row_ink(th, selected, focused)
+    let icon_col = appearance_sidebar_icon_ink(th, tint, focused)
+    let dot_col = dot
+    let border_col = if ringed {
+        th.accent
+    } else if selected && th.increase_contrast && focused {
+        th.accent.with_alpha(0.85)
+    } else {
+        ui.Color.clear()
+    }
+    let border_w: f32 = if ringed { 2.0 } else if selected && th.increase_contrast && focused { 1.0 } else { 0.0 }
+
+    let style = v.style(ui.Style {
+        bg: if selected { .Some(sel_bg) } else { .Some(ui.Color.clear()) },
+        hover_bg: .Some(hov_bg),
+        corners: .Squircle,
+        radius: 8.0,
+        border: .Some(border_col),
+        border_w,
+    })
+    v.row(key, ui.Box { style, h: ui.Sizing.fixed(28.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        if icon is .Some(glyph) {
+            let wt = if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+            icon_view_weighted(mut v, "icon", glyph, 18.0, 15.0, wt, icon_col)
+        } else {
+            v.row("dot_slot", ui.Box { w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                if dot_col.a <= 0.01 {
+                    tags_draw_dot(mut v, th, "dot", TAG_COLOR_NONE, 10.5, selected && focused, false)
+                } else {
+                    let mark = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle })
+                    v.rect("dot", ui.Box { style: mark, w: ui.Sizing.fixed(10.5), h: ui.Sizing.fixed(10.5) })
+                }
+            }
+        }
+        let label_wt = if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+        chrome_text_cap(mut v, "label", label, ui.Sizing.fill(), ink, 13.0, label_wt)
+        if cloud_ring is .Some(rimg) && rimg != ui.ImageId.none() {
+            let rst = v.style(ui.Style {})
+            v.image_styled("cloud_agg_ring", ui.Size { w: 14.0, h: 14.0 }, rimg, rst)
+        }
+        if badge is .Some(n) {
+            let pill_bg = if selected {
+                if th.dark { ui.Color.from_rgb(0xffffffu32, 0.14) } else { ui.Color.from_rgb(0x000000u32, 0.09) }
+            } else {
+                if th.dark { ui.Color.from_rgb(0xffffffu32, 0.08) } else { ui.Color.from_rgb(0x000000u32, 0.06) }
+            }
+            let pill_ink = if selected && focused { th.text } else { th.text_secondary }
+            let pill = v.style(ui.Style { bg: .Some(pill_bg), corners: .Capsule })
+            let cnt_st = v.style(ui.Style { color: .Some(pill_ink), text_trim: ui.TextTrim.Cap, font: ui.Font.sized(10.5, ui.FACE_MEDIUM) })
+            v.row("count_pill", ui.Box { style: pill, w: ui.Sizing.hug(), h: ui.Sizing.fixed(17.0), align: .Center, justify: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                v.text("count", "${n}", cnt_st)
+            }
+        }
+    }
+    if !path.is_empty() { sidebar_input(mut v, path) }
+}
+
+priv fn sidebar_cloud_ring(s: AppState, key: str) -> Option<ui.ImageId> {
+    if key != "icloud" || s.cloud.agg_active_transfers == 0u32 { return .None }
+    let bucket = std.num.min(100u32, ((s.cloud.agg_progress_pct + 5u32) / 10u32) * 10u32)
+    let mode = if s.theme.dark { "d" } else { "l" }
+    s.image_ids.lookup("ring:${mode}:${bucket}")
+}
+
+priv fn glass_sidebar_place(
+    mut v: ui.View<AppMsg>,
+    s: AppState,
+    key: str,
+    label: str,
+    icon: IconKind,
+    tint: ui.Color,
+    path: str,
+    selected: bool,
+    focused: bool,
+    move msg: AppMsg,
+) {
+    let ringed = (s.ctx_menu_open && s.ctx_menu_sidebar && s.ctx_menu_path is .Some(p) && p == path)
+        || (s.ctx_switch_sidebar_path is .Some(sp) && sp == path)
+    glass_sidebar_row(mut v, s.theme, key, label, .Some(icon), tint, tint, .None, selected, focused, path, ringed, sidebar_cloud_ring(s, key), move msg)
+}
+
+/// Edge-to-edge native macOS 27 Liquid Glass sidebar.
+/// Transparent over the window's behind-window NSVisualEffectView(Sidebar) with zero inset card or gray frame.
+pub fn glass_draw_sidebar(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let focused = is_active_window_focused(s)
+    let sb_w = clamp_sidebar_w(s.sidebar_w)
+
+    // Completely transparent root so native behind-window sidebar glass shines edge-to-edge
+    // behind the traffic lights and down to the window corners.
+    let root_bg = v.style(ui.Style { bg: .Some(ui.Color.clear()), clip_children: true })
+    v.col("sidebar", ui.Box { style: root_bg, w: ui.Sizing.fill(), h: ui.Sizing.fill() }) { mut v =>
+        v.rect("traffic_light_clearance", ui.Box { h: ui.Sizing.fixed(40.0) })
+        let nav_pad = ui.Insets { left: 8.0, right: 8.0, top: 4.0, bottom: 6.0, specified: true }
+        v.scroll("navigation", ui.Box { h: ui.Sizing.fill(), gap: 1.5, pad: nav_pad }) { mut v =>
+            let path = active_pane_path(s)
+            if settings_sidebar_item_visible(s, "recents") {
+                glass_sidebar_row(mut v, th, "recents", "Recents", .Some(.Clock), th.accent, th.accent, .None, s.active_tab == .Folder && path == finder_recents_uri(), focused, "", false, .None, .OpenLocation(finder_recents_uri()))
+            }
+            if settings_sidebar_item_visible(s, "shared") {
+                glass_sidebar_row(mut v, th, "shared", "Shared", .Some(.Users), th.accent, th.accent, .None, s.active_tab == .Folder && path == finder_shared_uri(), focused, "", false, .None, .OpenLocation(finder_shared_uri()))
+            }
+
+            if !s.settings.favorites.is_empty() && glass_sidebar_section_header(mut v, s, "Favorites", false, focused) {
+                for i in 0u64..s.settings.favorites.len() {
+                    let favorite = s.settings.favorites[i]
+                    if !settings_sidebar_item_visible(s, "fav:${favorite}") { continue }
+                    let name = cp.core.path_basename(favorite)
+                    let icon: IconKind = match name {
+                        "Applications" => .AppIcon
+                        "Desktop" => .Desktop
+                        "Documents" => .FileText
+                        "Downloads" => .Download
+                        _ => .Folder
+                    }
+                    glass_sidebar_place(mut v, s, "favorite_${i}", name, icon, th.accent, favorite, s.active_tab == .Folder && path == favorite, focused, .OpenFavorite(favorite.clone()))
+                }
+            }
+            if glass_sidebar_section_header(mut v, s, "Locations", false, focused) {
+                let location_tint = appearance_sidebar_location_tint(th)
+                let icloud = icloud_drive_path(s.home_dir)
+                let on_icloud = s.active_tab == .Folder && (path == icloud || path == finder_icloud_uri())
+                if settings_sidebar_item_visible(s, "icloud") {
+                    glass_sidebar_place(mut v, s, "icloud", "iCloud Drive", .Cloud, location_tint, icloud, on_icloud, focused, .OpenLocation(icloud.clone()))
+                }
+                places_draw_sidebar_locations(s, focused, mut v)
+                if settings_sidebar_item_visible(s, "home") && !s.home_dir.is_empty() && s.home_dir != "/" {
+                    let home_user = cp.core.path_basename(s.home_dir)
+                    let home_lbl = if home_user.is_empty() { s.mac_info.hostname.clone() } else { home_user }
+                    glass_sidebar_place(mut v, s, "home", home_lbl, .Home, location_tint, s.home_dir, s.active_tab == .Folder && path == s.home_dir, focused, .OpenLocation(s.home_dir.clone()))
+                }
+                if settings_sidebar_item_visible(s, "disk") {
+                    glass_sidebar_place(mut v, s, "disk", "Macintosh HD", .HardDrive, location_tint, "/", s.active_tab == .Folder && path == "/", focused, .OpenLocation("/"))
+                }
+                if settings_sidebar_item_visible(s, "airdrop") {
+                    glass_sidebar_place(mut v, s, "airdrop", "AirDrop", .Radio, location_tint, "", s.active_tab == .Folder && path == finder_airdrop_uri(), focused, .OpenLocation(finder_airdrop_uri()))
+                }
+                if settings_sidebar_item_visible(s, "network") {
+                    glass_sidebar_place(mut v, s, "network", "Network", .Globe, location_tint, "", s.active_tab == .Folder && path == finder_network_uri(), focused, .OpenLocation(finder_network_uri()))
+                }
+                let trash_target = places_primary_trash_path(s)
+                let on_trash = s.active_tab == .Folder && places_is_trash_path(s, path)
+                if settings_sidebar_item_visible(s, "trash") {
+                    glass_sidebar_place(mut v, s, "trash", "Trash", .Trash2, location_tint, trash_target, on_trash, focused, .OpenLocation(finder_trash_uri()))
+                }
+            }
+            // Hide empty Workspaces heading so no unfinished empty section consumes space.
+            // Contextual "New Workspace…" lives in the sidebar right-click menu, toolbar More menu, and File menu (⌥⌘N).
+            if !s.workspaces.is_empty() && glass_sidebar_section_header(mut v, s, "Workspaces", true, focused) {
+                for ws in s.workspaces {
+                    let tab = AppTab.Workspace(ws.id)
+                    let uri = workspace_uri(ws.id)
+                    let ringed = (s.ctx_menu_open && s.ctx_menu_sidebar && s.ctx_menu_path is .Some(p) && p == uri)
+                        || (s.ctx_switch_sidebar_path is .Some(sp) && sp == uri)
+                    let dot = parse_hex_color(ws.color_hex, th.accent)
+                    glass_sidebar_row(mut v, th, "ws_${ws.id}", ws.name.clone(), .None, dot, dot, .None, s.active_tab == tab, focused, uri, ringed, .None, .SelectTab(tab))
+                }
+            }
+            if glass_sidebar_section_header(mut v, s, "Tools", false, focused) {
+                let tool_tint = appearance_sidebar_tool_tint(th)
+                if settings_sidebar_item_visible(s, "clean") {
+                    glass_sidebar_row(mut v, th, "clean", "Free Up Space", .Some(.Gauge), tool_tint, tool_tint, .None, s.active_tab == .FreeUpSpace, focused, "", false, .None, .SelectTab(.FreeUpSpace))
+                }
+                if settings_sidebar_item_visible(s, "packages") {
+                    glass_sidebar_row(mut v, th, "packages", "Installed", .Some(.Package), tool_tint, tool_tint, if s.pkg_scanned { .Some(s.pkg_list.len()) } else { .None }, s.active_tab == .Installed, focused, "", false, .None, .SelectTab(.Installed))
+                }
+                if settings_sidebar_item_visible(s, "agents") {
+                    glass_sidebar_row(mut v, th, "agents", "AI Agents", .Some(.Bot), tool_tint, tool_tint, .None, s.active_tab == .AiAgents, focused, "", false, .None, .SelectTab(.AiAgents))
+                }
+                glass_sidebar_row(mut v, th, "markdown", "Editor", .Some(.FileText), tool_tint, tool_tint, .None, s.active_tab == .MarkdownDoc, focused, "", false, .None, .SelectTab(.MarkdownDoc))
+            }
+            if glass_sidebar_section_header(mut v, s, "Tags", false, focused) {
+                let stags = tags_sidebar_visible(s)
+                for ti in 0u64..stags.len() {
+                    let td = stags[ti]
+                    let turi = "${finder_tag_prefix()}${td.name}"
+                    let hx = tag_color_hex(td.color)
+                    let dot = if hx.is_empty() { ui.Color.clear() } else { parse_hex_color(hx, th.accent) }
+                    glass_sidebar_row(mut v, th, "tag_${ti}", td.name.clone(), .None, dot, dot, .None, s.active_tab == .Folder && path == turi, focused, "", false, .None, .OpenLocation(turi))
+                }
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { button: .Right, .. } => .Take,
+                .Up { button: .Right } => .Send(.OpenEmptySidebarMenu { x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }),
+                _ => .Pass,
+            }
+        }
+
+        // Integrated storage indicator aligned identically to sidebar content (no separate card).
+        let rule_pad = ui.Insets.xy(16.0, 0.0)
+        v.col("footer_rule_wrap", ui.Box { pad: rule_pad }) { mut v =>
+            let line = v.style(ui.Style { bg: .Some(chrome_soft_divider(th)) })
+            v.rect("hairline", ui.Box { style: line, h: ui.Sizing.fixed(1.0) })
+        }
+        let foot_pad = ui.Insets { left: 8.0, right: 8.0, top: 4.0, bottom: 8.0, specified: true }
+        v.col("footer_inset", ui.Box { pad: foot_pad }) { mut v =>
+            let foot = v.style(ui.Style { hover_bg: .Some(appearance_sidebar_hover_bg(th, false, focused)), corners: .Squircle, radius: 8.0 })
+            v.col("mac", ui.Box { style: foot, gap: 5.0, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+                v.on_click(.OpenAboutMac)
+                let model_parts = s.mac_info.model_name.split(" (")
+                let max_chars = std.num.max(10u64, ((sb_w - 56.0) / 7.2).to_u64())
+                let model_lbl = cp.core.clip_str(model_parts[0].clone(), max_chars)
+                let (model_ink, icon_ink, sub_ink) = appearance_footer_inks(th, focused)
+                v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    icon_view_weighted(mut v, "laptop", .Laptop, 18.0, 14.5, ui.FACE_MEDIUM, icon_ink)
+                    chrome_text_cap(mut v, "model", model_lbl, ui.Sizing.fill(), model_ink, 12.5, ui.FACE_MEDIUM)
+                }
+                let tot = std.num.max(s.mac_info.disk_total_bytes, s.disk_breakdown.total_bytes)
+                let free = std.num.max(s.mac_info.disk_free_bytes, s.disk_breakdown.free_bytes)
+                let metrics = compute_sidebar_storage(tot, free)
+                let track_col = if th.dark {
+                    ui.Color.from_rgb(0xffffffu32, if th.increase_contrast { 0.24 } else { 0.16 })
+                } else {
+                    ui.Color.from_rgb(0x000000u32, if th.increase_contrast { 0.20 } else { 0.12 })
+                }
+                let track = v.style(ui.Style { bg: .Some(track_col), corners: .Capsule })
+                let fill = v.style(ui.Style { bg: .Some(appearance_storage_bar_fill(th, metrics.level, focused)), corners: .Capsule })
+                let bar_w = std.num.max(60.0, sb_w - 32.0)
+                let fill_w = if metrics.total_bytes > 0u64 {
+                    std.num.clamp(metrics.used_frac, 0.04, 1.0) * bar_w
+                } else {
+                    0.0
+                }
+                v.row("bar", ui.Box { style: track, w: ui.Sizing.fill(), h: ui.Sizing.fixed(5.0) }) { mut v =>
+                    if fill_w > 0.5 {
+                        v.rect("used", ui.Box { style: fill, w: ui.Sizing.fixed(fill_w), h: ui.Sizing.fixed(5.0) })
+                    }
+                }
+                chrome_text_cap(mut v, "free", metrics.subtitle, ui.Sizing.fill(), sub_ink, 11.0, ui.FACE_REGULAR)
+            }
+        }
+    }
+}
+
+/// Seamless edge-to-edge sidebar splitter: transparent over the sidebar glass edge with a subtle 1px native separator hairline.
+pub fn glass_draw_splitter(key: str, th: Theme, mut v: ui.View<AppMsg>) {
+    let hov = th.accent.with_alpha(0.32)
+    let wrap_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(hov) })
+    let line_col = if th.increase_contrast { th.hairline } else { chrome_soft_divider(th) }
+    let line_st = v.style(ui.Style { bg: .Some(line_col) })
+    v.row(key, ui.Box { style: wrap_st, w: ui.Sizing.fixed(SPLITTER_W), h: ui.Sizing.fill(), justify: .End }) { mut v =>
+        v.rect("edge_hairline", ui.Box { style: line_st, w: ui.Sizing.fixed(1.0), h: ui.Sizing.fill() })
+    }
+    v.on_drag { ev => .Some(AppMsg.DragSidebar(ev)) }
+}
+
+/// Adaptive toolbar backing slot beneath the native AppKit hosted-sibling toolbar (`CpToolbarView`).
+pub fn glass_draw_toolbar_slot(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let in_list = s.active_tab == .Folder && active_pane_view(s) is .Some(p) && p.view_mode == .List
+    let bg = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.col("toolbar", ui.Box { style: bg, h: ui.Sizing.fixed(TOOLBAR_HEIGHT) }) { mut v =>
+        v.rect("toolbar_spacer", ui.Box { h: ui.Sizing.fill() })
+        if !in_list {
+            chrome_rule(mut v, th)
+        }
+    }
+}

@@ -1,0 +1,58 @@
+name: Feature request
+description: Suggest an improvement or new capability for CrimsonPath.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion! Check `README.md` and `ARCHITECTURE.md` first to see how CrimsonPath is structured and what is currently in scope.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow are you trying to accomplish and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, shortcuts, UI, or native macOS integration you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other workflows or tools you have tried.
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - File views (List / Icon / Column / Gallery)
+        - Liquid Glass toolbar / window chrome
+        - Tabs / windows / workspaces / layouts
+        - Spotlight Search / Custom Finder Tags
+        - Local Network (Bonjour / NetFS)
+        - Built-in Split Markdown & Code Editor
+        - Quick Look / Previews / Drag & Drop
+        - Free Up Space / Docker cleanup / Tidy Downloads
+        - AI Agents dashboard
+        - Settings window
+        - Packaging / macOS integration
+        - Performance / memory
+        - Documentation / contributor experience
+        - Other
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and did not find a duplicate request.
+          required: true

@@ -1,0 +1,609 @@
+namespace crimsonpath
+
+test "Free Up Space async scan shows measuring... until Pass 3 completes and ignores stale generations" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_cleanup_async")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        std.sys.Fs.make_dir_all(cp.core.join_path(home, "Downloads"))?
+        let db = cp.core.join_path(root, "prof.db")
+
+        let s = open_app_state(db, home, 1_780_000_000_000_000_000i64, true)
+        s.pages.cleanup_worker_active = true
+        s.mac_info.disk_total_bytes = 500_000_000_000u64
+        s.mac_info.disk_free_bytes = 150_000_000_000u64
+
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SelectTab(.FreeUpSpace), mut cmds)
+        assert s.pages.clean_scan_pending
+        assert s.pages.clean_scanning
+        assert s.pages.disk_measuring
+        assert s.disk_breakdown.apps_bytes == 0u64
+        assert s.disk_breakdown.user_files_bytes == 0u64
+        assert cleanup_disk_legend_label("Apps", 0u64, s.pages.disk_measuring) == "Apps · measuring..."
+        assert cleanup_disk_legend_label("Your files", 0u64, s.pages.disk_measuring) == "Your files · measuring..."
+
+        let gen1 = s.pages.clean_scan_gen
+        // Rescan bumps generation; stale gen1 results must be ignored.
+        update(mut s, .RescanSmartClean, mut cmds)
+        let gen2 = s.pages.clean_scan_gen
+        assert gen2 > gen1
+
+        cleanup_apply_result(mut s, .Pass3Disk {
+            gen: gen1,
+            apps_bytes: 1_200_000u64,
+            apps_complete: true,
+            user_files_bytes: 5_000_000u64,
+            user_files_complete: true,
+        })
+        assert s.pages.disk_measuring
+        assert s.disk_breakdown.apps_bytes == 0u64
+
+        // Pass 1 for gen2 delivers APFS stats while Apps & Your files stay measuring.
+        cleanup_apply_result(mut s, .Pass1Base {
+            gen: gen2,
+            breakdown: cp.core.DiskBreakdown {
+                volume_name: "Macintosh HD",
+                total_bytes: 500_000_000_000u64,
+                free_bytes: 150_000_000_000u64,
+                used_bytes: 350_000_000_000u64,
+                system_bytes: 30_000_000_000u64,
+                other_bytes: 320_000_000_000u64,
+            },
+            candidates: [],
+        })
+        assert s.clean_scanned && s.pages.clean_scanning && s.pages.disk_measuring
+
+        // Renders cleanly while measuring in Light and Dark modes.
+        s.theme = Theme.light()
+        basics_render_audit(s, true)
+        s.theme = Theme.dark()
+        basics_render_audit(s, true)
+
+        // Pass 2 delivers the 3 new Review categories — must always be Review & unticked.
+        cleanup_apply_result(mut s, .Pass2Extras {
+            gen: gen2,
+            extra_candidates: [
+                cp.core.CleanCandidate {
+                    id: 1u64,
+                    title: "App leftover — com.cp2test.removed",
+                    reason: "No installed app matches bundle com.cp2test.removed · found in Application Support, Caches",
+                    category: .AppLeftovers,
+                    safety: .SafeToClear, // must be forced to .YourCall
+                    total_bytes: 40_000_000u64,
+                    paths: ["${home}/Library/Caches/com.cp2test.removed"],
+                    selected: true, // must be forced to false
+                },
+                cp.core.CleanCandidate {
+                    id: 2u64,
+                    title: "Unused app — DustyTool",
+                    reason: "Not opened for 9 months (last used Mar 2026) · ~/Applications/DustyTool.app",
+                    category: .UnusedApps,
+                    safety: .YourCall,
+                    total_bytes: 220_000_000u64,
+                    paths: ["${home}/Applications/DustyTool.app"],
+                    selected: false,
+                },
+                cp.core.CleanCandidate {
+                    id: 3u64,
+                    title: "Screen recording — Screen Recording 2026-01-12.mov",
+                    reason: "Screen recording in Desktop · ~/Desktop/Screen Recording 2026-01-12.mov",
+                    category: .Recordings,
+                    safety: .YourCall,
+                    total_bytes: 85_000_000u64,
+                    paths: ["${home}/Desktop/Screen Recording 2026-01-12.mov"],
+                    selected: false,
+                },
+            ],
+        })
+        assert !s.pages.clean_scanning
+        assert s.clean_candidates.len() == 3u64
+        for c in s.clean_candidates {
+            assert c.safety == .YourCall
+            assert !c.selected
+            assert !c.reason.is_empty()
+        }
+
+        // Pass 3 delivers real full Apps & Your files sizes (e.g. 22 GB Apps, 120 GB Your files).
+        cleanup_apply_result(mut s, .Pass3Disk {
+            gen: gen2,
+            apps_bytes: 22_000_000_000u64,
+            apps_complete: true,
+            user_files_bytes: 120_000_000_000u64,
+            user_files_complete: true,
+        })
+        assert !s.pages.disk_measuring
+        assert !s.pages.disk_apps_folded && !s.pages.disk_user_files_folded
+        assert s.disk_breakdown.apps_bytes == 22_000_000_000u64
+        assert s.disk_breakdown.user_files_bytes == 120_000_000_000u64
+        assert s.disk_breakdown.other_bytes == 350_000_000_000u64 - 30_000_000_000u64 - 22_000_000_000u64 - 120_000_000_000u64
+
+        // Renders cleanly after completion in Light and Dark modes.
+        s.theme = Theme.light()
+        basics_render_audit(s, true)
+        s.theme = Theme.dark()
+        basics_render_audit(s, true)
+
+        // Incomplete measurement must fold into Other instead of showing a truncated number.
+        cleanup_apply_result(mut s, .Pass3Disk {
+            gen: gen2,
+            apps_bytes: 1_200_000u64,
+            apps_complete: false,
+            user_files_bytes: 120_000_000_000u64,
+            user_files_complete: true,
+        })
+        assert s.pages.disk_apps_folded
+        assert s.disk_breakdown.apps_bytes == 0u64
+        assert s.disk_breakdown.other_bytes == 350_000_000_000u64 - 30_000_000_000u64 - 120_000_000_000u64
+    }
+}
+
+test "Free Up Space removes Review leftovers and recordings only via Trash with Undo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_cleanup_undo")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        let dl = cp.core.join_path(home, "Downloads")
+        let desktop = cp.core.join_path(home, "Desktop")
+        let caches = cp.core.join_path(home, "Library/Caches/com.cp2test.oldwidget")
+        std.sys.Fs.make_dir_all(dl)?
+        std.sys.Fs.make_dir_all(desktop)?
+        std.sys.Fs.make_dir_all(caches)?
+
+        let leftover_file = cp.core.join_path(caches, "cache.dat")
+        let rec_file = cp.core.join_path(desktop, "Screen Recording 2026-01-05 at 10.00.00 AM.mov")
+        std.sys.write_text(leftover_file, "leftover-bytes-123")?
+        std.sys.write_text(rec_file, "video-bytes-123456")?
+        let db = cp.core.join_path(root, "prof.db")
+
+        let s = open_app_state(db, home, 1_780_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SelectTab(.FreeUpSpace), mut cmds)
+
+        let leftover_id = 0u64
+        let rec_id = 0u64
+        for c in s.clean_candidates {
+            if c.category == .AppLeftovers {
+                assert c.safety == .YourCall && !c.selected
+                leftover_id = c.id
+            }
+            if c.category == .Recordings {
+                assert c.safety == .YourCall && !c.selected
+                rec_id = c.id
+            }
+        }
+        assert leftover_id > 0u64 && rec_id > 0u64
+
+        // Tick both Review items, confirm Trash, verify both moved to Trash, then Undo and verify restored.
+        update(mut s, .ToggleCleanCandidate(leftover_id), mut cmds)
+        update(mut s, .ToggleCleanCandidate(rec_id), mut cmds)
+        update(mut s, .RequestCleanRun(.YourCall), mut cmds)
+        assert s.clean_confirm_open
+        update(mut s, .ConfirmCleanRun, mut cmds)
+        assert !s.clean_confirm_open
+        assert !file_exists(caches)
+        assert !file_exists(rec_file)
+        assert !s.undo_stack.is_empty()
+
+        update(mut s, .UndoLastOp, mut cmds)
+        assert file_exists(leftover_file)
+        assert file_exists(rec_file)
+    }
+}
+
+test "Free Up Space per-file Review list supports >8 items, subset checkboxes, Duplicate Keep badge, Quick Look, Reveal, and subset Trash + Undo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_perfile_review")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        let dl = cp.core.join_path(home, "Downloads")
+        std.sys.Fs.make_dir_all(dl)?
+
+        // Create 10 duplicate pairs (exceeds old 8-item cap) with distinct sizes.
+        let orig_paths: Vec<str> = []
+        let dup_paths: Vec<str> = []
+        let payload = "0123456789abcdef0123456789abcdef"
+        for i in 0u64..10u64 {
+            let orig = cp.core.join_path(dl, "cp2test-report-${i}.txt")
+            let copy = cp.core.join_path(dl, "cp2test-report-${i} (1).txt")
+            let body = "${payload}"
+            for _ in 0u64..i { body.push(payload) }
+            std.sys.write_text(orig, body)?
+            std.sys.write_text(copy, body)?
+            orig_paths.push(orig)
+            dup_paths.push(copy)
+        }
+
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state(db, home, 1_780_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SelectTab(.FreeUpSpace), mut cmds)
+
+        let dup_id = 0u64
+        let dup_total_bytes = 0u64
+        for c in s.clean_candidates {
+            if c.category == .Duplicates && !c.kept_paths.is_empty() {
+                dup_id = c.id
+                dup_total_bytes = c.total_bytes
+                assert c.paths.len() == 10u64
+                assert c.kept_paths.len() == 10u64
+                assert !c.selected
+            }
+        }
+        assert dup_id > 0u64
+
+        // Expand the Duplicates review group and verify all 10 items are hydrated with Keep paths.
+        update(mut s, .ToggleCleanExpand(dup_id), mut cmds)
+        let items_view = s.pages.cleanup.items_by_cand.get_view(dup_id)
+        assert items_view is .Some(its) && its.len() == 10u64
+        let item0_path = ""
+        let item3_path = ""
+        let item5_path = ""
+        let item0_sz = 0u64
+        let item3_sz = 0u64
+        if s.pages.cleanup.items_by_cand.get_view(dup_id) is .Some(its) {
+            for k in 0u64..its.len() {
+                assert !its[k].selected
+                assert !its[k].kept_path.is_empty()
+                assert its[k].size_bytes > 0u64
+                assert its[k].modified_ns > 0i64
+            }
+            item0_path = its[0].path.clone()
+            item3_path = its[3].path.clone()
+            item5_path = its[5].path.clone()
+            item0_sz = its[0].size_bytes
+            item3_sz = its[3].size_bytes
+        }
+
+        // Toggle ONLY 2 individual files (indices 0 and 3) — subset selection must update group & hero summary!
+        update(mut s, .Pages(.ToggleCleanItem { cand_id: dup_id, idx: 0u64 }), mut cmds)
+        update(mut s, .Pages(.ToggleCleanItem { cand_id: dup_id, idx: 3u64 }), mut cmds)
+        let sum = pages_free_space_summary(s)
+        assert sum.sel_review_count == 1u64
+        assert sum.sel_review_bytes == item0_sz + item3_sz
+        assert sum.sel_review_bytes < dup_total_bytes
+
+        // Render expanded 10-item per-file list in Light and Dark modes.
+        s.theme = Theme.light()
+        basics_render_audit(s, true)
+        s.theme = Theme.dark()
+        basics_render_audit(s, true)
+
+        // Quick Look action button opens CrimsonPath Quick Look preview for the item.
+        update(mut s, .OpenPeek(item0_path.clone()), mut cmds)
+        assert s.peek_open && s.peek_path == item0_path
+        update(mut s, .ClosePeek, mut cmds)
+        assert !s.peek_open
+
+        // Reveal action button switches to Folder view, opens Downloads, and selects the exact item.
+        update(mut s, .ShowEnclosing { path: item5_path.clone(), info: false }, mut cmds)
+        assert s.active_tab == .Folder
+        assert s.panes[s.active_pane_idx].path == dl
+        assert s.panes[s.active_pane_idx].selected_paths == [item5_path.clone()]
+
+        // Switch back to Free Up Space and Trash ONLY the 2 ticked duplicate items.
+        s.active_tab = .FreeUpSpace
+        update(mut s, .RequestCleanRun(.YourCall), mut cmds)
+        assert s.clean_confirm_open
+        basics_render_audit(s, true)
+        update(mut s, .ConfirmCleanRun, mut cmds)
+        assert !s.clean_confirm_open
+
+        // Only item0 and item3 moved to Trash; all other duplicates AND all 10 originals remain untouched!
+        assert !file_exists(item0_path)
+        assert !file_exists(item3_path)
+        assert file_exists(item5_path)
+        for op in orig_paths {
+            assert file_exists(op)
+        }
+
+        // Undo restores the 2 trashed duplicate files cleanly.
+        update(mut s, .UndoLastOp, mut cmds)
+        assert file_exists(item0_path)
+        assert file_exists(item3_path)
+    }
+}
+
+test "Docker / OrbStack cleanup never spawns when daemon not running, enforces C safety guards, and renders permanent-delete warning" {
+    provide { std.sys.Host, CpCleanup } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_docker_safe")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        std.sys.Fs.make_dir_all(cp.core.join_path(home, "Downloads"))?
+
+        // 1. Daemon-not-running check on isolated home (no socket) returns NotRunning immediately without spawning docker.
+        let (not_run_rep, not_run_bin) = cleanup_scan_docker_native(home)
+        assert not_run_rep.status == .NotRunning
+        assert not_run_bin.is_empty()
+        assert not_run_rep.items.is_empty()
+
+        // 2. C-level safety guard rejects -f, --force, system prune, image prune, blanket builder prune, and volume rm BEFORE fork.
+        let fake_bin = std.bytes.of_str("/bin/echo")
+        let empty_sock = std.bytes.of_str("")
+        let empty_in = std.bytes.of_str("")
+        let out_buf = std.Vec.zeroed_u8(256u64)
+        let out_len: i32 = 0
+        let bad_cmds: Vec<str> = [
+            "rm\n-f\nabc123",
+            "rmi\n--force\nabc123",
+            "system\nprune",
+            "image\nprune",
+            "builder\nprune",
+            "volume\nrm\ndb_data",
+        ]
+        for bc in bad_cmds {
+            let ab = std.bytes.of_str(bc)
+            let rc = CpCleanup.run_docker_timeout(
+                fake_bin.view_of(),
+                empty_sock.view_of(),
+                ab.view_of(),
+                empty_in.view_of(),
+                500,
+                mut out_buf.view_of_mut(),
+                mut out_len,
+            )
+            assert rc == -3
+        }
+
+        // 3. UI state & rendering with mocked OrbStack report:
+        //    - all items unchecked by default
+        //    - stopped containers show held image & freed space
+        //    - volumes are protected (informational only, no delete control)
+        //    - permanent deletion confirmation dialog opens only when >= 1 item ticked
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state(db, home, 1_780_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SelectTab(.FreeUpSpace), mut cmds)
+
+        cleanup_apply_docker_report(mut s, cp.tools.docker_mock_orbstack_report(), "")
+        assert s.pages.cleanup.docker_report.status == .Ready
+        assert s.pages.cleanup.docker_report.volumes.total_bytes == 3_200_000_000u64
+        for it in s.pages.cleanup.docker_report.items {
+            assert !it.selected
+        }
+
+        // Requesting confirm with nothing ticked does nothing.
+        update(mut s, .Pages(.RequestDockerCleanConfirm), mut cmds)
+        assert !s.pages.cleanup.docker_confirm_open
+
+        // Tick one stopped container and one dangling image.
+        update(mut s, .Pages(.ToggleDockerItem("a1b2c3d4e5f60001")), mut cmds)
+        update(mut s, .Pages(.ToggleDockerItem("sha256:555555555555eeeeeeee")), mut cmds)
+        let (dsel_cnt, dsel_bytes) = cleanup_docker_selection_summary(s)
+        assert dsel_cnt == 2u64
+        assert dsel_bytes > 2_000_000_000u64
+
+        // Render Free Up Space with Docker section (Light & Dark).
+        s.theme = Theme.light()
+        basics_render_audit(s, true)
+        s.theme = Theme.dark()
+        basics_render_audit(s, true)
+
+        // Open permanent-deletion confirmation dialog and render in Light & Dark.
+        update(mut s, .Pages(.RequestDockerCleanConfirm), mut cmds)
+        assert s.pages.cleanup.docker_confirm_open
+        assert any_modal_open(s)
+        s.theme = Theme.light()
+        basics_render_audit(s, true)
+        s.theme = Theme.dark()
+        basics_render_audit(s, true)
+
+        // Cancel closes dialog cleanly.
+        update(mut s, .Pages(.CancelDockerCleanConfirm), mut cmds)
+        assert !s.pages.cleanup.docker_confirm_open
+    }
+}
+
+test "Docker native runner enforces hard timeout with SIGKILL and passes exact safe argv" {
+    provide { std.sys.Host, CpCleanup } {
+        let empty_sock = std.bytes.of_str("")
+        let empty_in = std.bytes.of_str("")
+        let out_buf = std.Vec.zeroed_u8(256u64)
+        let out_len: i32 = 0
+
+        // 1. Safe exact-ID command runs cleanly and captures stdout.
+        let echo_bin = std.bytes.of_str("/bin/echo")
+        let safe_args = std.bytes.of_str("rm\nabc123def456")
+        let rc_ok = CpCleanup.run_docker_timeout(
+            echo_bin.view_of(),
+            empty_sock.view_of(),
+            safe_args.view_of(),
+            empty_in.view_of(),
+            1000,
+            mut out_buf.view_of_mut(),
+            mut out_len,
+        )
+        assert rc_ok == 0
+        assert out_len > 0
+        let out_txt = std.text.from_utf8_lossy(out_buf.view_of()[..out_len.to_u64()]).trim()
+        assert out_txt == "rm abc123def456"
+
+        // 2. Stalling command is killed by hard timeout (-2) well before 10 seconds.
+        let sleep_bin = std.bytes.of_str("/bin/sleep")
+        let sleep_args = std.bytes.of_str("10")
+        let rc_to = CpCleanup.run_docker_timeout(
+            sleep_bin.view_of(),
+            empty_sock.view_of(),
+            sleep_args.view_of(),
+            empty_in.view_of(),
+            300,
+            mut out_buf.view_of_mut(),
+            mut out_len,
+        )
+        assert rc_to == -2
+    }
+}
+
+priv fn cl_ui_step(mut s: AppState, mut sess: ui.Session<AppMsg>) {
+    let sh = ui.FakeShell {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut sh, ui.OutlineText {}, draw_app)
+}
+
+priv struct ClTestApp {
+    s: AppState
+    emitted: Vec<AppMsg> = []
+}
+
+priv fn cl_ui_dispatch(mut s: AppState, mut sess: ui.Session<AppMsg>, ev: ui.Input) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let holder = ClTestApp { s: std.mem.replace(mut s, AppState {}), emitted: [] }
+    sess.scene.input_with(
+        mut holder,
+        ev,
+        { h, mut v => draw_app(h.s, mut v) },
+        { mut h, move msg, move cmds =>
+            h.emitted.push(move msg)
+            cmds
+        },
+    )
+    let msgs = holder.emitted
+    s = move holder.s
+    let cmds = ui.Cmds.new<AppMsg>()
+    for i in 0u64..msgs.len() {
+        let m = msgs[i].clone()
+        update(mut s, move m, mut cmds)
+    }
+}
+
+priv fn cl_ui_click_id(mut s: AppState, mut sess: ui.Session<AppMsg>, id: ui.Id) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    cl_ui_step(mut s, mut sess)
+    let .Some(r) = sess.scene.rect_of(id) else {
+        assert false
+        return
+    }
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    cl_ui_dispatch(mut s, mut sess, ui.Input.Move { x: cx, y: cy })
+    cl_ui_dispatch(mut s, mut sess, ui.Input.Down { x: cx, y: cy })
+    cl_ui_dispatch(mut s, mut sess, ui.Input.Up { x: cx, y: cy })
+    cl_ui_step(mut s, mut sess)
+}
+
+test "Free Up Space real ui.Input clicks and Wheel events drive per-file checkboxes, Quick Look, Reveal, and Docker confirm" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_real_input_w3")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        let dl = cp.core.join_path(home, "Downloads")
+        std.sys.Fs.make_dir_all(dl)?
+
+        for i in 0u64..10u64 {
+            let body = "cp2test-real-input-payload-${i}-0123456789abcdef"
+            std.sys.write_text(cp.core.join_path(dl, "cp2test-item-${i}.txt"), body)?
+            std.sys.write_text(cp.core.join_path(dl, "cp2test-item-${i} (1).txt"), body)?
+        }
+
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state(db, home, 1_780_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SelectTab(.FreeUpSpace), mut cmds)
+
+        let dup_id = 0u64
+        for c in s.clean_candidates {
+            if c.category == .Duplicates && c.kept_paths.len() == 10u64 {
+                dup_id = c.id
+            }
+        }
+        assert dup_id > 0u64
+
+        let sess = ui.Session.open<AppMsg>(8192u64, 1360.0, 1200.0)
+        defer { sess.scene.close() }
+        cl_ui_step(mut s, mut sess)
+
+        let scroll_id = ui.Id.root()
+            .child("cp_root")
+            .child("shell_row")
+            .child("content_col")
+            .child("body_row")
+            .child("main_panel_${active_tab_uid(s)}")
+            .child("smart_clean")
+        let cand_id = scroll_id.child("candidate_${dup_id}")
+
+        // 1. Real pointer click on Expand chevron opens the full 10-item per-file list.
+        cl_ui_click_id(mut s, mut sess, cand_id.child("summary").child("expand"))
+        assert s.clean_candidates[0].expanded || (for c in s.clean_candidates { if c.id == dup_id && c.expanded { break true } } else { false })
+
+        // Verify all 10 item rows (0..9) + Keep badges exist in rendered scene!
+        for k in 0u64..10u64 {
+            assert sess.scene.rect_of(cand_id.child("item_${k}").child("cb")).is_some()
+            assert sess.scene.rect_of(cand_id.child("item_${k}").child("info").child("keep_row").child("keep_badge")).is_some()
+        }
+
+        // 2. Real pointer clicks on individual per-file checkboxes (item_0 and item_2) update subset count & bytes!
+        cl_ui_click_id(mut s, mut sess, cand_id.child("item_0").child("cb"))
+        cl_ui_click_id(mut s, mut sess, cand_id.child("item_2").child("cb"))
+        let sum = pages_free_space_summary(s)
+        assert sum.sel_review_count == 1u64
+        assert sum.sel_review_bytes > 0u64
+
+        // 3. Real ui.Input.Wheel over the per-file Review list scrolls the smart_clean scroll container!
+        let .Some(item0_r) = sess.scene.rect_of(cand_id.child("item_0")) else { assert false; return }
+        cl_ui_dispatch(mut s, mut sess, ui.Input.Wheel {
+            x: item0_r.x + item0_r.w * 0.5,
+            y: item0_r.y + item0_r.h * 0.5,
+            dy: 140.0,
+            precise: true,
+        })
+        cl_ui_step(mut s, mut sess)
+        let .Some(item0_after_scroll) = sess.scene.rect_of(cand_id.child("item_0")) else { assert false; return }
+        assert item0_after_scroll.y < item0_r.y
+
+        // Scroll back up so item_0 is at top again
+        cl_ui_dispatch(mut s, mut sess, ui.Input.Wheel {
+            x: item0_r.x + item0_r.w * 0.5,
+            y: item0_r.y + item0_r.h * 0.5,
+            dy: -200.0,
+            precise: true,
+        })
+        cl_ui_step(mut s, mut sess)
+
+        // 4. Real pointer click on Quick Look button opens Quick Look Peek!
+        cl_ui_click_id(mut s, mut sess, cand_id.child("item_0").child("ql"))
+        assert s.peek_open
+        update(mut s, .ClosePeek, mut cmds)
+        cl_ui_step(mut s, mut sess)
+
+        // 5. Real pointer click on Reveal button navigates to Folder view & selects that exact file!
+        cl_ui_click_id(mut s, mut sess, cand_id.child("item_1").child("rev"))
+        assert s.active_tab == .Folder
+        assert s.panes[s.active_pane_idx].path == dl
+        assert s.panes[s.active_pane_idx].selected_paths.len() == 1u64
+
+        // 6. Real pointer clicks on Docker section (mocked OrbStack report):
+        //    - collapse duplicates, apply mock Docker report, click stopped container checkbox,
+        //    - verify protected Volumes row exists with NO checkbox,
+        //    - click Delete Permanently button to open irreversible confirmation dialog!
+        s.active_tab = .FreeUpSpace
+        update(mut s, .ToggleCleanExpand(dup_id), mut cmds)
+        cleanup_apply_docker_report(mut s, cp.tools.docker_mock_orbstack_report(), "")
+        let sess2 = ui.Session.open<AppMsg>(8192u64, 1360.0, 1600.0)
+        defer { sess2.scene.close() }
+        cl_ui_step(mut s, mut sess2)
+
+        let sc2 = ui.Id.root()
+            .child("cp_root")
+            .child("shell_row")
+            .child("content_col")
+            .child("body_row")
+            .child("main_panel_${active_tab_uid(s)}")
+            .child("smart_clean")
+
+        // Protected Volumes row is rendered, and has NO checkbox (`cb`)!
+        assert sess2.scene.rect_of(sc2.child("docker_volumes_protected")).is_some()
+        assert sess2.scene.rect_of(sc2.child("docker_volumes_protected").child("cb")).is_none()
+
+        // Real pointer click on stopped container item 0 checkbox!
+        cl_ui_click_id(mut s, mut sess2, sc2.child("docker_stopped_containers").child("ditem_0").child("cb"))
+        let (dsel, dbytes) = cleanup_docker_selection_summary(s)
+        assert dsel == 1u64 && dbytes > 1_000_000_000u64
+
+        // Real pointer click on Delete Permanently… button opens irreversible confirmation dialog!
+        cl_ui_click_id(mut s, mut sess2, sc2.child("docker_delete_bar").child("docker_del_btn"))
+        assert s.pages.cleanup.docker_confirm_open
+    }
+}

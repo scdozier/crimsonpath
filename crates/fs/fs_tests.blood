@@ -1,0 +1,456 @@
+namespace cp.fs
+
+test "directory listing sorts and filters entries without dropping broken links" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_fs_list")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("${root}/Zoo")?
+        std.sys.write_text("${root}/Zoo/child", "x")?
+        std.sys.write_text("${root}/Zoo/.child", "y")?
+        std.sys.write_text("${root}/Alpha.txt", "abc")?
+        std.sys.write_text("${root}/.Alpha.txt", "hidden")?
+        std.sys.Fs.symlink("missing", "${root}/broken")?
+
+        let visible = list_directory(root, false, .Name, true, "")
+        assert visible.len() == 3u64
+        assert visible[0].name == "Alpha.txt" && !visible[0].is_hidden
+        assert visible[1].name == "broken" && visible[1].is_symlink && !visible[1].is_dir
+        assert visible[1].item_count.is_none()
+        assert visible[2].name == "Zoo" && visible[2].is_dir
+        assert (visible[2].item_count ?? 0u64) == 2u64
+        let descending = list_directory(root, false, .Name, false, "")
+        assert descending[0].name == "Zoo" && descending[2].name == "Alpha.txt"
+        let filtered = list_directory(root, true, .Name, true, " aLpHa ")
+        assert filtered.len() == 2u64 && filtered[0].name == ".Alpha.txt" && filtered[0].is_hidden
+        assert filtered[1].name == "Alpha.txt"
+        assert list_directory(root, false, .Name, true, "absent").is_empty()
+    }
+}
+
+test "kind groups aggregate bytes, directory stats honor bounds, and paths complete" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_fs_stats")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("${root}/NoteFolder")?
+        std.sys.write_text("${root}/NoteFolder/child", "x")?
+        std.sys.write_text("${root}/Note.txt", "abc")?
+        std.sys.write_text("${root}/notes.md", "de")?
+        std.sys.write_text("${root}/.note.txt", "f")?
+        let groups = group_entries_by_kind(list_directory(root, false, .Name, true, ""))
+        assert groups.len() == 2u64 && groups[0].group_name == "Folders" && groups[0].count == 1u64
+        assert groups[1].group_name == "Documents" && groups[1].count == 2u64 && groups[1].total_bytes == 5u64
+        let (count, bytes) = dir_stats_bounded(root, 10u64)
+        assert count == 4u64 && bytes == 7u64
+        let (limited_count, limited_bytes) = dir_stats_bounded(root, 1u64)
+        assert limited_count <= 1u64 && limited_bytes <= 3u64
+        let (zero_count, zero_bytes) = dir_stats_bounded(root, 0u64)
+        assert zero_count == 0u64 && zero_bytes == 0u64
+        let (file_count, file_bytes) = dir_stats_bounded("${root}/Note.txt", 1u64)
+        assert file_count == 1u64 && file_bytes == 3u64
+        let matches = complete_path_prefix("${root}/Note", false)
+        assert matches.len() == 3u64 && matches[0] == "${root}/NoteFolder"
+        assert matches[1] == "${root}/Note.txt" && matches[2] == "${root}/notes.md"
+        let hidden = complete_path_prefix("${root}/.no", false)
+        assert hidden.len() == 1u64 && hidden[0] == "${root}/.note.txt"
+        assert complete_path_prefix("${root}/", true).len() == 4u64
+        assert complete_path_prefix("", false).is_empty()
+    }
+}
+
+test "create, rename, copy, move and trash round-trip through undo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_fs_ops")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let (dest, created) = create_folder(root, "dest", 1i64)?
+        assert dest == "${root}/dest" && (std.sys.Fs.exists(dest)?)
+        let source = "${root}/source.txt"
+        std.sys.write_text(source, "payload")?
+        let (renamed, rename_undo) = rename_entry(source, "renamed.txt", 2i64)?
+        assert renamed == "${root}/renamed.txt" && !(std.sys.Fs.exists(source)?)
+        assert (std.sys.Fs.read_text(renamed)?) == "payload"
+        let _ = undo_record(rename_undo)?
+        assert !(std.sys.Fs.exists(renamed)?) && (std.sys.Fs.read_text(source)?) == "payload"
+
+        let target = "${dest}/source.txt"
+        let copied = copy_entries([source.clone()], dest, 3i64)?
+        assert (std.sys.Fs.read_text(target)?) == "payload" && (std.sys.Fs.read_text(source)?) == "payload"
+        let _ = undo_record(copied)?
+        assert !(std.sys.Fs.exists(target)?) && (std.sys.Fs.read_text(source)?) == "payload"
+        let moved = move_entries([source.clone()], dest, 4i64)?
+        assert !(std.sys.Fs.exists(source)?) && (std.sys.Fs.read_text(target)?) == "payload"
+        let _ = undo_record(moved)?
+        assert !(std.sys.Fs.exists(target)?) && (std.sys.Fs.read_text(source)?) == "payload"
+
+        let trash = "${root}/Trash"
+        let trashed = trash_entries_local([source.clone()], trash, 5i64)?
+        assert !(std.sys.Fs.exists(source)?) && (std.sys.Fs.read_text("${trash}/source.txt")?) == "payload"
+        let _ = undo_record(trashed)?
+        assert !(std.sys.Fs.exists("${trash}/source.txt")?) && (std.sys.Fs.read_text(source)?) == "payload"
+        let _ = undo_record(created)?
+        assert !(std.sys.Fs.exists(dest)?)
+    }
+}
+
+test "tidy groups files, suggests cleanup and undoes moves without touching downloads in progress" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_fs_tidy")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let dir = "${root}/Downloads"
+        let apps = "${root}/Applications"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all("${apps}/Acme.app")?
+        let original = "${dir}/report.txt"
+        let duplicate = "${dir}/report copy.txt"
+        let installer = "${dir}/Acme-2.dmg"
+        let partial = "${dir}/movie.crdownload"
+        std.sys.write_text(original, "report")?
+        std.sys.write_text(duplicate, "report")?
+        std.sys.write_text(installer, "disk")?
+        std.sys.write_text(partial, "partial")?
+        let modified = (std.sys.Fs.stat(original)?).modified.ns
+        let now = modified + 91i64 * 86400i64 * 1_000_000_000i64
+        let plan = build_tidy_plan(dir, now, apps)
+        assert plan.loose_count == 3u64 && plan.moves.len() == 3u64 && plan.total_bytes == 16u64
+        assert plan.by_kind.len() == 2u64
+        assert plan.by_kind[0].group_name == "Documents" && plan.by_kind[0].count == 2u64
+        assert plan.by_kind[1].group_name == "Installers" && plan.by_kind[1].count == 1u64
+        assert plan.suggestions.len() == 3u64
+        assert plan.suggestions[0].kind == .Installers && plan.suggestions[0].paths.len() == 1u64
+        assert plan.suggestions[0].paths[0] == installer
+        assert plan.suggestions[1].kind == .Duplicates && plan.suggestions[1].paths.len() == 1u64
+        assert plan.suggestions[1].paths[0] == duplicate
+        assert plan.suggestions[1].kept_paths.len() == 1u64 && plan.suggestions[1].kept_paths[0] == original
+        assert plan.suggestions[2].kind == .OldFiles && plan.suggestions[2].paths.contains(original)
+
+        let record = apply_tidy_plan(plan, now)?
+        assert !(std.sys.Fs.exists(original)?) && !(std.sys.Fs.exists(duplicate)?) && !(std.sys.Fs.exists(installer)?)
+        assert (std.sys.Fs.read_text("${dir}/Documents/report.txt")?) == "report"
+        assert (std.sys.Fs.read_text("${dir}/Documents/report copy.txt")?) == "report"
+        assert (std.sys.Fs.read_text("${dir}/Installers/Acme-2.dmg")?) == "disk"
+        assert (std.sys.Fs.read_text(partial)?) == "partial"
+        let _ = undo_record(record)?
+        assert !(std.sys.Fs.exists("${dir}/Documents")?) && !(std.sys.Fs.exists("${dir}/Installers")?)
+        assert (std.sys.Fs.read_text(original)?) == "report" && (std.sys.Fs.read_text(duplicate)?) == "report"
+        assert (std.sys.Fs.read_text(installer)?) == "disk" && (std.sys.Fs.read_text(partial)?) == "partial"
+    }
+}
+
+test "tidy splits document types, preserves untouched defaults, applies custom rules, exclusions, conflicts and single undo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_tidy_rules")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = "${root}/home"
+        let dir = "${home}/Downloads"
+        let ext_code = "${home}/Developer/Inbox"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(ext_code)?
+
+        std.sys.write_text("${dir}/letter.docx", "doc-data")?
+        std.sys.write_text("${dir}/budget.xlsx", "sheet-1")?
+        std.sys.write_text("${dir}/budget_keep.xlsx", "sheet-keep")?
+        std.sys.write_text("${dir}/deck.pptx", "slides-1")?
+        std.sys.write_text("${dir}/notes.md", "md-stay")?
+        std.sys.write_text("${dir}/script.py", "print(1)")?
+
+        // 1. Untouched defaults split by_kind into real types while keeping Documents/ default destination
+        //    and displaying "Downloads/Documents/" so it is never confused with ~/Documents/.
+        let def_plan = build_tidy_plan_with_rules(dir, 100i64, "", [], home)
+        assert def_plan.by_kind.len() == 5u64
+        assert def_plan.by_kind[0u64].category == .Document && def_plan.by_kind[0u64].group_name == "Documents"
+        assert def_plan.by_kind[1u64].category == .Spreadsheet && def_plan.by_kind[1u64].group_name == "Spreadsheets"
+        assert def_plan.by_kind[2u64].category == .Presentation && def_plan.by_kind[2u64].group_name == "Presentations"
+        assert def_plan.by_kind[3u64].category == .Markdown && def_plan.by_kind[3u64].group_name == "Markdown"
+        assert def_plan.by_kind[4u64].category == .Code && def_plan.by_kind[4u64].group_name == "Code"
+        for mv in def_plan.moves {
+            assert mv.dest_display == "Downloads/Documents/"
+            assert mv.dst.starts_with("${dir}/Documents/")
+            assert mv.included && !mv.skipped_by_rule
+        }
+
+        // 2. Custom rules: custom nested subfolder, external chosen folder, Leave in Downloads, and conflict!
+        std.sys.write_text("${ext_code}/script.py", "EXISTING-CODE")?
+        let rules: Vec<cp.core.TidyTypeRule> = [
+            cp.core.TidyTypeRule { category: .Spreadsheet, kind: .CustomSubfolder, target: "Finance/Sheets" },
+            cp.core.TidyTypeRule { category: .Presentation, kind: .CustomSubfolder, target: "Slides" },
+            cp.core.TidyTypeRule { category: .Code, kind: .CustomFolder, target: "~/Developer/Inbox" },
+            cp.core.TidyTypeRule { category: .Markdown, kind: .LeaveInDownloads, target: "" },
+        ]
+        let plan = build_tidy_plan_with_rules(dir, 200i64, "", rules, home)
+
+        // Exclude one spreadsheet file individually (`budget_keep.xlsx`)
+        for i in 0u64..plan.moves.len() {
+            if plan.moves[i].file_name == "budget_keep.xlsx" {
+                plan.moves[i].included = false
+            }
+            if plan.moves[i].file_name == "script.py" {
+                assert plan.moves[i].dest_display == "~/Developer/Inbox/"
+                assert plan.moves[i].dst == "${ext_code}/script (2).py"
+            }
+            if plan.moves[i].file_name == "notes.md" {
+                assert plan.moves[i].skipped_by_rule && !plan.moves[i].included
+            }
+            if plan.moves[i].file_name == "budget.xlsx" {
+                assert plan.moves[i].dest_display == "Downloads/Finance/Sheets/"
+            }
+        }
+
+        let res = apply_tidy_plan_with_report(plan, 200i64)
+        assert res.failures.is_empty()
+        assert res.moved_count == 4u64
+        assert res.skipped_count == 2u64
+
+        // Verify moved files, conflict rename (no overwrite!), excluded file, and Leave in Downloads
+        assert (std.sys.Fs.read_text("${dir}/Documents/letter.docx")?) == "doc-data"
+        assert (std.sys.Fs.read_text("${dir}/Finance/Sheets/budget.xlsx")?) == "sheet-1"
+        assert (std.sys.Fs.read_text("${dir}/Slides/deck.pptx")?) == "slides-1"
+        assert (std.sys.Fs.read_text("${ext_code}/script.py")?) == "EXISTING-CODE"
+        assert (std.sys.Fs.read_text("${ext_code}/script (2).py")?) == "print(1)"
+        assert (std.sys.Fs.read_text("${dir}/budget_keep.xlsx")?) == "sheet-keep"
+        assert (std.sys.Fs.read_text("${dir}/notes.md")?) == "md-stay"
+
+        // Single undo restores everything including moves outside Downloads & nested subfolders!
+        let _ = undo_record(res.record)?
+        assert (std.sys.Fs.read_text("${dir}/letter.docx")?) == "doc-data"
+        assert (std.sys.Fs.read_text("${dir}/budget.xlsx")?) == "sheet-1"
+        assert (std.sys.Fs.read_text("${dir}/deck.pptx")?) == "slides-1"
+        assert (std.sys.Fs.read_text("${dir}/script.py")?) == "print(1)"
+        assert (std.sys.Fs.read_text("${ext_code}/script.py")?) == "EXISTING-CODE"
+        assert !(std.sys.Fs.exists("${ext_code}/script (2).py")?)
+        assert !(std.sys.Fs.exists("${dir}/Finance")?)
+        assert !(std.sys.Fs.exists("${dir}/Slides")?)
+        assert !(std.sys.Fs.exists("${dir}/Documents")?)
+    }
+}
+
+test "tidy undo never overwrites newly created files and reports missing or unwritable destinations per file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_tidy_safety")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let dir = "${root}/Downloads"
+        let missing_dir = "${root}/missing_volume_folder"
+        let readonly_dir = "${root}/readonly_dest"
+        let ok_dir = "${root}/ok_dest"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(ok_dir)?
+        std.sys.Fs.create_dir_mode(readonly_dir, 365u32)?
+
+        std.sys.write_text("${dir}/a.pdf", "pdf-bytes")?
+        std.sys.write_text("${dir}/b.py", "py-bytes")?
+        std.sys.write_text("${dir}/c.png", "png-bytes")?
+
+        let rules: Vec<cp.core.TidyTypeRule> = [
+            cp.core.TidyTypeRule { category: .Pdf, kind: .CustomFolder, target: missing_dir },
+            cp.core.TidyTypeRule { category: .Code, kind: .CustomFolder, target: readonly_dir },
+            cp.core.TidyTypeRule { category: .Image, kind: .CustomFolder, target: ok_dir.clone() },
+        ]
+        let plan = build_tidy_plan_with_rules(dir, 300i64, "", rules, root)
+        let res = apply_tidy_plan_with_report(plan, 300i64)
+
+        // Missing and unwritable destinations are reported per file and do NOT abort moving c.png!
+        assert res.moved_count == 1u64
+        assert res.failures.len() == 2u64
+        assert (std.sys.Fs.read_text("${ok_dir}/c.png")?) == "png-bytes"
+        assert (std.sys.Fs.read_text("${dir}/a.pdf")?) == "pdf-bytes"
+        assert (std.sys.Fs.read_text("${dir}/b.py")?) == "py-bytes"
+
+        // Case 1: Undo must NOT clobber a new file created at original location
+        std.sys.write_text("${dir}/c.png", "BRAND-NEW")?
+        assert (try undo_record(res.record.clone())).is_err()
+        assert (std.sys.Fs.read_text("${dir}/c.png")?) == "BRAND-NEW"
+        assert (std.sys.Fs.read_text("${ok_dir}/c.png")?) == "png-bytes"
+        std.sys.Fs.remove("${dir}/c.png")?
+
+        // Case 2: a file edited after tidy moves back with its edits (a move destroys nothing)
+        std.sys.write_text("${ok_dir}/c.png", "PNG-EDITS")?
+        assert (try undo_record(res.record.clone())).is_ok()
+        assert (std.sys.Fs.read_text("${dir}/c.png")?) == "PNG-EDITS"
+        assert !(std.sys.Fs.exists("${ok_dir}/c.png")?)
+
+        // Case 3: Cross-volume copy+remove helper works and refuses to overwrite existing targets
+        let xsrc = "${dir}/xvol.txt"
+        let xdst = "${ok_dir}/xvol.txt"
+        std.sys.write_text(xsrc, "cross-vol")?
+        move_via_copy_and_remove(xsrc, xdst)?
+        assert !(std.sys.Fs.exists(xsrc)?) && (std.sys.Fs.read_text(xdst)?) == "cross-vol"
+        std.sys.write_text(xsrc, "second")?
+        assert (try move_via_copy_and_remove(xsrc, xdst)).is_err()
+        assert (std.sys.Fs.read_text(xdst)?) == "cross-vol"
+    }
+}
+
+test "global search returns folders, filenames, content snippets, workspaces and bookmarks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_fs_search")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("${root}/Needle folder")?
+        std.sys.write_text("${root}/needle.txt", "plain")?
+        std.sys.write_text("${root}/notes.txt", "first line\r\nUse NEEDLE here\r\n")?
+        let workspaces: Vec<cp.core.WorkspaceDef> = [cp.core.WorkspaceDef { id: 7u64, name: "Needle workspace" }]
+        let bookmarks: Vec<cp.core.BookmarkEntry> = [cp.core.BookmarkEntry { title: "Needle bookmark", url: "https://example.invalid/" }]
+        let hits = global_search([root.clone()], " NeEdLe ", workspaces, bookmarks, 10u64)
+        assert hits.len() == 5u64
+        let found = Set.new<str>()
+        for i in 0u64..hits.len() {
+            let hit = hits[i]
+            found.insert(hit.path_or_url.clone())
+            match hit.title {
+                "Needle folder" => {
+                    assert hit.path_or_url == "${root}/Needle folder"
+                    assert hit.kind == .Folder && hit.title == "Needle folder"
+                }
+                "needle.txt" => {
+                    assert hit.path_or_url == "${root}/needle.txt"
+                    assert hit.kind == .Document && hit.match_line == "" && hit.match_len == 0u64
+                }
+                "notes.txt" => {
+                    assert hit.path_or_url == "${root}/notes.txt"
+                    assert hit.kind == .Document && hit.match_line == "Use NEEDLE here"
+                    assert hit.match_start == 4u64 && hit.match_len == 6u64
+                }
+                "Needle workspace" => {
+                    assert hit.path_or_url == "workspace://7"
+                    assert hit.kind == .Workspace && hit.title == "Needle workspace"
+                }
+                "Needle bookmark" => {
+                    assert hit.path_or_url == "https://example.invalid/"
+                    assert hit.kind == .Bookmark && hit.subtitle == "example.invalid"
+                }
+                _ => assert false
+            }
+        }
+        assert found.len() == 5u64
+        assert global_search([root.clone()], "needle", workspaces, bookmarks, 1u64).len() == 1u64
+        assert global_search([root.clone()], " ", workspaces, bookmarks, 10u64).is_empty()
+    }
+}
+
+test "smart clean scans a fake home and explicit downloads directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_fs_clean")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = "${root}/home"
+        let downloads = "${root}/incoming"
+        let cache = "${home}/.npm"
+        std.sys.Fs.make_dir_all(cache)?
+        std.sys.Fs.make_dir_all("${home}/Desktop")?
+        std.sys.Fs.make_dir_all(downloads)?
+        std.sys.write_text("${cache}/package", "cache!")?
+        std.sys.write_text("${home}/Desktop/report.txt", "abc")?
+        let duplicate = "${downloads}/report copy.txt"
+        std.sys.write_text(duplicate, "abc")?
+        std.sys.write_text("${downloads}/report copy.crdownload", "partial")?
+
+        let (disk, candidates) = scan_smart_clean(home, downloads, 0i64)
+        assert candidates.len() == 2u64
+        assert candidates[0].category == .DeveloperCaches && candidates[0].safety == .SafeToClear && candidates[0].selected
+        assert candidates[0].total_bytes == 6u64 && candidates[0].paths.len() == 1u64 && candidates[0].paths[0] == cache
+        assert candidates[1].category == .Duplicates && candidates[1].safety == .YourCall && !candidates[1].selected
+        assert candidates[1].total_bytes == 3u64 && candidates[1].paths.len() == 1u64 && candidates[1].paths[0] == duplicate
+        assert disk.user_files_bytes == 13u64 && disk.reclaimable_bytes == 9u64 && disk.used_bytes == 22u64
+        assert (std.sys.Fs.read_text(duplicate)?) == "abc" && (std.sys.Fs.read_text("${cache}/package")?) == "cache!"
+    }
+}
+
+test "apps and packages are not folders, sort naturally, and merged directories deduplicate" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_fs_apps")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let dir_a = "${root}/a"
+        let dir_b = "${root}/b"
+        std.sys.Fs.make_dir_all("${dir_a}/App 10.app/Contents")?
+        std.sys.Fs.make_dir_all("${dir_a}/App 2.app/Contents")?
+        std.sys.Fs.make_dir_all("${dir_a}/Notes.rtfd")?
+        std.sys.Fs.make_dir_all("${dir_a}/Utilities")?
+        std.sys.Fs.make_dir_all("${dir_b}/App 2.app/Contents")?
+        std.sys.Fs.make_dir_all("${dir_b}/Calculator.app/Contents")?
+        std.sys.Fs.make_dir_all("${dir_b}/Utilities")?
+
+        let merged = list_merged_directories([dir_a.clone(), dir_b.clone()], false, .Name, true, "")
+        assert merged.len() == 5u64
+        assert merged[0].name == "App 2.app" && merged[0].display_name == "App 2"
+        assert merged[0].path == "${dir_a}/App 2.app"
+        assert !merged[0].is_dir && merged[0].is_app && merged[0].is_package && merged[0].category == .Application
+        assert !cp.core.FsEntry.is_expandable_dir(merged[0])
+
+        assert merged[1].name == "App 10.app" && merged[1].display_name == "App 10"
+        assert merged[2].name == "Calculator.app" && merged[2].path == "${dir_b}/Calculator.app"
+        assert merged[3].name == "Notes.rtfd" && !merged[3].is_dir && !merged[3].is_app && merged[3].is_package
+        assert merged[4].name == "Utilities" && merged[4].is_dir && cp.core.FsEntry.is_expandable_dir(merged[4])
+
+        assert merged_app_dirs("/Applications").len() == 3u64
+        assert merged_app_dirs("/Applications/Utilities").len() == 2u64
+        assert merged_app_dirs("/System/Applications/Utilities").len() == 2u64
+        assert merged_app_dirs(dir_a).len() == 1u64
+
+        // On macOS, /Applications merges /System/Applications and /Applications/Utilities merges system Utilities.
+        if path_exists("/System/Applications") {
+            let apps = list_directory("/Applications", false, .Name, true, "")
+            let saw_calc = false
+            let safari_count = 0u64
+            for ent in apps {
+                if ent.name == "Calculator.app" {
+                    saw_calc = true
+                    assert !ent.is_dir && ent.is_app && ent.display_name == "Calculator"
+                }
+                if ent.name == "Safari.app" {
+                    safari_count += 1u64
+                    assert !ent.is_dir && ent.is_app && ent.display_name == "Safari"
+                }
+            }
+            assert saw_calc
+            assert safari_count <= 1u64
+        }
+    }
+}
+
+test "real created_ns, added_ns, and modified_ns are distinct and not conflated with ctime" {
+    provide { std.sys.Host, CpFsDates } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-dates")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let src_dir = "${root}/cp2test-src"
+        let dst_dir = "${root}/cp2test-dst"
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(dst_dir)?
+
+        let f_src = "${src_dir}/cp2test-sample.txt"
+        std.sys.write_text(f_src, "hello dates")?
+
+        // On APFS/Darwin, setting mtime earlier than birth lowers birth to that time (2020-01-15),
+        // then setting mtime forward to 2023-06-15 leaves birth=2020, mtime=2023, added=now.
+        let t_2020_ns: i64 = 1_579_046_400i64 * 1_000_000_000i64
+        let t_2023_ns: i64 = 1_686_787_200i64 * 1_000_000_000i64
+        let ft_2020 = std.sys.FileTime.At(std.time.Timestamp { ns: t_2020_ns })
+        let ft_2023 = std.sys.FileTime.At(std.time.Timestamp { ns: t_2023_ns })
+        std.sys.Fs.set_times(f_src, ft_2020, ft_2020)?
+        std.sys.Fs.set_times(f_src, ft_2023, ft_2023)?
+
+        let f_dst = "${dst_dir}/cp2test-sample.txt"
+        std.sys.Fs.rename(f_src, f_dst)?
+
+        let entries = list_directory_with_dates(dst_dir, false, .DateCreated, true, "")
+        assert entries.len() == 1u64
+        let e = entries[0]
+        assert e.created_ns == t_2020_ns
+        assert e.modified_ns == t_2023_ns
+        assert e.added_ns > t_2023_ns
+        assert e.created_ns != e.modified_ns
+        assert e.created_ns != e.added_ns
+        assert e.modified_ns != e.added_ns
+
+        // Plain list_directory (without CpFsDates) must not forge created_ns/added_ns from ctime.
+        let plain = list_directory(dst_dir, false, .Name, true, "")
+        assert plain.len() == 1u64
+        assert plain[0].created_ns == 0i64
+        assert plain[0].added_ns == 0i64
+    }
+}

@@ -1,0 +1,881 @@
+namespace cp.tools
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum DockerItemKind {
+    StoppedContainer
+    UnusedImage
+    DanglingImage
+    BuildCache
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DockerCleanItem {
+    pub id: str = ""
+    pub short_id: str = ""
+    pub kind: DockerItemKind = .StoppedContainer
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub size_bytes: u64 = 0u64
+    pub held_image_id: str = ""
+    pub held_image_ref: str = ""
+    pub held_image_bytes: u64 = 0u64
+    pub held_image_shared: u64 = 0u64
+    pub last_used: str = ""
+    pub selected: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DockerVolumesSummary {
+    pub count: u64 = 0u64
+    pub active_count: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    pub display_size: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DockerDaemonStatus {
+    NotRunning
+    TimedOut
+    Ready
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DockerCleanReport {
+    pub status: DockerDaemonStatus = .NotRunning
+    pub provider: str = ""
+    pub server_version: str = ""
+    pub socket_path: str = ""
+    pub items: Vec<DockerCleanItem> = []
+    pub volumes: DockerVolumesSummary = DockerVolumesSummary {}
+    pub reclaimable_bytes: u64 = 0u64
+    pub note: str = ""
+}
+
+@derive(Eq, Show)
+pub struct DockerDeleteCommand {
+    pub kind: DockerItemKind = .StoppedContainer
+    pub id: str = ""
+    pub label: str = ""
+    pub argv: Vec<str> = []
+    pub stdin_data: str = ""
+}
+
+priv struct ParsedDockerImage {
+    id: str = ""
+    short_id: str = ""
+    refs: Vec<str> = []
+    primary_ref: str = ""
+    is_dangling: bool = false
+    size_bytes: u64 = 0u64
+    created_since: str = ""
+}
+
+priv struct ParsedDockerContainer {
+    id: str = ""
+    short_id: str = ""
+    name: str = ""
+    image_raw: str = ""
+    state: str = ""
+    status: str = ""
+    writable_bytes: u64 = 0u64
+    matched_img_idx: Option<u64> = .None
+}
+
+pub fn docker_short_id(raw_id: str) -> str {
+    let trimmed = raw_id.trim()
+    let body = if trimmed.starts_with("sha256:") && trimmed.len() > 7u64 {
+        let rest: view str = trimmed[7u64..]
+        rest.to_owned()
+    } else {
+        trimmed
+    }
+    if body.len() > 12u64 {
+        let end = body.floor_char_boundary(12u64)
+        let cut: view str = body[0u64..end]
+        cut.to_owned()
+    } else {
+        body
+    }
+}
+
+priv fn docker_strip_sha_prefix(raw: str) -> str {
+    let t = cp.core.ascii_lower(raw.trim())
+    if t.starts_with("sha256:") && t.len() > 7u64 {
+        let rest: view str = t[7u64..]
+        rest.to_owned()
+    } else {
+        t
+    }
+}
+
+priv fn docker_normalize_image_ref(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("docker.io/library/") && s.len() > 18u64 {
+        let rest: view str = s[18u64..]
+        return rest.to_owned()
+    }
+    if s.starts_with("docker.io/") && s.len() > 10u64 {
+        let rest: view str = s[10u64..]
+        return rest.to_owned()
+    }
+    s
+}
+
+/// Parses Docker CLI human-readable byte sizes such as:
+/// "0B", "412MB", "412.5 MB", "5.2GB", "3.2GB", "128KiB", "24.5MB (virtual 436MB)".
+pub fn parse_docker_size_bytes(raw: str) -> u64 {
+    let s = raw.trim()
+    if s.is_empty() {
+        return 0u64
+    }
+    // Strip trailing "(virtual ...)" or "(95%)" suffixes.
+    let head = if (try s.find("(")) is .Ok(pos) {
+        let sub: view str = s[0u64..pos]
+        sub.to_owned().trim()
+    } else {
+        s
+    }
+    if head.is_empty() {
+        return 0u64
+    }
+
+    let i = 0u64
+    let int_part = 0u64
+    let frac_part = 0u64
+    let frac_scale = 1u64
+    let seen_digit = false
+    let in_frac = false
+
+    while i < head.len() {
+        let b = head.byte(i)
+        if b >= '0' && b <= '9' {
+            seen_digit = true
+            let d = (b - '0').to_u64()
+            if !in_frac {
+                if int_part < 1_000_000_000_000u64 {
+                    int_part = int_part * 10u64 + d
+                }
+            } else if frac_scale < 1_000_000u64 {
+                frac_part = frac_part * 10u64 + d
+                frac_scale = frac_scale * 10u64
+            }
+            i += 1u64
+        } else if b == '.' && !in_frac {
+            in_frac = true
+            i += 1u64
+        } else {
+            break
+        }
+    }
+
+    if !seen_digit {
+        return 0u64
+    }
+
+    let unit_view: view str = head[i..]
+    let unit = cp.core.ascii_lower(unit_view.to_owned().trim())
+    let mult: u64 = match unit {
+        "" | "b" => 1u64
+        "kb" | "k" => 1_000u64
+        "kib" => 1_024u64
+        "mb" | "m" => 1_000_000u64
+        "mib" => 1_048_576u64
+        "gb" | "g" => 1_000_000_000u64
+        "gib" => 1_073_741_824u64
+        "tb" | "t" => 1_000_000_000_000u64
+        "tib" => 1_099_511_627_776u64
+        _ => 1u64
+    }
+
+    let u64_max = 18_446_744_073_709_551_615u64
+    if int_part > u64_max / mult {
+        return u64_max
+    }
+    let base = int_part * mult
+    let rem_add = (frac_part * mult) / frac_scale
+    if rem_add > u64_max - base {
+        return u64_max
+    }
+    base + rem_add
+}
+
+priv fn docker_is_stopped_state(state_low: str) -> bool {
+    state_low == "exited" || state_low == "created" || state_low == "dead"
+}
+
+priv fn docker_is_safe_id(raw_id: str) -> bool {
+    let s = raw_id.trim()
+    if s.is_empty() || s.starts_with("-") {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == ':'
+            || b == '_'
+            || b == '-'
+            || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_docker_images(images_out: str) -> Vec<ParsedDockerImage> {
+    let out: Vec<ParsedDockerImage> = []
+    let id_to_idx: Map<str, u64> = Map.new()
+    let lines = images_out.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let cols = line.split("\t")
+        if cols.len() < 4u64 {
+            continue
+        }
+        let id = cols[0].trim()
+        if id.is_empty() || id == "IMAGE ID" || id == "ID" {
+            continue
+        }
+        let repo = cols[1].trim()
+        let tag = cols[2].trim()
+        let size_bytes = parse_docker_size_bytes(cols[3])
+        let created_since = if cols.len() >= 5u64 { cols[4].trim() } else { "" }
+
+        let is_none = (repo.is_empty() || repo == "<none>") && (tag.is_empty() || tag == "<none>")
+        let ref_str = if is_none {
+            "<none>"
+        } else if tag.is_empty() || tag == "<none>" {
+            repo.clone()
+        } else {
+            "${repo}:${tag}"
+        }
+
+        if id_to_idx.lookup(id) is .Some(existing_idx) {
+            if !is_none && !out[existing_idx].refs.contains(ref_str) {
+                out[existing_idx].refs.push(ref_str.clone())
+                if out[existing_idx].is_dangling {
+                    out[existing_idx].is_dangling = false
+                    out[existing_idx].primary_ref = ref_str
+                }
+            }
+            if size_bytes > out[existing_idx].size_bytes {
+                out[existing_idx].size_bytes = size_bytes
+            }
+        } else {
+            let idx = out.len()
+            id_to_idx.insert(id.clone(), idx)
+            let refs: Vec<str> = []
+            if !is_none {
+                refs.push(ref_str.clone())
+            }
+            out.push(ParsedDockerImage {
+                id: id.clone(),
+                short_id: docker_short_id(id),
+                refs,
+                primary_ref: ref_str,
+                is_dangling: is_none,
+                size_bytes,
+                created_since,
+            })
+        }
+    }
+    out
+}
+
+priv fn match_container_to_image(image_raw: str, images: Vec<ParsedDockerImage>) -> Option<u64> {
+    let raw = image_raw.trim()
+    if raw.is_empty() {
+        return .None
+    }
+    let norm = docker_normalize_image_ref(raw)
+    let raw_hex = docker_strip_sha_prefix(raw)
+    let with_latest = if !norm.contains(":") { "${norm}:latest" } else { norm.clone() }
+
+    for i in 0u64..images.len() {
+        let img = images[i]
+        let img_hex = docker_strip_sha_prefix(img.id)
+        if !raw_hex.is_empty() && (raw_hex == img_hex || (raw_hex.len() >= 12u64 && img_hex.starts_with(raw_hex))) {
+            return .Some(i)
+        }
+        for r in img.refs {
+            let rnorm = docker_normalize_image_ref(r)
+            if rnorm == norm || rnorm == with_latest {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_docker_containers(ps_out: str, images: Vec<ParsedDockerImage>) -> Vec<ParsedDockerContainer> {
+    let out: Vec<ParsedDockerContainer> = []
+    let lines = ps_out.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let cols = line.split("\t")
+        if cols.len() < 4u64 {
+            continue
+        }
+        let id = cols[0].trim()
+        if id.is_empty() || id == "CONTAINER ID" || id == "ID" {
+            continue
+        }
+        let raw_name = cols[1].trim()
+        let name = if raw_name.starts_with("/") && raw_name.len() > 1u64 {
+            let rest: view str = raw_name[1u64..]
+            rest.to_owned()
+        } else if raw_name.is_empty() {
+            docker_short_id(id)
+        } else {
+            raw_name
+        }
+        let image_raw = cols[2].trim()
+        let state = cp.core.ascii_lower(cols[3].trim())
+        let status = if cols.len() >= 5u64 { cols[4].trim() } else { state.clone() }
+        let writable_bytes = if cols.len() >= 6u64 { parse_docker_size_bytes(cols[5]) } else { 0u64 }
+        let matched = match_container_to_image(image_raw, images)
+        out.push(ParsedDockerContainer {
+            id: id.clone(),
+            short_id: docker_short_id(id),
+            name,
+            image_raw,
+            state,
+            status,
+            writable_bytes,
+            matched_img_idx: matched,
+        })
+    }
+    out
+}
+
+priv fn docker_strip_trailing_star(raw: str) -> str {
+    let s = raw.trim()
+    if s.ends_with("*") && s.len() > 1u64 {
+        let head: view str = s[0u64..(s.len() - 1u64)]
+        head.to_owned()
+    } else {
+        s
+    }
+}
+
+priv fn docker_split_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    let n = line.len()
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+            i += 1u64
+        }
+        let start = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' {
+            i += 1u64
+        }
+        if i > start {
+            let tok: view str = line[start..i]
+            out.push(tok.to_owned())
+        }
+    }
+    out
+}
+
+priv fn push_build_cache_record(
+    mut out: Vec<DockerCleanItem>,
+    mut seen_ids: Set<str>,
+    id: str,
+    reclaimable: bool,
+    size_bytes: u64,
+    desc: str,
+    last_used: str,
+    cache_type: str,
+) {
+    let clean_id = docker_strip_trailing_star(id)
+    if clean_id.is_empty() || !docker_is_safe_id(clean_id) || !reclaimable || size_bytes == 0u64 {
+        return
+    }
+    if seen_ids.contains(clean_id) {
+        return
+    }
+    seen_ids.insert(clean_id.clone())
+    let sid = docker_short_id(clean_id)
+    let title = if !desc.is_empty() {
+        "build cache — ${cp.core.clip_str(desc, 64u64)}"
+    } else {
+        "build cache ${sid}"
+    }
+    let typ = if cache_type.is_empty() { "BuildKit cache" } else { cache_type }
+    let used_part = if last_used.is_empty() { "" } else { " · Last used ${last_used}" }
+    let subtitle = "${typ}${used_part} · ID ${sid}"
+    out.push(DockerCleanItem {
+        id: clean_id,
+        short_id: sid,
+        kind: .BuildCache,
+        title,
+        subtitle,
+        size_bytes,
+        last_used: last_used.clone(),
+        selected: false,
+    })
+}
+
+/// Parses both `docker builder du --verbose` (key: value blocks) and compact `docker builder du` table rows.
+pub fn parse_docker_builder_du(builder_du_out: str) -> Vec<DockerCleanItem> {
+    let out: Vec<DockerCleanItem> = []
+    let seen_ids: Set<str> = Set.new()
+    let lines = builder_du_out.lines()
+
+    // Detect verbose block format ("ID:" lines).
+    let has_verbose = false
+    for i in 0u64..lines.len() {
+        if lines[i].trim().starts_with("ID:") {
+            has_verbose = true
+            break
+        }
+    }
+
+    if has_verbose {
+        let cur_id = ""
+        let cur_reclaimable = true
+        let cur_size = 0u64
+        let cur_desc = ""
+        let cur_last_used = ""
+        let cur_created = ""
+        let cur_type = ""
+
+        for i in 0u64..lines.len() {
+            let line = lines[i].trim()
+            if line.is_empty() {
+                if !cur_id.is_empty() {
+                    let used = if !cur_last_used.is_empty() { cur_last_used } else { cur_created }
+                    push_build_cache_record(mut out, mut seen_ids, cur_id, cur_reclaimable, cur_size, cur_desc, used, cur_type)
+                    cur_id = ""
+                    cur_reclaimable = true
+                    cur_size = 0u64
+                    cur_desc = ""
+                    cur_last_used = ""
+                    cur_created = ""
+                    cur_type = ""
+                }
+                continue
+            }
+            if line.starts_with("ID:") {
+                if !cur_id.is_empty() {
+                    let used = if !cur_last_used.is_empty() { cur_last_used } else { cur_created }
+                    push_build_cache_record(mut out, mut seen_ids, cur_id, cur_reclaimable, cur_size, cur_desc, used, cur_type)
+                }
+                let rest: view str = line[3u64..]
+                cur_id = rest.to_owned().trim()
+                cur_reclaimable = true
+                cur_size = 0u64
+                cur_desc = ""
+                cur_last_used = ""
+                cur_created = ""
+                cur_type = ""
+            } else if line.starts_with("Reclaimable:") {
+                let rest: view str = line[12u64..]
+                cur_reclaimable = cp.core.ascii_lower(rest.to_owned().trim()) != "false"
+            } else if line.starts_with("Size:") {
+                let rest: view str = line[5u64..]
+                cur_size = parse_docker_size_bytes(rest.to_owned())
+            } else if line.starts_with("Description:") {
+                let rest: view str = line[12u64..]
+                cur_desc = rest.to_owned().trim()
+            } else if line.starts_with("Last used:") {
+                let rest: view str = line[10u64..]
+                cur_last_used = rest.to_owned().trim()
+            } else if line.starts_with("Created at:") {
+                let rest: view str = line[11u64..]
+                cur_created = rest.to_owned().trim()
+            } else if line.starts_with("Type:") {
+                let rest: view str = line[5u64..]
+                cur_type = rest.to_owned().trim()
+            }
+        }
+        if !cur_id.is_empty() {
+            let used = if !cur_last_used.is_empty() { cur_last_used } else { cur_created }
+            push_build_cache_record(mut out, mut seen_ids, cur_id, cur_reclaimable, cur_size, cur_desc, used, cur_type)
+        }
+        return out
+    }
+
+    // Compact table fallback: "ID   RECLAIMABLE   SIZE   LAST ACCESSED"
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("ID") || line.starts_with("Reclaimable:") || line.starts_with("Total:") || line.starts_with("Shared:") || line.starts_with("Private:") {
+            continue
+        }
+        let toks = docker_split_ws(line)
+        if toks.len() < 3u64 {
+            continue
+        }
+        let id = toks[0]
+        let rec_low = cp.core.ascii_lower(toks[1])
+        if rec_low != "true" && rec_low != "false" {
+            continue
+        }
+        let reclaimable = rec_low == "true"
+        let size_bytes = parse_docker_size_bytes(toks[2])
+        let last_used_parts: Vec<str> = []
+        for k in 3u64..toks.len() {
+            last_used_parts.push(toks[k].clone())
+        }
+        let last_used = std.text.join(last_used_parts, " ")
+        push_build_cache_record(mut out, mut seen_ids, id, reclaimable, size_bytes, "", last_used, "BuildKit cache")
+    }
+    out
+}
+
+/// Parses `docker system df --format "{{.Type}}\t{{.TotalCount}}\t{{.Active}}\t{{.Size}}\t{{.Reclaimable}}"`
+/// for the protected Volumes summary (informational ONLY).
+pub fn parse_docker_volumes_summary(df_out: str) -> DockerVolumesSummary {
+    let lines = df_out.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let cols = line.split("\t")
+        if cols.len() < 4u64 {
+            continue
+        }
+        let typ_low = cp.core.ascii_lower(cols[0].trim())
+        if typ_low.contains("volume") {
+            let count = std.num.parse_u64(cols[1].trim()) ?? 0u64
+            let active = std.num.parse_u64(cols[2].trim()) ?? 0u64
+            let total_bytes = parse_docker_size_bytes(cols[3])
+            let disp = if total_bytes > 0u64 { cp.core.format_bytes(total_bytes) } else { "0 B" }
+            return DockerVolumesSummary {
+                count,
+                active_count: active,
+                total_bytes,
+                display_size: disp,
+            }
+        }
+    }
+    DockerVolumesSummary {}
+}
+
+priv fn docker_kind_order(k: DockerItemKind) -> u64 {
+    match k {
+        .StoppedContainer => 0u64
+        .DanglingImage => 1u64
+        .UnusedImage => 2u64
+        .BuildCache => 3u64
+    }
+}
+
+/// Builds a complete, safe `DockerCleanReport` from Docker CLI outputs.
+/// Every item starts UNCHECKED (`selected: false`).
+/// Volumes are returned strictly as informational `volumes` (never in `items`, never in `reclaimable_bytes`).
+pub fn parse_docker_clean_report(
+    provider: str,
+    server_version: str,
+    socket_path: str,
+    ps_out: str,
+    images_out: str,
+    builder_du_out: str,
+    df_out: str,
+) -> DockerCleanReport {
+    let images = parse_docker_images(images_out)
+    let containers = parse_docker_containers(ps_out, images)
+
+    let running_refs = Vec.filled(images.len(), 0u64)
+    let stopped_refs = Vec.filled(images.len(), 0u64)
+    for c in containers {
+        if c.matched_img_idx is .Some(idx) && idx < images.len() {
+            if docker_is_stopped_state(c.state) {
+                stopped_refs[idx] += 1u64
+            } else {
+                running_refs[idx] += 1u64
+            }
+        }
+    }
+
+    let items: Vec<DockerCleanItem> = []
+    let reclaimable_bytes = 0u64
+    let counted_held_imgs: Set<u64> = Set.new()
+
+    // 1. Stopped containers (Exited / Created / Dead) with explicit freed-image reporting
+    for c in containers {
+        if !docker_is_stopped_state(c.state) {
+            continue
+        }
+        reclaimable_bytes += c.writable_bytes
+        if c.matched_img_idx is .Some(idx) && idx < images.len() {
+            let img = images[idx]
+            let img_label = if img.is_dangling { "<none> (${img.short_id})" } else { img.primary_ref.clone() }
+            if running_refs[idx] == 0u64 {
+                let s_refs = stopped_refs[idx]
+                if !counted_held_imgs.contains(idx) {
+                    counted_held_imgs.insert(idx)
+                    reclaimable_bytes += img.size_bytes
+                }
+                let title = if s_refs <= 1u64 {
+                    "container ${c.name} (stopped) — would free image ${img_label} (${cp.core.format_bytes(img.size_bytes)})"
+                } else {
+                    "container ${c.name} (stopped) — holds image ${img_label} (${cp.core.format_bytes(img.size_bytes)}, shared by ${s_refs} stopped containers)"
+                }
+                let subtitle = "${c.status} · Container ${c.short_id}"
+                items.push(DockerCleanItem {
+                    id: c.id.clone(),
+                    short_id: c.short_id.clone(),
+                    kind: .StoppedContainer,
+                    title,
+                    subtitle,
+                    size_bytes: img.size_bytes + c.writable_bytes,
+                    held_image_id: img.id.clone(),
+                    held_image_ref: img_label,
+                    held_image_bytes: img.size_bytes,
+                    held_image_shared: s_refs,
+                    last_used: c.status.clone(),
+                    selected: false,
+                })
+            } else {
+                let title = "container ${c.name} (stopped) — image ${img_label} in use by running container"
+                let subtitle = "${c.status} · Container ${c.short_id}"
+                items.push(DockerCleanItem {
+                    id: c.id.clone(),
+                    short_id: c.short_id.clone(),
+                    kind: .StoppedContainer,
+                    title,
+                    subtitle,
+                    size_bytes: c.writable_bytes,
+                    held_image_id: img.id.clone(),
+                    held_image_ref: img_label,
+                    held_image_bytes: 0u64,
+                    held_image_shared: 0u64,
+                    last_used: c.status.clone(),
+                    selected: false,
+                })
+            }
+        } else {
+            let title = "container ${c.name} (stopped) — image ${c.image_raw}"
+            let subtitle = "${c.status} · Container ${c.short_id}"
+            items.push(DockerCleanItem {
+                id: c.id.clone(),
+                short_id: c.short_id.clone(),
+                kind: .StoppedContainer,
+                title,
+                subtitle,
+                size_bytes: c.writable_bytes,
+                last_used: c.status.clone(),
+                selected: false,
+            })
+        }
+    }
+
+    // 2. Unused & untagged/dangling images (not referenced by any running or stopped container)
+    for i in 0u64..images.len() {
+        if running_refs[i] > 0u64 || stopped_refs[i] > 0u64 {
+            continue
+        }
+        let img = images[i]
+        reclaimable_bytes += img.size_bytes
+        let kind: DockerItemKind = if img.is_dangling { .DanglingImage } else { .UnusedImage }
+        let title = if img.is_dangling {
+            "dangling image <none> (${img.short_id})"
+        } else {
+            "unused image ${img.primary_ref}"
+        }
+        let created_note = if img.created_since.is_empty() { "" } else { " · Created ${img.created_since}" }
+        let subtitle = if img.is_dangling {
+            "Untagged & unreferenced${created_note}"
+        } else {
+            "Not used by any container${created_note} · ID ${img.short_id}"
+        }
+        items.push(DockerCleanItem {
+            id: img.id.clone(),
+            short_id: img.short_id.clone(),
+            kind,
+            title,
+            subtitle,
+            size_bytes: img.size_bytes,
+            last_used: img.created_since.clone(),
+            selected: false,
+        })
+    }
+
+    // 3. Build cache entries
+    let cache_items = parse_docker_builder_du(builder_du_out)
+    for ci in cache_items {
+        reclaimable_bytes += ci.size_bytes
+        items.push(ci.clone())
+    }
+
+    // Sort by section kind then largest first
+    items.sort_by { a, b =>
+        let ka = docker_kind_order(a.kind)
+        let kb = docker_kind_order(b.kind)
+        if ka < kb { .Less }
+        else if ka > kb { .Greater }
+        else if a.size_bytes > b.size_bytes { .Less }
+        else if a.size_bytes < b.size_bytes { .Greater }
+        else if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    }
+
+    let volumes = parse_docker_volumes_summary(df_out)
+
+    DockerCleanReport {
+        status: .Ready,
+        provider: provider.clone(),
+        server_version: server_version.clone(),
+        socket_path: socket_path.clone(),
+        items,
+        volumes,
+        reclaimable_bytes,
+        note: "",
+    }
+}
+
+/// Validates that a planned Docker deletion command satisfies every safety invariant:
+/// - Never passes `-f` or `--force`
+/// - Never runs `docker system prune` or `docker image prune`
+/// - Never touches Docker volumes
+/// - Always targets an explicit ticked ID
+pub fn validate_docker_delete_command(cmd: DockerDeleteCommand) -> bool {
+    if cmd.argv.is_empty() || !docker_is_safe_id(cmd.id) {
+        return false
+    }
+    for arg in cmd.argv {
+        let low = cp.core.ascii_lower(arg.trim())
+        if low == "-f" || low == "--force" || low == "system" || low == "volume" || low == "volumes" {
+            return false
+        }
+    }
+    match cmd.kind {
+        .StoppedContainer => {
+            cmd.argv.len() == 2u64 && cmd.argv[0] == "rm" && cmd.argv[1] == cmd.id
+        }
+        .UnusedImage | .DanglingImage => {
+            cmd.argv.len() == 2u64 && cmd.argv[0] == "rmi" && cmd.argv[1] == cmd.id
+        }
+        .BuildCache => {
+            cmd.argv.len() == 4u64
+                && cmd.argv[0] == "builder"
+                && cmd.argv[1] == "prune"
+                && cmd.argv[2] == "--filter"
+                && cmd.argv[3] == "id=${cmd.id}"
+        }
+    }
+}
+
+/// Builds the exact deletion commands for ONLY the user-ticked Docker items.
+/// Order: stopped containers (`docker rm <id>`), then images (`docker rmi <id>`),
+/// then build cache (`docker builder prune --filter id=<id>` with `"y\n"` on stdin).
+/// Never uses `-f` / `--force`, never runs blanket `prune`, never deletes volumes.
+pub fn build_docker_delete_commands(items: Vec<DockerCleanItem>) -> Vec<DockerDeleteCommand> {
+    let containers: Vec<DockerDeleteCommand> = []
+    let images: Vec<DockerDeleteCommand> = []
+    let caches: Vec<DockerDeleteCommand> = []
+
+    for item in items {
+        if !item.selected || !docker_is_safe_id(item.id) {
+            continue
+        }
+        let cmd = match item.kind {
+            .StoppedContainer => DockerDeleteCommand {
+                kind: .StoppedContainer,
+                id: item.id.clone(),
+                label: item.title.clone(),
+                argv: ["rm", item.id.clone()],
+                stdin_data: "",
+            }
+            .UnusedImage => DockerDeleteCommand {
+                kind: .UnusedImage,
+                id: item.id.clone(),
+                label: item.title.clone(),
+                argv: ["rmi", item.id.clone()],
+                stdin_data: "",
+            }
+            .DanglingImage => DockerDeleteCommand {
+                kind: .DanglingImage,
+                id: item.id.clone(),
+                label: item.title.clone(),
+                argv: ["rmi", item.id.clone()],
+                stdin_data: "",
+            }
+            .BuildCache => DockerDeleteCommand {
+                kind: .BuildCache,
+                id: item.id.clone(),
+                label: item.title.clone(),
+                argv: ["builder", "prune", "--filter", "id=${item.id}"],
+                stdin_data: "y\n",
+            }
+        }
+        if validate_docker_delete_command(cmd) {
+            match item.kind {
+                .StoppedContainer => containers.push(move cmd)
+                .UnusedImage | .DanglingImage => images.push(move cmd)
+                .BuildCache => caches.push(move cmd)
+            }
+        }
+    }
+
+    let out: Vec<DockerDeleteCommand> = []
+    for c in containers { out.push(c.clone()) }
+    for im in images { out.push(im.clone()) }
+    for ca in caches { out.push(ca.clone()) }
+    out
+}
+
+/// Formats a `DockerDeleteCommand` for human-readable display inside the permanent-deletion confirmation dialog.
+pub fn format_docker_delete_command(cmd: DockerDeleteCommand) -> str {
+    "docker ${std.text.join(cmd.argv, " ")}"
+}
+
+/// Builds a realistic mocked OrbStack report via `parse_docker_clean_report` for tests and offline QA preview.
+pub fn docker_mock_orbstack_report() -> DockerCleanReport {
+    let ps_out = std.text.join([
+        "a1b2c3d4e5f60001\tapi-dev-old\tghcr.io/acme/api-server:v2.4\texited\tExited (0) 3 weeks ago\t18.4MB (virtual 1.84GB)",
+        "b2c3d4e5f6070002\tworker-staging\tpostgres:16-alpine\texited\tExited (0) 2 weeks ago\t4.2MB (virtual 248MB)",
+        "c3d4e5f607080003\tml-eval-run\tpytorch/pytorch:2.4-cuda12\texited\tExited (137) 5 weeks ago\t64MB (virtual 3.16GB)",
+        "d4e5f60708090004\tredis-live\tredis:7-alpine\trunning\tUp 4 days\t1.2MB (virtual 42MB)",
+    ], "\n")
+    let images_out = std.text.join([
+        "sha256:111111111111aaaaaaaa\tghcr.io/acme/api-server\tv2.4\t1.82GB\t4 weeks ago",
+        "sha256:222222222222bbbbbbbb\tpostgres\t16-alpine\t244MB\t6 weeks ago",
+        "sha256:333333333333cccccccc\tpytorch/pytorch\t2.4-cuda12\t3.1GB\t2 months ago",
+        "sha256:444444444444dddddddd\tredis\t7-alpine\t41MB\t3 weeks ago",
+        "sha256:555555555555eeeeeeee\t<none>\t<none>\t412MB\t10 days ago",
+        "sha256:666666666666ffffffff\tnode\t20-bullseye\t1.08GB\t7 weeks ago",
+    ], "\n")
+    let builder_du_out = std.text.join([
+        "ID:             cache7x8y9z0a1b2c",
+        "Reclaimable:    true",
+        "Size:           685MB",
+        "Description:    RUN npm ci --prefer-offline",
+        "Last used:      12 days ago",
+        "Type:           regular",
+        "",
+        "ID:             cache9k0l1m2n3o4p",
+        "Reclaimable:    true",
+        "Size:           214MB",
+        "Description:    RUN cargo build --release",
+        "Last used:      3 weeks ago",
+        "Type:           regular",
+    ], "\n")
+    let df_out = std.text.join([
+        "Images\t6\t4\t6.7GB\t1.49GB (22%)",
+        "Containers\t4\t1\t87.8MB\t86.6MB (98%)",
+        "Local Volumes\t6\t2\t3.2GB\t1.1GB (34%)",
+        "Build Cache\t2\t0\t899MB\t899MB",
+    ], "\n")
+    parse_docker_clean_report(
+        "OrbStack",
+        "27.3.1",
+        "~/.orbstack/run/docker.sock",
+        ps_out,
+        images_out,
+        builder_du_out,
+        df_out,
+    )
+}

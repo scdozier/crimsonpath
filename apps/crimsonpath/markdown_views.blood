@@ -1,0 +1,574 @@
+namespace crimsonpath
+
+priv fn md_type(s: AppState, mut v: ui.View<AppMsg>, pt: f32, face: u8, ink: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(scaled_pt(pt, s.settings.text_scale), face) })
+}
+
+priv fn md_chip(s: AppState, mut v: ui.View<AppMsg>, bg: ui.Color, ink: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(s.theme.card_hover), color: .Some(ink), radius: 7.0,
+        pad: ui.Insets.xy(9.0, 5.0), font: ui.Font.sized(scaled_pt(12.0, s.settings.text_scale), ui.FACE_REGULAR) })
+}
+
+priv fn md_rule(s: AppState, mut v: ui.View<AppMsg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(chrome_soft_divider(s.theme)) })
+    v.rect(key, ui.Box { h: ui.Sizing.fixed(1.0), style: st })
+}
+
+priv fn draw_md_doc_panes(s: AppState, doc: MdParsedDoc, mut v: ui.View<AppMsg>) {
+    let outline_w: f32 = if s.md_mode == .Split { 188.0 } else { 216.0 }
+    // A row, not a grid: grid rows size to content and ran under the status bar.
+    v.row("md_doc_panes", ui.Box { h: ui.Sizing.fill(), gap: 1.0 }) { mut v =>
+        if s.md_mode == .Split {
+            v.row("split_panes", ui.Box { h: ui.Sizing.fill(), gap: 1.0 }) { mut v =>
+                draw_editor_source(s, mut v)
+                md_preview(s, doc, mut v)
+            }
+        } else {
+            md_preview(s, doc, mut v)
+        }
+        if s.md_outline_open {
+            v.col("outline_lane", ui.Box { w: ui.Sizing.fixed(outline_w), h: ui.Sizing.fill() }) { mut v => md_outline(s, doc, mut v) }
+        }
+    }
+}
+
+pub fn draw_markdown_workspace(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let chrome = v.style(ui.Style { bg: .Some(th.canvas_bg) })
+    let has_doc = s.md_open_path.is_some() || s.editor.is_draft || !s.md_text.is_empty()
+    let is_md = has_doc && s.editor.is_markdown
+    let use_cached_doc = is_md && s.md_mode != .Edit && editor_has_valid_md_cache(s)
+    let fallback_doc: Option<MdParsedDoc> = if is_md && s.md_mode != .Edit && !use_cached_doc {
+        .Some(parse_markdown_doc(s.md_text))
+    } else {
+        .None
+    }
+    let parent = match s.md_open_path {
+        .Some(path) => cp.core.path_basename(cp.core.path_parent(path)),
+        .None => if s.editor.is_draft { "Drafts" } else { "Editor" },
+    }
+    let lang_lbl = editor_language_label(s.md_open_path, s.editor.is_markdown, s.editor.is_draft, s.editor.syntax_lang)
+    let line_cnt = if has_doc { editor_line_count(s) } else { 0u64 }
+    let (wc, rmins) = if use_cached_doc {
+        (s.editor.parsed_md_doc.word_count, s.editor.parsed_md_doc.read_mins)
+    } else if fallback_doc is .Some(d) {
+        (d.word_count, d.read_mins)
+    } else {
+        (s.editor.word_count, s.editor.read_mins)
+    }
+    let stats_str = if !has_doc {
+        "Open a file, drop one here, or start a new draft"
+    } else if is_md {
+        "${parent} · ${wc} words · ${rmins} min read"
+    } else {
+        "${parent} · ${lang_lbl} · ${line_cnt} lines"
+    }
+    let header_title = if !has_doc {
+        "Editor"
+    } else if s.md_title.is_empty() {
+        "Untitled"
+    } else {
+        s.md_title.clone()
+    }
+
+    v.col("markdown_workspace", ui.Box { h: ui.Sizing.fill() }) { mut v =>
+        v.row("md_header", ui.Box { style: chrome, gap: 12.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+            v.row("identity", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 10.0 }) { mut v =>
+                chrome_tool(mut v, th, "tree_toggle", .FolderOpen, "Toggle folder tree", s.editor.tree_open, .Editor(.ToggleTree))
+                v.col("doc_meta", ui.Box { w: ui.Sizing.hug(), gap: 2.0 }) { mut v =>
+                    let title = md_type(s, mut v, 15.0, ui.FACE_SEMIBOLD, th.text)
+                    let meta = md_type(s, mut v, 11.5, ui.FACE_REGULAR, th.text_muted)
+                    v.text("title", header_title, title)
+                    v.text("stats", stats_str, meta)
+                }
+            }
+            v.row("actions", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 8.0 }) { mut v =>
+                let standard = md_chip(s, mut v, th.card_alt_bg, th.text_secondary)
+                let primary = md_chip(s, mut v, th.primary_fill, th.on_accent)
+                v.button_styled("new_draft", "New", standard, .Editor(.RequestNewDraft))
+                v.button_styled("open_file", "Open…", standard, .Editor(.RequestOpenFile))
+                if has_doc {
+                    if s.editor.encoding_lossy || s.editor.read_only {
+                        let ro = md_chip(s, mut v, th.warning_soft, th.warning)
+                        v.text("readonly_badge", "Read-Only", ro)
+                        v.button_styled("save_copy", "Save Copy…", primary, .Editor(.RequestSaveCopyUtf8))
+                    } else if s.editor.is_draft {
+                        let draft_badge = md_chip(s, mut v, th.accent_soft, th.accent_bright)
+                        v.text("draft_badge", "Auto-saved Draft", draft_badge)
+                        v.button_styled("discard_draft", "Discard", standard, .Editor(.RequestDiscardDraft))
+                        v.button_styled("save_as", "Save As…", primary, .Editor(.RequestSaveAs))
+                    } else {
+                        if s.md_dirty {
+                            let edited = md_chip(s, mut v, th.warning_soft, th.warning)
+                            v.text("edited", "Edited", edited)
+                            v.button_styled("revert", "Revert", standard, .MdRevert)
+                        }
+                        v.button_styled("save", if s.md_dirty { "Save" } else { "Saved" }, if s.md_dirty { primary } else { standard }, .MdSave)
+                    }
+                    if is_md {
+                        let tray = v.style(ui.Style { bg: .Some(th.card_alt_bg), corners: .Capsule })
+                        v.row("modes", ui.Box { style: tray, w: ui.Sizing.hug(), gap: 2.0, pad: ui.Insets.all(2.0) }) { mut v =>
+                            chrome_tool_inner(mut v, th, "preview", .Eye, "Preview", s.md_mode == .Preview, true, true, .SetMarkdownMode(.Preview))
+                            chrome_tool_inner(mut v, th, "split", .Columns2, "Split view", s.md_mode == .Split, true, true, .SetMarkdownMode(.Split))
+                            chrome_tool_inner(mut v, th, "edit", .Pencil, "Edit source", s.md_mode == .Edit, true, true, .SetMarkdownMode(.Edit))
+                        }
+                        chrome_tool(mut v, th, "outline", .Outline, "Toggle outline", s.md_outline_open, .MdToggleOutline)
+                    }
+                }
+            }
+        }
+        md_rule(s, mut v, "header_rule")
+        if has_doc {
+            draw_editor_readonly_banner(s, mut v)
+        }
+        v.row("md_body", ui.Box { h: ui.Sizing.fill(), gap: 1.0 }) { mut v =>
+            if s.editor.tree_open {
+                draw_editor_tree(s, mut v)
+            }
+            if !has_doc {
+                draw_editor_empty_state(s, mut v)
+            } else if !is_md || s.md_mode == .Edit {
+                draw_editor_source(s, mut v)
+            } else if use_cached_doc {
+                draw_md_doc_panes(s, s.editor.parsed_md_doc, mut v)
+            } else {
+                let doc = fallback_doc ?? parse_markdown_doc(s.md_text)
+                draw_md_doc_panes(s, doc, mut v)
+            }
+        }
+    }
+}
+
+priv fn md_outline(s: AppState, doc: MdParsedDoc, mut v: ui.View<AppMsg>) {
+    let surface = v.style(ui.Style { bg: .Some(s.theme.canvas_bg) })
+    let label = md_type(s, mut v, 11.5, ui.FACE_SEMIBOLD, s.theme.text_secondary)
+    let item = md_chip(s, mut v, ui.Color.clear(), s.theme.text_secondary)
+    v.scroll("md_outline", ui.Box { style: surface, h: ui.Sizing.fill(), gap: 4.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.text("label", "Outline", label)
+        if doc.headings.is_empty() { v.text("empty", "No headings", label) }
+        for h in doc.headings {
+            v.row("heading_${h.line_idx}", ui.Box { pad: ui.Insets.xy((h.level.to_f32() - 1.0) * 6.0, 0.0) }) { mut v =>
+                v.button_box("jump", h.title, ui.Sizing.fill(), ui.Sizing.hug(), item, .MdJumpHeading(h.line_idx))
+            }
+        }
+    }
+}
+
+priv fn md_lane_width(s: AppState) -> f32 {
+    let sidebar = if s.settings.sidebar_hidden { 0.0 } else { clamp_sidebar_w(s.sidebar_w) + SPLITTER_W }
+    let tree = if s.editor.tree_open { EDITOR_TREE_W + 1.0 } else { 0.0 }
+    let outline = if s.md_outline_open { if s.md_mode == .Split { 189.0 } else { 217.0 } } else { 0.0 }
+    let doc_w = s.win_w - sidebar - tree - outline
+    let pane_w = if s.md_mode == .Split { (doc_w - 1.0) / 2.0 } else { doc_w }
+    std.num.max(200.0, std.num.min(680.0, pane_w - 56.0))
+}
+
+priv fn md_preview(s: AppState, doc: MdParsedDoc, mut v: ui.View<AppMsg>) {
+    let surface = v.style(ui.Style { bg: .Some(s.theme.canvas_bg) })
+    let col_w = md_lane_width(s)
+    v.scroll("md_preview", ui.Box { style: surface, h: ui.Sizing.fill(), pad: ui.Insets.xy(28.0, 20.0) }) { mut v =>
+        v.col("center_lane", ui.Box { w: ui.Sizing.fill(), align: .Center }) { mut v =>
+            v.col("document", ui.Box { w: ui.Sizing.fixed(col_w), gap: 11.0 }) { mut v =>
+                if !doc.props.is_empty() {
+                    let max_k = 0u64
+                    let max_v = 0u64
+                    for p in doc.props {
+                        if p.key.len() > max_k { max_k = p.key.len() }
+                        if p.value.len() > max_v { max_v = p.value.len() }
+                    }
+                    let key_w = std.num.clamp(max_k.to_f32() * 7.5 + 16.0, 56.0, 124.0)
+                    let prop_card_w = std.num.min(col_w, std.num.max(260.0, key_w + max_v.to_f32() * 7.8 + 42.0))
+                    let card = v.style(ui.Style { bg: .Some(s.theme.card_bg), corners: .Squircle, radius: 9.0, border: .Some(chrome_soft_divider(s.theme)), border_w: 1.0 })
+                    let label = md_type(s, mut v, 12.0, ui.FACE_MEDIUM, s.theme.text_muted)
+                    let value = md_type(s, mut v, 13.0, ui.FACE_REGULAR, s.theme.text)
+                    v.col("properties", ui.Box { style: card, w: ui.Sizing.fixed(prop_card_w), gap: 3.0, pad: ui.Insets.all(9.0) }) { mut v =>
+                        let tog_st = v.style(ui.Style { hover_bg: .Some(s.theme.card_hover), radius: 6.0 })
+                        v.row("toggle", ui.Box { style: tog_st, h: ui.Sizing.fixed(24.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                            v.on_click(.MdToggleProps)
+                            icon_view_weighted(mut v, "chev", if s.md_props_expanded { .ChevronDown } else { .ChevronRight }, 13.0, 10.5, ui.FACE_SEMIBOLD, s.theme.text_secondary)
+                            chrome_text_cap(mut v, "lbl", "Properties", ui.Sizing.fill(), s.theme.text_secondary, 12.0, ui.FACE_MEDIUM)
+                        }
+                        if s.md_props_expanded {
+                            for i in 0u64..doc.props.len() {
+                                let prop = doc.props[i]
+                                v.grid("prop_${i}", ui.Box { gap: 8.0, pad: ui.Insets.xy(prop.depth.to_f32() * 8.0, 2.0) }, [ui.GridTrack.Fixed { pt: key_w }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+                                    v.text_box("key", prop.key, ui.Sizing.fill(), ui.Sizing.hug(), label)
+                                    v.text_box("value", prop.value, ui.Sizing.fill(), ui.Sizing.hug(), value)
+                                }
+                            }
+                        }
+                    }
+                }
+                for i in 0u64..doc.blocks.len() {
+                    let centered = i < doc.centered.len() && doc.centered[i]
+                    v.col("block_${i}", ui.Box {}) { mut v => md_block(s, doc.blocks[i], i, mut v, centered, col_w) }
+                }
+            }
+        }
+    }
+}
+
+priv fn md_prose(s: AppState, spans: Vec<MdSpan>, mut v: ui.View<AppMsg>, pt: f32, face: u8, ink: ui.Color, align: ui.TextAlign, checked: bool, width: f32) {
+    let size = scaled_pt(pt, s.settings.text_scale)
+    // Body text always goes through md_flow so every paragraph has the same line spacing;
+    // only a single-style heading is left to the layout engine.
+    if pt < 16.0 || !md_is_plain(spans) {
+        md_flow(s, mut v, spans, size, face, ink, align, checked, width)
+        return
+    }
+    let text = ""
+    for span in spans {
+        if checked || span.kind == .Strike || span.strike {
+            text.push(md_strike_text(span.text))
+        } else {
+            text.push(span.text)
+        }
+    }
+    let st = v.style(ui.Style { color: .Some(ink), text_align: .Some(align), font: ui.Font.sized(size, face) })
+    v.text_box("prose", text, ui.Sizing.fill(), ui.Sizing.hug(), st)
+}
+
+priv fn md_list(s: AppState, mut v: ui.View<AppMsg>, indent: u64, marker: str, spans: Vec<MdSpan>, task: Option<u64>, checked: bool, width: f32) {
+    let inset = std.num.min(indent, 8u64).to_f32() * 12.0
+    v.grid("list", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: inset, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }, [ui.GridTrack.Fixed { pt: 26.0 }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+        let label = md_type(s, mut v, 14.0, ui.FACE_REGULAR, s.theme.text_muted)
+        if task is .Some(line) {
+            let box_st = v.style(ui.Style {
+                bg: .Some(if checked { s.theme.green } else { s.theme.card_bg }),
+                border: .Some(if checked { s.theme.green } else { s.theme.text_muted }),
+                border_w: 1.5,
+                hover_border: .Some(s.theme.accent),
+                radius: 5.0,
+            })
+            v.row("check", ui.Box { style: box_st, w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.MdToggleTask(line))
+                if checked {
+                    icon_view(mut v, "tick", .Check, 12.0, s.theme.on_accent)
+                }
+            }
+        } else { v.text("marker", marker, label) }
+        md_prose(s, spans, mut v, 15.0, ui.FACE_REGULAR, if checked { s.theme.text_muted } else { s.theme.text }, .Left, checked, width - inset - 34.0)
+    }
+}
+
+priv fn md_block(s: AppState, block: MdBlock, block_idx: u64, mut v: ui.View<AppMsg>, centered: bool, width: f32) {
+    let align: ui.TextAlign = if centered { .Center } else { .Left }
+    match block {
+        .Heading { level, spans, .. } => {
+            let pt = match level { 1u8 => 34.0, 2u8 => 27.0, 3u8 => 22.0, 4u8 => 19.0, 5u8 => 16.0, _ => 14.0 }
+            md_prose(s, spans, mut v, pt, ui.FACE_BOLD, s.theme.text, align, false, width)
+        }
+        .Paragraph { spans } => md_prose(s, spans, mut v, 15.0, ui.FACE_REGULAR, s.theme.text, align, false, width),
+        .BulletItem { indent, spans } => md_list(s, mut v, indent, "•", spans, .None, false, width),
+        .OrderedItem { indent, num, spans } => md_list(s, mut v, indent, "${num}.", spans, .None, false, width),
+        .TaskItem { indent, checked, line_idx, spans } => md_list(s, mut v, indent, "", spans, .Some(line_idx), checked, width),
+        .Quote { spans } => md_callout(s, mut v, "", [spans.clone()], s.theme.accent, s.theme.card_bg, width),
+        .Alert { kind, body_lines } => {
+            let (ink, bg) = match kind {
+                "TIP" => (s.theme.green, s.theme.green_soft),
+                "IMPORTANT" => (s.theme.accent, s.theme.accent_soft),
+                "WARNING" => (s.theme.warning, s.theme.warning_soft),
+                "CAUTION" => (s.theme.danger, s.theme.danger_soft),
+                _ => (s.theme.blue, s.theme.blue_soft),
+            }
+            md_callout(s, mut v, kind, body_lines, ink, bg, width)
+        }
+        .CodeBlock { lang, code } => md_code(s, mut v, lang, code),
+        .Diagram { source, svg } => md_svg(s, mut v, block_idx, "mermaid", source, svg),
+        .MathBlock { source, svg } => md_svg(s, mut v, block_idx, "math", source, svg),
+        .Table { alignments, header, rows } => {
+            md_table_row(s, mut v, "thead", alignments, header, header.len(), true, s.theme.card_alt_bg, width)
+            for i in 0u64..rows.len() {
+                md_table_row(s, mut v, "tbody_${i}", alignments, rows[i].cells, header.len(), false, if i % 2u64 == 0u64 { s.theme.card_bg } else { s.theme.toolbar_bg }, width)
+            }
+        }
+        .Rule => md_rule(s, mut v, "rule"),
+        .Images { items } => md_picture_rows(s, mut v, items, centered, width),
+        .FootnoteDef { label, spans } => md_list(s, mut v, 0u64, "[${label}]", spans, .None, false, width),
+    }
+}
+
+priv fn md_callout(s: AppState, mut v: ui.View<AppMsg>, label: str, lines: Vec<Vec<MdSpan>>, ink: ui.Color, bg: ui.Color, width: f32) {
+    let bar = v.style(ui.Style { bg: .Some(ink), radius: 2.0 })
+    let card = v.style(ui.Style { bg: .Some(bg), radius: 8.0 })
+    let title = md_type(s, mut v, 12.0, ui.FACE_BOLD, ink)
+    v.grid("callout", ui.Box { style: card, gap: 10.0 }, [ui.GridTrack.Fixed { pt: 3.0 }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+        v.rect("accent", ui.Box { h: ui.Sizing.fill(), style: bar })
+        v.col("copy", ui.Box { gap: 5.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            if !label.is_empty() { v.text("kind", label, title) }
+            for i in 0u64..lines.len() {
+                v.col("paragraph_${i}", ui.Box {}) { mut v => md_prose(s, lines[i], mut v, 14.0, ui.FACE_REGULAR, s.theme.text_secondary, .Left, false, width - 33.0) }
+            }
+        }
+    }
+}
+
+priv fn md_table_row(s: AppState, mut v: ui.View<AppMsg>, key: str, alignments: Vec<str>, cells: Vec<Vec<MdSpan>>, cols: u64, header: bool, bg: ui.Color, width: f32) {
+    if cols == 0u64 { return }
+    let tracks: Vec<ui.GridTrack> = []
+    for _i in 0u64..cols { tracks.push(.Fr { n: 1.0 }) }
+    let st = v.style(ui.Style { bg: .Some(bg) })
+    v.grid(key, ui.Box { style: st, gap: 10.0, pad: ui.Insets.xy(10.0, 7.0) }, tracks.view_of()) { mut v =>
+        for i in 0u64..cols {
+            let align: ui.TextAlign = if i >= alignments.len() { .Left } else {
+                match alignments[i] { "c" => .Center, "r" => .Right, _ => .Left }
+            }
+            v.col("cell_${i}", ui.Box {}) { mut v =>
+                if i < cells.len() {
+                    md_prose(s, cells[i], mut v, 13.0, if header { ui.FACE_BOLD } else { ui.FACE_REGULAR }, s.theme.text, align, false, (width - 20.0 - 10.0 * (cols - 1u64).to_f32()) / cols.to_f32())
+                }
+            }
+        }
+    }
+}
+
+priv fn md_tone(t: Theme, tone: syntax.Tone) -> ui.Color {
+    match tone {
+        .Keyword | .Type => t.accent,
+        .StringLit | .Addition => t.green,
+        .Number | .Constant => t.warning,
+        .Function | .Property | .Info => t.blue,
+        .Comment | .Punctuation => t.text_muted,
+        .Deletion => t.danger,
+        .Operator | .Parameter | .Variable => t.text_secondary,
+        .Plain | .Space => t.text,
+    }
+}
+
+priv fn md_code(s: AppState, mut v: ui.View<AppMsg>, lang: str, code: str) {
+    let card = v.style(ui.Style { bg: .Some(s.theme.code_bg), radius: 9.0, clip_children: true })
+    let badge = md_chip(s, mut v, s.theme.card_alt_bg, s.theme.text_secondary)
+    let gutter = md_type(s, mut v, 11.0, ui.FACE_MONO, s.theme.text_muted)
+    v.col("code", ui.Box { style: card, gap: 3.0, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.text("language", if lang.is_empty() { "Text" } else { lang.clone() }, badge)
+        let lex = syntax.start(lang)
+        let li: u64 = 0u64
+        for line in code.split("\n") {
+            let spans: Vec<syntax.Span> = []
+            syntax.lex_line(mut lex, line, mut spans)
+            v.row("line_${li}", ui.Box { gap: 0.0 }) { mut v =>
+                v.text_box("number", "${li + 1u64}", ui.Sizing.fixed(36.0), ui.Sizing.hug(), gutter)
+                if spans.is_empty() {
+                    let plain = md_type(s, mut v, 12.0, ui.FACE_MONO, s.theme.text)
+                    v.text("plain", line, plain)
+                }
+                for i in 0u64..spans.len() {
+                    let span = spans[i]
+                    let st = md_type(s, mut v, 12.0, ui.FACE_MONO, md_tone(s.theme, span.tone))
+                    v.text("token_${i}", line[span.start..span.end], st)
+                }
+            }
+            li += 1u64
+        }
+    }
+}
+
+priv fn md_cached_image(s: AppState, mut v: ui.View<AppMsg>, key: str, max_w: f32, max_h: f32) -> bool {
+    if s.image_ids.lookup(key) is .Some(id) && s.image_dims.lookup(key) is .Some((w, h)) {
+        if w > 0u32 && h > 0u32 {
+            let scale = std.num.min(1.0, std.num.min(max_w / w.to_f32(), max_h / h.to_f32()))
+            let st = v.style(ui.Style { radius: 8.0 })
+            v.image_styled("image", ui.Size { w: w.to_f32() * scale, h: h.to_f32() * scale }, id, st)
+            return true
+        }
+    }
+    false
+}
+
+pub struct SvgTextLabel {
+    pub x: f32
+    pub y: f32
+    pub size: f32
+    pub italic: bool
+    pub middle: bool
+    pub text: str
+}
+
+priv fn svg_parse_f32(raw: str) -> f32 {
+    let s = raw.trim()
+    if s.is_empty() { return 0.0 }
+    let neg = s.byte(0u64) == '-'
+    let i = if neg || s.byte(0u64) == '+' { 1u64 } else { 0u64 }
+    let int_part: f32 = 0.0
+    let frac_part: f32 = 0.0
+    let frac_div: f32 = 1.0
+    let in_frac = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '.' && !in_frac {
+            in_frac = true
+        } else if b >= '0' && b <= '9' {
+            let d = (b - '0').to_f32()
+            if in_frac {
+                frac_div = frac_div * 10.0
+                frac_part = frac_part + d / frac_div
+            } else {
+                int_part = int_part * 10.0 + d
+            }
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    let val = int_part + frac_part
+    if neg { -val } else { val }
+}
+
+priv fn svg_attr(tag: str, name: str) -> Option<str> {
+    let key1 = "${name}='"
+    if (try tag.find(key1)) is .Ok(pos) {
+        let start = pos + key1.len()
+        if (try tag.find_from("'", start)) is .Ok(end) {
+            let s: view str = tag[start..end]
+            return .Some(s.to_owned())
+        }
+    }
+    let key2 = "${name}=\""
+    if (try tag.find(key2)) is .Ok(pos2) {
+        let start = pos2 + key2.len()
+        if (try tag.find_from("\"", start)) is .Ok(end2) {
+            let s: view str = tag[start..end2]
+            return .Some(s.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn svg_unescape(raw: str) -> str {
+    raw.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+priv fn svg_char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _c in s.chars() { n += 1u64 }
+    n
+}
+
+pub fn svg_extract_meta(raw_svg: str) -> (f32, f32, Vec<SvgTextLabel>) {
+    let svg_w: f32 = 0.0
+    let svg_h: f32 = 0.0
+    let labels: Vec<SvgTextLabel> = []
+    let tx: Vec<f32> = [0.0]
+    let ty: Vec<f32> = [0.0]
+    let pos: u64 = 0u64
+    let n = raw_svg.len()
+    while pos < n {
+        let .Ok(lt) = (try raw_svg.find_from("<", pos)) else { break }
+        let .Ok(gt) = (try raw_svg.find_from(">", lt + 1u64)) else { break }
+        let tag_v: view str = raw_svg[lt + 1u64..gt]
+        let tag = tag_v.trim()
+        pos = gt + 1u64
+        if tag.starts_with("svg ") {
+            if svg_attr(tag, "width") is .Some(ws) { svg_w = svg_parse_f32(ws) }
+            if svg_attr(tag, "height") is .Some(hs) { svg_h = svg_parse_f32(hs) }
+        } else if tag == "/g" {
+            if tx.len() > 1u64 {
+                let _ = try tx.pop()
+                let _ = try ty.pop()
+            }
+        } else if tag == "g" || tag.starts_with("g ") {
+            let cur_x = tx[tx.len() - 1u64]
+            let cur_y = ty[ty.len() - 1u64]
+            let dx: f32 = 0.0
+            let dy: f32 = 0.0
+            if svg_attr(tag, "transform") is .Some(tr) {
+                if (try tr.find("translate(")) is .Ok(tp) {
+                    let rest_start = tp + 10u64
+                    let rest_end = match try tr.find_from(")", rest_start) { .Ok(v) => v, .Err(_) => tr.len() }
+                    let inner_v: view str = tr[rest_start..rest_end]
+                    let cleaned = inner_v.to_owned().replace(",", " ")
+                    let parts = cleaned.trim().split(" ")
+                    let nums: Vec<f32> = []
+                    for p in parts {
+                        let t = p.trim()
+                        if !t.is_empty() { nums.push(svg_parse_f32(t)) }
+                    }
+                    if nums.len() >= 1u64 { dx = nums[0] }
+                    if nums.len() >= 2u64 { dy = nums[1] }
+                }
+            }
+            if !tag.ends_with("/") {
+                tx.push(cur_x + dx)
+                ty.push(cur_y + dy)
+            }
+        } else if tag.starts_with("text ") || tag == "text" {
+            if (try raw_svg.find_from("</text>", pos)) is .Ok(close) {
+                let body_v: view str = raw_svg[pos..close]
+                let text = svg_unescape(body_v.to_owned())
+                pos = close + 7u64
+                if !text.is_empty() {
+                    let cur_x = tx[tx.len() - 1u64]
+                    let cur_y = ty[ty.len() - 1u64]
+                    let lx = cur_x + (match svg_attr(tag, "x") { .Some(v) => svg_parse_f32(v), .None => 0.0 })
+                    let ly = cur_y + (match svg_attr(tag, "y") { .Some(v) => svg_parse_f32(v), .None => 0.0 })
+                    let fs = match svg_attr(tag, "font-size") { .Some(v) => svg_parse_f32(v), .None => 14.0 }
+                    let italic = match svg_attr(tag, "font-style") { .Some(v) => v == "italic", .None => false }
+                    let middle = match svg_attr(tag, "text-anchor") { .Some(v) => v == "middle", .None => false }
+                    labels.push(SvgTextLabel { x: lx, y: ly, size: if fs > 0.0 { fs } else { 14.0 }, italic, middle, text })
+                }
+            }
+        }
+    }
+    (svg_w, svg_h, labels)
+}
+
+priv fn md_svg(s: AppState, mut v: ui.View<AppMsg>, block_idx: u64, lang: str, source: str, raw_svg: str) {
+    let key = md_svg_cache_key(s.theme.dark, s.md_doc_rev, block_idx)
+    let is_math = lang == "math"
+    let (svg_w, svg_h, labels) = svg_extract_meta(raw_svg)
+    let has_img = s.image_ids.lookup(key).is_some() && s.image_dims.lookup(key).is_some()
+    let max_w = md_lane_width(s) - (if is_math { 40.0 } else { 0.0 })
+    if svg_w <= 0.0 || svg_h <= 0.0 {
+        if !md_cached_image(s, mut v, key, max_w, 460.0) { md_code(s, mut v, lang, source) }
+        return
+    }
+    let scale_cap = if is_math { 1.25 } else { 1.0 }
+    let scale = std.num.min(scale_cap, std.num.min(max_w / svg_w, 460.0 / svg_h))
+    let disp_w = svg_w * scale
+    let disp_h = svg_h * scale
+    let wrap_style = if is_math {
+        v.style(ui.Style { bg: .Some(s.theme.card_alt_bg), border: .Some(s.theme.hairline), border_w: 1.0, radius: 10.0 })
+    } else {
+        v.style(ui.Style {})
+    }
+    let wrap_pad = if is_math { ui.Insets.xy(20.0, 14.0) } else { ui.Insets.all(0.0) }
+    v.row("svg_center_${block_idx}", ui.Box { w: ui.Sizing.fill(), justify: .Center }) { mut v =>
+        v.col("svg_card_${block_idx}", ui.Box { style: wrap_style, w: ui.Sizing.hug(), pad: wrap_pad }) { mut v =>
+            v.stack("svg_stack_${block_idx}", ui.Box { w: ui.Sizing.fixed(disp_w), h: ui.Sizing.fixed(disp_h) }) { mut v =>
+                if s.image_ids.lookup(key) is .Some(id) {
+                    let st = v.style(ui.Style { radius: 8.0 })
+                    v.image_styled("image", ui.Size { w: disp_w, h: disp_h }, id, st)
+                } else {
+                    v.spacer("backdrop", ui.Sizing.fixed(disp_w), ui.Sizing.fixed(disp_h))
+                }
+                for li in 0u64..labels.len() {
+                    let lbl = labels[li]
+                    let pt = std.num.max(9.0, lbl.size * scale)
+                    let chars = svg_char_count(lbl.text).to_f32()
+                    let bw = std.num.min(disp_w, std.num.max(16.0, chars * pt * 0.78 + 8.0))
+                    let cx = lbl.x * scale
+                    let lx = if lbl.middle {
+                        std.num.max(0.0, std.num.min(cx - bw * 0.5, disp_w - bw))
+                    } else {
+                        std.num.max(0.0, std.num.min(cx, disp_w - bw))
+                    }
+                    let bh = pt * 1.35
+                    let ly = std.num.max(0.0, std.num.min(lbl.y * scale - pt * 0.88, disp_h - bh))
+                    let face = if is_math {
+                        if lbl.italic { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+                    } else {
+                        ui.FACE_SEMIBOLD
+                    }
+                    let txt_st = v.style(ui.Style {
+                        color: .Some(s.theme.text),
+                        text_align: .Some(if lbl.middle { .Center } else { .Left }),
+                        font: ui.Font.sized(pt, face),
+                    })
+                    v.col("lbl_${li}", ui.Box { w: ui.Sizing.hug(), h: ui.Sizing.hug(), pad: ui.Insets { left: lx, top: ly, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                        v.text_box("t", lbl.text, ui.Sizing.fixed(bw), ui.Sizing.hug(), txt_st)
+                    }
+                }
+            }
+        }
+    }
+}

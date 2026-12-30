@@ -1,0 +1,1243 @@
+namespace crimsonpath
+
+// Session persistence, pinned/renamed/coloured tabs, Swap Panes, pane layout shortcuts,
+// and Control+1..9 workspace switching.
+
+pub const TABS_EVT_NONE: i32 = 0
+pub const TABS_EVT_SWAP_PANES: i32 = 1
+pub const TABS_EVT_SET_LAYOUT: i32 = 2
+
+priv const SESSION_MAX_BYTES: u64 = 2_097_152u64
+
+extern service CpTabs {
+    fn init() -> i32 = "cp_tabs_init"
+    fn ensure_menus() -> i32 = "cp_tabs_ensure_menus"
+    fn sync_menus(can_swap: i32, layout_idx: i32) -> i32 = "cp_tabs_sync_menus"
+    fn poll_event(mut out_kind: i32, mut out_arg: i32, mut out_cg_wid: i32) -> i32 = "cp_tabs_poll_event"
+    fn menu_info(mut out_buf: [u8]) -> i32 = "cp_tabs_menu_info"
+}
+
+pub struct TabExtState {
+    pub rename_open: bool = false
+    pub rename_tab_id: u64 = 0u64
+    pub rename_input: str = ""
+    pub last_saved_session_json: str = ""
+    pub pending_final_session_json: str = ""
+    pub native_wake_fd: Option<i32> = .None
+}
+
+pub enum TabExtMsg {
+    PinTab(u64)
+    UnpinTab(u64)
+    TogglePinTab(u64)
+    OpenRenameTab(u64)
+    SetRenameTabInput(str)
+    ConfirmRenameTab
+    CancelRenameTab
+    ResetTabTitle(u64)
+    SetTabColor { tab_id: u64, color: str }
+    SwapPanes
+    OpenWorkspaceByNumber(u64)
+}
+
+// ---------- Session Serialization Model ----------
+
+@derive(Eq, Show, std.Json)
+pub struct SavedPane {
+    pub path: str = ""
+    pub view_mode: cp.core.ViewMode = .Grid
+    pub sort_key: cp.core.SortKey = .Name
+    pub sort_asc: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedTab {
+    pub active_tab_kind: str = "folder"
+    pub layout_kind: cp.core.LayoutKind = .OnePane
+    pub active_pane_idx: u64 = 0u64
+    pub splitter_ratio: f32 = 0.5
+    pub inspector_open: bool = true
+    pub pinned: bool = false
+    pub custom_title: str = ""
+    pub color: str = ""
+    pub panes: Vec<SavedPane> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedWindow {
+    pub win_w: f32 = 1360.0
+    pub win_h: f32 = 860.0
+    pub sidebar_w: f32 = SIDEBAR_DEFAULT_W
+    pub dl_space_panel_open: bool = true
+    pub active_tab_idx: u64 = 0u64
+    pub tabs: Vec<SavedTab> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedSession {
+    pub version: u64 = 1u64
+    pub always_show_tab_bar: bool = false
+    pub active_win_idx: u64 = 0u64
+    pub windows: Vec<SavedWindow> = []
+}
+
+pub fn session_file_path(db_path: str) -> str {
+    let trimmed = db_path.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let dir = cp.core.path_parent(trimmed)
+    if dir.is_empty() {
+        return ""
+    }
+    cp.core.join_path(dir, "session.json")
+}
+
+/// Resolves a saved folder path to itself if it exists, otherwise walks up to the
+/// nearest existing parent directory without ever failing or producing an error.
+pub fn resolve_existing_folder(raw: str, home_dir: str) -> str needs { std.sys.Fs } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return if !home_dir.is_empty() && dir_exists(home_dir) { home_dir.clone() } else { "/" }
+    }
+    if is_virtual_finder_path(trimmed) {
+        return trimmed
+    }
+    let cur = normalize_dir_path(trimmed)
+    if cur.is_empty() {
+        return if !home_dir.is_empty() && dir_exists(home_dir) { home_dir.clone() } else { "/" }
+    }
+    let steps: u64 = 0u64
+    while steps < 128u64 {
+        if dir_exists(cur) {
+            return cur
+        }
+        if cur == "/" {
+            break
+        }
+        let parent = cp.core.path_parent(cur)
+        if parent.is_empty() || parent == cur {
+            break
+        }
+        cur = parent
+        steps += 1u64
+    }
+    if !home_dir.is_empty() && dir_exists(home_dir) {
+        home_dir.clone()
+    } else {
+        "/"
+    }
+}
+
+priv fn encode_app_tab_kind(tab: AppTab) -> str {
+    match tab {
+        .Folder => "folder"
+        .Workspace(id) => "workspace:${id}"
+        .FreeUpSpace => "free_up_space"
+        .Installed => "installed"
+        .AiAgents => "ai_agents"
+        _ => "folder"
+    }
+}
+
+priv fn decode_app_tab_kind(kind: str, workspaces: Vec<cp.core.WorkspaceDef>) -> AppTab {
+    let k = kind.trim()
+    if k == "folder" || k.is_empty() { return .Folder }
+    if k == "free_up_space" { return .FreeUpSpace }
+    if k == "installed" { return .Installed }
+    if k == "ai_agents" { return .AiAgents }
+    if k.starts_with("workspace:") && k.len() > 10u64 {
+        let id_str = k[10u64..].clone()
+        let parsed_id: Option<u64> = try std.num.parse_u64(id_str)
+        if parsed_id is .Some(wid) {
+            for w in workspaces {
+                if w.id == wid {
+                    return .Workspace(wid)
+                }
+            }
+        }
+    }
+    .Folder
+}
+
+// ---------- Tab Colour Palette & Helpers ----------
+
+pub fn tab_color_palette() -> Vec<(str, u32)> {
+    [
+        ("Red", 0xEF4444u32),
+        ("Orange", 0xF97316u32),
+        ("Yellow", 0xEAB308u32),
+        ("Green", 0x22C55Eu32),
+        ("Blue", 0x3B82F6u32),
+        ("Purple", 0xA855F7u32),
+        ("Gray", 0x9CA3AFu32),
+    ]
+}
+
+pub fn normalize_tab_color(raw: str) -> str {
+    let low = cp.core.ascii_lower(raw.trim())
+    if low.is_empty() || low == "none" || low == "clear" || low == "default" {
+        return ""
+    }
+    for (nm, _) in tab_color_palette() {
+        if cp.core.ascii_lower(nm) == low {
+            return nm.clone()
+        }
+    }
+    ""
+}
+
+pub fn tab_color_rgb_u32(color: str) -> Option<u32> {
+    if color.is_empty() { return .None }
+    for (nm, rgb) in tab_color_palette() {
+        if nm == color {
+            return .Some(rgb)
+        }
+    }
+    .None
+}
+
+pub fn tab_color_dot(color: str) -> Option<ui.Color> {
+    match tab_color_rgb_u32(color) {
+        .Some(rgb) => .Some(ui.Color.from_rgb(rgb, 1.0))
+        .None => .None
+    }
+}
+
+pub fn tab_tinted_bg(color: str, is_active: bool, dark: bool, fallback: ui.Color) -> ui.Color {
+    match tab_color_rgb_u32(color) {
+        .Some(rgb) => {
+            let alpha: f32 = if dark {
+                if is_active { 0.28 } else { 0.14 }
+            } else {
+                if is_active { 0.20 } else { 0.11 }
+            }
+            ui.Color.from_rgb(rgb, alpha)
+        }
+        .None => fallback
+    }
+}
+
+pub fn tab_tinted_border(color: str, is_active: bool, dark: bool, fallback: ui.Color) -> ui.Color {
+    match tab_color_rgb_u32(color) {
+        .Some(rgb) => {
+            let alpha: f32 = if is_active {
+                if dark { 0.70 } else { 0.55 }
+            } else {
+                if dark { 0.32 } else { 0.26 }
+            }
+            ui.Color.from_rgb(rgb, alpha)
+        }
+        .None => fallback
+    }
+}
+
+// ---------- Pinned Tab Ordering Helpers ----------
+
+pub fn window_pinned_count(w: WindowRecord) -> u64 {
+    let cnt: u64 = 0u64
+    for t in w.tabs {
+        if t.pinned {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+pub fn tab_is_pinned_at(w: WindowRecord, ti: u64) -> bool {
+    ti < w.tabs.len() && w.tabs[ti].pinned
+}
+
+pub fn clamp_tab_reorder_target(w: WindowRecord, from_idx: u64, to_idx: u64) -> u64 {
+    let n = w.tabs.len()
+    if n == 0u64 || from_idx >= n { return 0u64 }
+    let clamped = if to_idx >= n { n - 1u64 } else { to_idx }
+    let pin_cnt = window_pinned_count(w)
+    if w.tabs[from_idx].pinned {
+        if pin_cnt == 0u64 { 0u64 } else { std.num.min(clamped, pin_cnt - 1u64) }
+    } else {
+        std.num.max(clamped, pin_cnt)
+    }
+}
+
+pub fn insert_idx_for_unpinned_tab(w: WindowRecord) -> u64 {
+    let pin_cnt = window_pinned_count(w)
+    let want = w.active_tab_idx + 1u64
+    if want < pin_cnt { pin_cnt } else { want }
+}
+
+/// Ensures all pinned tabs occupy `0..pin_cnt` while preserving relative order and `active_tab_idx`.
+pub fn normalize_window_pinned_order(mut s: AppState, wi: u64) {
+    if wi >= s.win_mgr.windows.len() { return }
+    let n = s.win_mgr.windows[wi].tabs.len()
+    if n <= 1u64 { return }
+    let active_id = if s.win_mgr.windows[wi].active_tab_idx < n {
+        s.win_mgr.windows[wi].tabs[s.win_mgr.windows[wi].active_tab_idx].id
+    } else {
+        s.win_mgr.windows[wi].tabs[0u64].id
+    }
+    let already_ok = true
+    let seen_unpinned = false
+    for t in s.win_mgr.windows[wi].tabs {
+        if !t.pinned {
+            seen_unpinned = true
+        } else if seen_unpinned {
+            already_ok = false
+            break
+        }
+    }
+    if already_ok { return }
+
+    let pinned: Vec<BrowserTab> = []
+    let unpinned: Vec<BrowserTab> = []
+    let orig = std.mem.take(mut s.win_mgr.windows[wi].tabs)
+    for tab in move orig {
+        if tab.pinned {
+            pinned.push(move tab)
+        } else {
+            unpinned.push(move tab)
+        }
+    }
+    let merged: Vec<BrowserTab> = []
+    for tab in move pinned {
+        merged.push(move tab)
+    }
+    for tab in move unpinned {
+        merged.push(move tab)
+    }
+    s.win_mgr.windows[wi].tabs = move merged
+    for i in 0u64..s.win_mgr.windows[wi].tabs.len() {
+        if s.win_mgr.windows[wi].tabs[i].id == active_id {
+            s.win_mgr.windows[wi].active_tab_idx = i
+            break
+        }
+    }
+}
+
+// ---------- Session Save & Restore ----------
+
+priv fn snapshot_panes(panes: Vec<PaneState>, layout: cp.core.LayoutKind) -> Vec<SavedPane> {
+    let want = cp.core.LayoutKind.pane_count(layout)
+    let count = std.num.max(want, panes.len())
+    let out: Vec<SavedPane> = []
+    for i in 0u64..std.num.min(count, panes.len()) {
+        out.push(SavedPane {
+            path: panes[i].path.clone(),
+            view_mode: panes[i].view_mode,
+            sort_key: panes[i].sort_key,
+            sort_asc: panes[i].sort_asc,
+        })
+    }
+    out
+}
+
+pub fn build_saved_session(s: AppState) -> SavedSession {
+    let wins: Vec<SavedWindow> = []
+    let act_win_idx: u64 = 0u64
+    if s.win_mgr.initialized && !s.win_mgr.windows.is_empty() {
+        for wi in 0u64..s.win_mgr.windows.len() {
+            let w = s.win_mgr.windows[wi]
+            let is_live_win = w.id == s.win_mgr.active_win
+            if is_live_win {
+                act_win_idx = wi
+            }
+            let stabs: Vec<SavedTab> = []
+            for ti in 0u64..w.tabs.len() {
+                let tab = w.tabs[ti]
+                let is_live_tab = is_live_win && ti == w.active_tab_idx
+                if is_live_tab {
+                    stabs.push(SavedTab {
+                        active_tab_kind: encode_app_tab_kind(s.active_tab),
+                        layout_kind: s.layout_kind,
+                        active_pane_idx: s.active_pane_idx,
+                        splitter_ratio: s.splitter_ratio,
+                        inspector_open: s.inspector_open,
+                        pinned: tab.pinned,
+                        custom_title: tab.custom_title.clone(),
+                        color: tab.color.clone(),
+                        panes: snapshot_panes(s.panes, s.layout_kind),
+                    })
+                } else {
+                    stabs.push(SavedTab {
+                        active_tab_kind: encode_app_tab_kind(tab.active_tab),
+                        layout_kind: tab.layout_kind,
+                        active_pane_idx: tab.active_pane_idx,
+                        splitter_ratio: tab.splitter_ratio,
+                        inspector_open: tab.inspector_open,
+                        pinned: tab.pinned,
+                        custom_title: tab.custom_title.clone(),
+                        color: tab.color.clone(),
+                        panes: snapshot_panes(tab.panes, tab.layout_kind),
+                    })
+                }
+            }
+            if !stabs.is_empty() {
+                wins.push(SavedWindow {
+                    win_w: if is_live_win { s.win_w } else { w.win_w },
+                    win_h: if is_live_win { s.win_h } else { w.win_h },
+                    sidebar_w: if is_live_win { s.sidebar_w } else { w.sidebar_w },
+                    dl_space_panel_open: if is_live_win { s.dl_space_panel_open } else { w.dl_space_panel_open },
+                    active_tab_idx: w.active_tab_idx,
+                    tabs: move stabs,
+                })
+            }
+        }
+    } else if !s.panes.is_empty() {
+        let single = SavedTab {
+            active_tab_kind: encode_app_tab_kind(s.active_tab),
+            layout_kind: s.layout_kind,
+            active_pane_idx: s.active_pane_idx,
+            splitter_ratio: s.splitter_ratio,
+            inspector_open: s.inspector_open,
+            pinned: false,
+            custom_title: "",
+            color: "",
+            panes: snapshot_panes(s.panes, s.layout_kind),
+        }
+        wins.push(SavedWindow {
+            win_w: s.win_w,
+            win_h: s.win_h,
+            sidebar_w: s.sidebar_w,
+            dl_space_panel_open: s.dl_space_panel_open,
+            active_tab_idx: 0u64,
+            tabs: [move single],
+        })
+    }
+    SavedSession {
+        version: 1u64,
+        always_show_tab_bar: s.win_mgr.always_show_tab_bar,
+        active_win_idx: act_win_idx,
+        windows: move wins,
+    }
+}
+
+/// Captures the last window's session snapshot in memory before it is removed on close.
+pub fn session_capture_before_last_window_close(mut s: AppState) {
+    let snap = build_saved_session(s)
+    if !snap.windows.is_empty() {
+        s.tab_ext.pending_final_session_json = std.json.encode(snap)
+    }
+}
+
+/// Atomically persists the current window/tab/pane session to `<profile_dir>/session.json`.
+/// Never creates a timer; skips disk I/O when nothing changed or when no windows remain.
+pub fn session_save(mut s: AppState) needs { std.sys.Fs } {
+    let path = session_file_path(s.db_path)
+    if path.is_empty() {
+        return
+    }
+    let json = if s.win_mgr.initialized && s.win_mgr.windows.is_empty() {
+        std.mem.take(mut s.tab_ext.pending_final_session_json)
+    } else {
+        s.tab_ext.pending_final_session_json = ""
+        let snap = build_saved_session(s)
+        if snap.windows.is_empty() {
+            ""
+        } else {
+            std.json.encode(snap)
+        }
+    }
+    if json.is_empty() || json == s.tab_ext.last_saved_session_json {
+        return
+    }
+    let bytes = std.bytes.of_str(json)
+    if (try std.sys.Fs.write_atomic(path, bytes.view_of())).is_ok() {
+        s.tab_ext.last_saved_session_json = json
+    }
+}
+
+priv fn make_restored_pane(
+    id: u64,
+    sp: SavedPane,
+    home_dir: str,
+    evicted: bool,
+) -> PaneState needs { std.sys.Fs } {
+    PaneState {
+        id,
+        path: resolve_existing_folder(sp.path, home_dir),
+        view_mode: sp.view_mode,
+        sort_key: sp.sort_key,
+        sort_asc: sp.sort_asc,
+        entries_evicted: evicted,
+    }
+}
+
+/// Attempts to restore `<profile_dir>/session.json` into `s`.
+/// A missing or damaged session file is silently ignored so startup never fails.
+/// A non-empty `root_override` (`--root`) always wins for the active pane.
+pub fn session_restore_into_state(
+    mut s: AppState,
+    root_override: Option<str>,
+) -> bool needs { std.sys.Fs } {
+    let path = session_file_path(s.db_path)
+    if path.is_empty() {
+        return false
+    }
+    let raw_bytes = match try std.sys.Fs.read_regular_bounded(path, SESSION_MAX_BYTES) {
+        .Ok(b) => b
+        .Err(_) => return false
+    }
+    let text = match try raw_bytes.to_str() {
+        .Ok(t) => t
+        .Err(_) => return false
+    }
+    let saved = match try std.json.decode<SavedSession>(text) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    if saved.windows.is_empty() {
+        return false
+    }
+
+    let restored_wins: Vec<WindowRecord> = []
+    let next_tab_id: u64 = 1u64
+    let next_win_num: u64 = 2u64
+
+    for wi in 0u64..saved.windows.len() {
+        let sw = saved.windows[wi]
+        if sw.tabs.is_empty() {
+            continue
+        }
+        let wid: WinId = if restored_wins.is_empty() {
+            .Main
+        } else {
+            let num = next_win_num
+            next_win_num += 1u64
+            .Window(num)
+        }
+        let act_ti = if sw.active_tab_idx < sw.tabs.len() { sw.active_tab_idx } else { sw.tabs.len() - 1u64 }
+        let tabs: Vec<BrowserTab> = []
+        for ti in 0u64..sw.tabs.len() {
+            let st = sw.tabs[ti]
+            let is_win_active_tab = ti == act_ti
+            let want_panes = cp.core.LayoutKind.pane_count(st.layout_kind)
+            let panes: Vec<PaneState> = []
+            let pid: u64 = 1u64
+            for sp in st.panes {
+                panes.push(make_restored_pane(pid, sp, s.home_dir, !is_win_active_tab))
+                pid += 1u64
+            }
+            while panes.len() < want_panes {
+                let fb_path = if !panes.is_empty() {
+                    panes[0u64].path.clone()
+                } else {
+                    resolve_existing_folder(s.settings.downloads_dir, s.home_dir)
+                }
+                panes.push(PaneState {
+                    id: pid,
+                    path: fb_path,
+                    view_mode: s.settings.default_view,
+                    entries_evicted: !is_win_active_tab,
+                })
+                pid += 1u64
+            }
+            let act_pane = if st.active_pane_idx < want_panes && st.active_pane_idx < panes.len() {
+                st.active_pane_idx
+            } else {
+                0u64
+            }
+            let tid = next_tab_id
+            next_tab_id += 1u64
+            let ratio = std.num.clamp(if st.splitter_ratio > 0.0 { st.splitter_ratio } else { 0.5 }, 0.2, 0.8)
+            tabs.push(BrowserTab {
+                id: tid,
+                active_tab: decode_app_tab_kind(st.active_tab_kind, s.workspaces),
+                layout_kind: st.layout_kind,
+                active_pane_idx: act_pane,
+                panes: move panes,
+                inspector_open: st.inspector_open,
+                splitter_ratio: ratio,
+                pinned: st.pinned,
+                custom_title: st.custom_title.trim(),
+                color: normalize_tab_color(st.color),
+            })
+        }
+        let ww = std.num.clamp(if sw.win_w >= 920.0 { sw.win_w } else { 1360.0 }, 920.0, 4096.0)
+        let wh = std.num.clamp(if sw.win_h >= 600.0 { sw.win_h } else { 860.0 }, 600.0, 2560.0)
+        let sb = clamp_sidebar_w(if sw.sidebar_w > 0.0 { sw.sidebar_w } else { s.sidebar_w })
+        let origin: Option<ui.app.Point> = if restored_wins.is_empty() {
+            .None
+        } else {
+            let step = (restored_wins.len() % 8u64).to_f32()
+            .Some(ui.app.Point.new(80.0 + step * 30.0, 60.0 + step * 30.0))
+        }
+        restored_wins.push(WindowRecord {
+            id: wid,
+            win_w: ww,
+            win_h: wh,
+            initial_origin: origin,
+            sidebar_w: sb,
+            dl_space_panel_open: sw.dl_space_panel_open,
+            focused: false,
+            tabs: move tabs,
+            active_tab_idx: act_ti,
+        })
+    }
+
+    if restored_wins.is_empty() {
+        return false
+    }
+
+    let target_wi = if saved.active_win_idx < restored_wins.len() {
+        saved.active_win_idx
+    } else {
+        0u64
+    }
+    restored_wins[target_wi].focused = true
+    let target_wid = restored_wins[target_wi].id
+
+    s.win_mgr.windows = move restored_wins
+    s.win_mgr.next_tab_id = next_tab_id
+    s.win_mgr.next_win_num = next_win_num
+    s.win_mgr.always_show_tab_bar = saved.always_show_tab_bar
+    s.win_mgr.initialized = true
+
+    for wi in 0u64..s.win_mgr.windows.len() {
+        normalize_window_pinned_order(mut s, wi)
+    }
+
+    // Load target window's chrome & active tab into top-level AppState using the exact O(1) swap invariant.
+    let target_ti = s.win_mgr.windows[target_wi].active_tab_idx
+    s.win_w = s.win_mgr.windows[target_wi].win_w
+    s.win_h = s.win_mgr.windows[target_wi].win_h
+    s.sidebar_w = s.win_mgr.windows[target_wi].sidebar_w
+    s.dl_space_panel_open = s.win_mgr.windows[target_wi].dl_space_panel_open
+    s.active_tab = s.win_mgr.windows[target_wi].tabs[target_ti].active_tab
+    s.layout_kind = s.win_mgr.windows[target_wi].tabs[target_ti].layout_kind
+    s.active_pane_idx = s.win_mgr.windows[target_wi].tabs[target_ti].active_pane_idx
+    s.panes = std.mem.take(mut s.win_mgr.windows[target_wi].tabs[target_ti].panes)
+    s.inspector_open = s.win_mgr.windows[target_wi].tabs[target_ti].inspector_open
+    s.splitter_ratio = s.win_mgr.windows[target_wi].tabs[target_ti].splitter_ratio
+    s.win_mgr.active_win = target_wid
+    s.win_mgr.focused_win = target_wid
+
+    // `--root` (or external folder launch) always wins over the restored active folder.
+    let had_root_override = false
+    if root_override is .Some(raw_root) {
+        let trimmed = raw_root.trim()
+        if !trimmed.is_empty() {
+            let resolved = resolve_existing_folder(trimmed, s.home_dir)
+            s.active_tab = .Folder
+            if s.active_pane_idx >= s.panes.len() {
+                s.active_pane_idx = 0u64
+            }
+            if !s.panes.is_empty() {
+                s.panes[s.active_pane_idx].path = resolved
+                s.panes[s.active_pane_idx].entries_evicted = false
+                s.panes[s.active_pane_idx].selected_paths.clear()
+                s.panes[s.active_pane_idx].history_back.clear()
+                s.panes[s.active_pane_idx].history_fwd.clear()
+            }
+            had_root_override = true
+        }
+    }
+
+    // Populate directory listings for each window's active tab only; inactive tabs hydrate on demand.
+    refresh_all_windows_active_tabs(mut s)
+    if !had_root_override {
+        s.tab_ext.last_saved_session_json = std.json.encode(build_saved_session(s))
+    }
+    true
+}
+
+/// Classifies messages that alter session-persistent window, tab, or pane state.
+pub fn msg_affects_session(msg: AppMsg) -> bool {
+    match msg {
+        .Quit
+        | .SelectTab(_)
+        | .OpenFavorite(_)
+        | .OpenLocation(_)
+        | .OpenFolderInActivePane(_)
+        | .OpenFolderInNewPane(_)
+        | .OpenSavedLayout(_)
+        | .ToggleInspector
+        | .FocusPane(_)
+        | .NavigateBack
+        | .NavigateFwd
+        | .NavigateUp
+        | .SetLayoutKind(_)
+        | .SetPaneViewMode { .. }
+        | .SetPaneSort { .. }
+        | .TogglePaneSortAsc(_)
+        | .SetPaneSortAsc { .. }
+        | .ActivateEntry { .. }
+        | .SubmitPathBar
+        | .TabExt(_) => true
+        .DragSidebar(ev) => ev.kind == .End
+        .DragSplitter(ev) => ev.kind == .End
+        .Pages(pmsg) => match pmsg {
+            .ToggleDownloadsSpacePanel => true
+            _ => false
+        }
+        .Tab(tmsg) => match tmsg {
+            .NewTab
+            | .OpenPathInNewTab(_)
+            | .DuplicateTab(_)
+            | .SelectTabById(_)
+            | .SelectTabIndex(_)
+            | .NextTab
+            | .PrevTab
+            | .CloseActiveTab
+            | .CloseTab(_)
+            | .CloseOtherTabs(_)
+            | .CloseTabsToRight(_)
+            | .ReopenClosedTab
+            | .ToggleTabBar
+            | .SetTabBarAlwaysShown(_)
+            | .GoDesktop
+            | .ReorderTab { .. }
+            | .MoveTabToNewWindow(_)
+            | .MoveActiveTabToNewWindow
+            | .MergeAllWindows
+            | .NewWindow
+            | .NewWindowAt(_)
+            | .CloseActiveWindow
+            | .WindowCloseRequested(_)
+            | .FocusWindow(_) => true
+            .DragTab { ev, .. } => ev.kind == .End
+            _ => false
+        }
+        _ => false
+    }
+}
+
+pub fn tabs_ext_after_update(mut s: AppState, affected: bool) needs { std.sys.Fs } {
+    if affected {
+        session_save(mut s)
+    }
+}
+
+// ---------- TabExt Update Logic ----------
+
+priv fn set_tab_pinned_state(mut s: AppState, wi: u64, tab_id: u64, want_pinned: bool) {
+    if wi >= s.win_mgr.windows.len() { return }
+    let found: Option<u64> = .None
+    for i in 0u64..s.win_mgr.windows[wi].tabs.len() {
+        if s.win_mgr.windows[wi].tabs[i].id == tab_id {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(ti) = found else { return }
+    if s.win_mgr.windows[wi].tabs[ti].pinned == want_pinned {
+        return
+    }
+    let active_id = s.win_mgr.windows[wi].tabs[s.win_mgr.windows[wi].active_tab_idx].id
+    s.win_mgr.windows[wi].tabs[ti].pinned = want_pinned
+
+    // Move pinned tab to the end of the pinned block at the left; move unpinned tab right after pinned block.
+    let .Ok(moved) = try s.win_mgr.windows[wi].tabs.remove(ti) else { return }
+    let target_idx: u64 = 0u64
+    for t in s.win_mgr.windows[wi].tabs {
+        if t.pinned {
+            target_idx += 1u64
+        }
+    }
+    let n = s.win_mgr.windows[wi].tabs.len()
+    s.win_mgr.windows[wi].tabs.push(move moved)
+    if target_idx < n {
+        let i = n
+        while i > target_idx {
+            s.win_mgr.windows[wi].tabs.swap(i, i - 1u64)
+            i -= 1u64
+        }
+    }
+    for i in 0u64..s.win_mgr.windows[wi].tabs.len() {
+        if s.win_mgr.windows[wi].tabs[i].id == active_id {
+            s.win_mgr.windows[wi].active_tab_idx = i
+            break
+        }
+    }
+    s.win_mgr.windows[wi].tab_ctx_open = false
+    ensure_active_tab_in_scroll_view(mut s, wi)
+}
+
+pub fn swap_active_panes(mut s: AppState) {
+    let count = cp.core.LayoutKind.pane_count(s.layout_kind)
+    if count < 2u64 || s.panes.len() < 2u64 {
+        push_toast(mut s, "Open at least two panes to swap", false)
+        return
+    }
+    let a = if s.active_pane_idx < count && s.active_pane_idx < s.panes.len() {
+        s.active_pane_idx
+    } else {
+        0u64
+    }
+    let b = (a + 1u64) % count
+    if b >= s.panes.len() || a == b {
+        return
+    }
+    s.panes.swap(a, b)
+    s.active_tab = .Folder
+    s.layout_popover_open = false
+    s.layout_submenu = 0u8
+    let left_name = cp.core.path_basename(s.panes[a].path)
+    let right_name = cp.core.path_basename(s.panes[b].path)
+    push_toast(mut s, "Swapped panes (${left_name} ↔ ${right_name})", false)
+}
+
+pub fn open_workspace_by_number(
+    mut s: AppState,
+    num: u64,
+    mut cmds: ui.Cmds<AppMsg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if num == 0u64 || num > 9u64 {
+        return
+    }
+    let idx = num - 1u64
+    if idx >= s.workspaces.len() {
+        push_toast(mut s, "No workspace ${num}", false)
+        return
+    }
+    let wid = s.workspaces[idx].id
+    update(mut s, .SelectTab(.Workspace(wid)), mut cmds)
+}
+
+pub fn handle_tab_ext_msg(
+    mut s: AppState,
+    move msg: TabExtMsg,
+    mut cmds: ui.Cmds<AppMsg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    ensure_win_mgr_init(mut s)
+    let .Some(wi) = find_window_idx(s, s.win_mgr.active_win) else { return }
+
+    match move msg {
+        .PinTab(tid) => {
+            set_tab_pinned_state(mut s, wi, tid, true)
+        }
+        .UnpinTab(tid) => {
+            set_tab_pinned_state(mut s, wi, tid, false)
+        }
+        .TogglePinTab(tid) => {
+            let currently_pinned = false
+            for t in s.win_mgr.windows[wi].tabs {
+                if t.id == tid {
+                    currently_pinned = t.pinned
+                    break
+                }
+            }
+            set_tab_pinned_state(mut s, wi, tid, !currently_pinned)
+        }
+        .OpenRenameTab(tid) => {
+            s.win_mgr.windows[wi].tab_ctx_open = false
+            let cur_title = ""
+            for i in 0u64..s.win_mgr.windows[wi].tabs.len() {
+                if s.win_mgr.windows[wi].tabs[i].id == tid {
+                    let custom = s.win_mgr.windows[wi].tabs[i].custom_title.trim()
+                    cur_title = if !custom.is_empty() { custom } else { tab_auto_title_at(s, wi, i) }
+                    break
+                }
+            }
+            s.tab_ext.rename_open = true
+            s.tab_ext.rename_tab_id = tid
+            s.tab_ext.rename_input = cur_title
+        }
+        .SetRenameTabInput(txt) => {
+            s.tab_ext.rename_input = txt
+        }
+        .ConfirmRenameTab => {
+            let tid = s.tab_ext.rename_tab_id
+            let trimmed = s.tab_ext.rename_input.trim()
+            for i in 0u64..s.win_mgr.windows[wi].tabs.len() {
+                if s.win_mgr.windows[wi].tabs[i].id == tid {
+                    s.win_mgr.windows[wi].tabs[i].custom_title = trimmed.clone()
+                    break
+                }
+            }
+            s.tab_ext.rename_open = false
+            s.tab_ext.rename_tab_id = 0u64
+            s.tab_ext.rename_input = ""
+        }
+        .CancelRenameTab => {
+            s.tab_ext.rename_open = false
+            s.tab_ext.rename_tab_id = 0u64
+            s.tab_ext.rename_input = ""
+        }
+        .ResetTabTitle(tid) => {
+            s.win_mgr.windows[wi].tab_ctx_open = false
+            for i in 0u64..s.win_mgr.windows[wi].tabs.len() {
+                if s.win_mgr.windows[wi].tabs[i].id == tid {
+                    s.win_mgr.windows[wi].tabs[i].custom_title = ""
+                    break
+                }
+            }
+            if s.tab_ext.rename_open && s.tab_ext.rename_tab_id == tid {
+                s.tab_ext.rename_open = false
+                s.tab_ext.rename_tab_id = 0u64
+                s.tab_ext.rename_input = ""
+            }
+        }
+        .SetTabColor { tab_id, color } => {
+            s.win_mgr.windows[wi].tab_ctx_open = false
+            let clean = normalize_tab_color(color)
+            for i in 0u64..s.win_mgr.windows[wi].tabs.len() {
+                if s.win_mgr.windows[wi].tabs[i].id == tab_id {
+                    s.win_mgr.windows[wi].tabs[i].color = clean
+                    break
+                }
+            }
+        }
+        .SwapPanes => {
+            swap_active_panes(mut s)
+        }
+        .OpenWorkspaceByNumber(num) => {
+            open_workspace_by_number(mut s, num, mut cmds)
+        }
+    }
+}
+
+// ---------- Keyboard Shortcuts ----------
+
+pub fn tabs_layout_shortcut_hint(kind: cp.core.LayoutKind) -> str {
+    match kind {
+        .OnePane => "⌥⌘1"
+        .SideBySide => "⌥⌘2"
+        .Stacked => "⌥⌘3"
+        .ThreeColumns => "⌥⌘4"
+        .OneBigTwoSmall => "⌥⌘5"
+        .FourPanes => "⌥⌘6"
+    }
+}
+
+pub fn tabs_layout_index(kind: cp.core.LayoutKind) -> i32 {
+    match kind {
+        .OnePane => 0
+        .SideBySide => 1
+        .Stacked => 2
+        .ThreeColumns => 3
+        .OneBigTwoSmall => 4
+        .FourPanes => 5
+    }
+}
+
+pub fn tabs_layout_from_index(idx: i32) -> cp.core.LayoutKind {
+    match idx {
+        1 => .SideBySide
+        2 => .Stacked
+        3 => .ThreeColumns
+        4 => .OneBigTwoSmall
+        5 => .FourPanes
+        _ => .OnePane
+    }
+}
+
+/// Binds pane layout shortcuts (Cmd+Opt+1..6), Swap Panes (Cmd+Opt+X),
+/// and Workspace shortcuts (Control+1..9). Every chord is verified conflict-free.
+pub fn bind_tabs_ext_keys(s: AppState, mut v: ui.View<AppMsg>) {
+    if any_modal_open(s) || s.ctx_menu_open || s.undo.text_field_focused {
+        return
+    }
+    let cmd_opt = ui.Mods { cmd: true, opt: true }
+    v.key(.Char { ch: '1' }, cmd_opt, .SetLayoutKind(.OnePane))
+    v.key(.Char { ch: '2' }, cmd_opt, .SetLayoutKind(.SideBySide))
+    v.key(.Char { ch: '3' }, cmd_opt, .SetLayoutKind(.Stacked))
+    v.key(.Char { ch: '4' }, cmd_opt, .SetLayoutKind(.ThreeColumns))
+    v.key(.Char { ch: '5' }, cmd_opt, .SetLayoutKind(.OneBigTwoSmall))
+    v.key(.Char { ch: '6' }, cmd_opt, .SetLayoutKind(.FourPanes))
+    v.key(.Char { ch: 'x' }, cmd_opt, .TabExt(.SwapPanes))
+
+    let ctrl = ui.Mods { ctrl: true }
+    v.key(.Char { ch: '1' }, ctrl, .TabExt(.OpenWorkspaceByNumber(1u64)))
+    v.key(.Char { ch: '2' }, ctrl, .TabExt(.OpenWorkspaceByNumber(2u64)))
+    v.key(.Char { ch: '3' }, ctrl, .TabExt(.OpenWorkspaceByNumber(3u64)))
+    v.key(.Char { ch: '4' }, ctrl, .TabExt(.OpenWorkspaceByNumber(4u64)))
+    v.key(.Char { ch: '5' }, ctrl, .TabExt(.OpenWorkspaceByNumber(5u64)))
+    v.key(.Char { ch: '6' }, ctrl, .TabExt(.OpenWorkspaceByNumber(6u64)))
+    v.key(.Char { ch: '7' }, ctrl, .TabExt(.OpenWorkspaceByNumber(7u64)))
+    v.key(.Char { ch: '8' }, ctrl, .TabExt(.OpenWorkspaceByNumber(8u64)))
+    v.key(.Char { ch: '9' }, ctrl, .TabExt(.OpenWorkspaceByNumber(9u64)))
+}
+
+// ---------- UI: Tab Context Menu Additions, Rename Modal, Swap Panes Button ----------
+
+priv fn tab_ext_menu_row(
+    mut v: ui.View<AppMsg>,
+    th: Theme,
+    key: str,
+    label: str,
+    a11y: str,
+    icon: IconKind,
+    enabled: bool,
+    move msg: AppMsg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: if enabled { .Some(th.accent) } else { .Some(ui.Color.clear()) },
+        radius: 6.0,
+    })
+    let ink = if enabled { th.text } else { th.text_muted }
+    let txt_st = v.style(ui.Style {
+        color: .Some(ink),
+        hover_color: if enabled { .Some(th.on_accent) } else { .Some(th.text_muted) },
+        inherit_hover: true,
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+    })
+    v.row(key, ui.Box { style: st, h: ui.Sizing.fixed(24.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        if enabled {
+            v.on_click(move msg)
+        }
+        icon_view(mut v, "ic", icon, 12.0, ink)
+        v.text_box("lbl", label, ui.Sizing.fill(), ui.Sizing.hug(), txt_st)
+    }
+    v.describe(0u8, a11y)
+}
+
+pub fn draw_tab_ext_context_items(s: AppState, wi: u64, tid: u64, mut v: ui.View<AppMsg>) {
+    let w = s.win_mgr.windows[wi]
+    let th = s.theme
+    let is_pinned = false
+    let has_custom = false
+    let cur_color = ""
+    for t in w.tabs {
+        if t.id == tid {
+            is_pinned = t.pinned
+            has_custom = !t.custom_title.trim().is_empty()
+            cur_color = t.color.clone()
+            break
+        }
+    }
+
+    let pin_label = if is_pinned { "Unpin Tab" } else { "Pin Tab" }
+    let pin_a11y = if is_pinned { "Unpin tab" } else { "Pin tab" }
+    tab_ext_menu_row(mut v, th, "pin_tab", pin_label, pin_a11y, .Pin, true, .TabExt(.TogglePinTab(tid)))
+    tab_ext_menu_row(mut v, th, "rename_tab", "Rename Tab…", "Rename tab", .Pencil, true, .TabExt(.OpenRenameTab(tid)))
+    if has_custom {
+        tab_ext_menu_row(mut v, th, "reset_title", "Reset Tab Name", "Reset tab name to folder name", .RefreshCw, true, .TabExt(.ResetTabTitle(tid)))
+    }
+
+    // Compact colour picker row inside the tab context menu
+    let lbl_st = v.style(ui.Style {
+        color: .Some(th.text_muted),
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+    })
+    v.col("tab_color_sec", ui.Box { gap: 5.0, pad: ui.Insets.xy(10.0, 5.0) }) { mut v =>
+        v.text("col_lbl", "Tab Colour", lbl_st)
+        v.row("tab_color_dots", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            let none_sel = cur_color.is_empty()
+            let none_st = v.style(ui.Style {
+                bg: .Some(th.card_alt_bg),
+                hover_bg: .Some(th.card_hover),
+                border: .Some(if none_sel { th.accent } else { th.field_border }),
+                border_w: if none_sel { 2.0 } else { 1.0 },
+                radius: 9.0,
+            })
+            v.row("tcol_none", ui.Box { style: none_st, w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.TabExt(.SetTabColor { tab_id: tid, color: "" }))
+                icon_view(mut v, "x", .X, 9.0, th.text_muted)
+            }
+            v.describe(if none_sel { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Clear tab colour")
+
+            for (cname, rgb) in tab_color_palette() {
+                let chosen = cur_color == cname
+                let dot_bg = ui.Color.from_rgb(rgb, 1.0)
+                let ring_col = if chosen { th.text } else { ui.Color.from_rgb(rgb, 0.35) }
+                let sw_st = v.style(ui.Style {
+                    bg: .Some(dot_bg),
+                    border: .Some(ring_col),
+                    border_w: if chosen { 2.0 } else { 1.0 },
+                    radius: 9.0,
+                })
+                let cn_click = cname.clone()
+                v.row("tcol_${cname}", ui.Box { style: sw_st, w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.TabExt(.SetTabColor { tab_id: tid, color: cn_click }))
+                    if chosen {
+                        icon_view(mut v, "chk", .Check, 9.0, ui.Color.from_rgb(0xffffffu32, 1.0))
+                    }
+                }
+                let col_a11y = if chosen { "Set tab colour to ${cname}, selected" } else { "Set tab colour to ${cname}" }
+                v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, col_a11y)
+            }
+        }
+    }
+}
+
+pub fn draw_tab_rename_modal(s: AppState, mut v: ui.View<AppMsg>) {
+    if !s.tab_ext.rename_open {
+        return
+    }
+    let th = s.theme
+    let veil = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        frost: 0.22,
+        bg: .Some(ui.Color.from_rgb(0x080810u32, if th.dark { 0.44 } else { 0.24 })),
+    })
+    let panel_bg = if th.dark { ui.Color.from_rgb(0x222228u32, 0.96) } else { ui.Color.from_rgb(0xfcfcfdu32, 0.97) }
+    let panel = v.style(ui.Style {
+        bg: .Some(panel_bg),
+        border: .Some(chrome_outer_contour(th)),
+        border_w: 1.0,
+        corners: .Squircle,
+        radius: 14.0,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: if th.dark { 0.42 } else { 0.18 },
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(th.field_bg),
+        border: .Some(th.field_border),
+        border_w: 1.0,
+        color: .Some(th.text),
+        caret_ink: .Some(th.accent),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        font: ui.Font.sized(scaled_pt(13.0, s.settings.text_scale), ui.FACE_REGULAR),
+    })
+    let title_st = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let hint_st = v.style(ui.Style { color: .Some(th.text_muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let sec_btn = md_chip(s, mut v, th.card_alt_bg, th.text_secondary)
+    let pri_btn = md_chip(s, mut v, th.primary_fill, th.on_accent)
+    let tid = s.tab_ext.rename_tab_id
+
+    v.stack("tab_rename_modal", ui.Box { style: veil, h: ui.Sizing.fill() }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .TabExt(.CancelRenameTab))
+        v.key(.Enter, ui.Mods {}, .TabExt(.ConfirmRenameTab))
+        v.rect("backdrop", ui.Box { h: ui.Sizing.fill() })
+        v.on_click(.TabExt(.CancelRenameTab))
+        v.col("center", ui.Box { h: ui.Sizing.fill(), align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: ui.Sizing.fixed(400.0), h: ui.Sizing.hug(), gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                v.row("hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("title", "Rename Tab", ui.Sizing.fill(), ui.Sizing.hug(), title_st)
+                    chrome_icon(mut v, th, "close", .X, "", .TabExt(.CancelRenameTab))
+                }
+                v.field("tab_name_field", "Tab name", s.tab_ext.rename_input, ui.FieldSpec { style: field_st, h: ui.Sizing.fixed(32.0) }) { move txt =>
+                    .TabExt(.SetRenameTabInput(move txt))
+                }
+                v.on_key(.Enter, ui.Mods {}, .TabExt(.ConfirmRenameTab))
+                v.on_key(.Escape, ui.Mods {}, .TabExt(.CancelRenameTab))
+                v.describe(0u8, "Tab name")
+                v.text_box("hint", "Leave empty to restore the folder name.", ui.Sizing.fill(), ui.Sizing.hug(), hint_st)
+                v.row("footer", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                    v.button_styled("reset", "Reset", sec_btn, .TabExt(.ResetTabTitle(tid)))
+                    v.describe(0u8, "Reset tab name to folder name")
+                    v.button_styled("cancel", "Cancel", sec_btn, .TabExt(.CancelRenameTab))
+                    v.describe(0u8, "Cancel renaming tab")
+                    v.button_styled("confirm", "Rename", pri_btn, .TabExt(.ConfirmRenameTab))
+                    v.describe(0u8, "Save new tab name")
+                }
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Key { key: .Escape, .. } => .Send(.TabExt(.CancelRenameTab))
+                    .Key { key: .Enter, .. } => .Send(.TabExt(.ConfirmRenameTab))
+                    .Down { button: .Left, .. } => .Take
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+/// Native menu row inside the Pane Layout cascading submenu of the toolbar "…" menu.
+pub fn tabs_draw_swap_panes_button(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let can_swap = cp.core.LayoutKind.pane_count(s.layout_kind) >= 2u64 && s.panes.len() >= 2u64
+    if can_swap {
+        native_menu_row(s, mut v, "swap_panes_btn", "Swap Panes", false, "⌥⌘X", false, false, .TabExt(.SwapPanes))
+    } else {
+        native_menu_disabled_row(mut v, th, "swap_panes_btn", "Swap Panes", "⌥⌘X")
+    }
+    let a11y = if can_swap { "Swap panes, Option Command X" } else { "Swap panes, unavailable in single pane layout" }
+    v.describe(0u8, a11y)
+}
+
+// ---------- Native Bridge Pump & Menu Sync ----------
+
+pub fn drain_tabs_bridge_events(
+    mut state: AppState,
+    mut r: ui.app.Runner<WinId, AppMsg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, CpTabs } {
+    ensure_win_mgr_init(mut state)
+    let kind: i32 = 0
+    let arg: i32 = 0
+    let cg_wid: i32 = 0
+    let handled_wids: Vec<WinId> = []
+
+    while CpTabs.poll_event(mut kind, mut arg, mut cg_wid) != 0 {
+        let target_wid = find_window_by_cg_wid(state, cg_wid) ?? state.win_mgr.focused_win
+        if find_window_idx(state, target_wid).is_some() {
+            activate_window_into_state(mut state, target_wid)
+        }
+        let cmds = ui.Cmds.new<AppMsg>()
+        if kind == TABS_EVT_SWAP_PANES {
+            update(mut state, .TabExt(.SwapPanes), mut cmds)
+        } else if kind == TABS_EVT_SET_LAYOUT {
+            let lk = tabs_layout_from_index(arg)
+            update(mut state, .SetLayoutKind(lk), mut cmds)
+        }
+        let after_wid = state.win_mgr.active_win
+        if !handled_wids.contains(after_wid) {
+            handled_wids.push(after_wid)
+        }
+    }
+
+    for wid in handled_wids {
+        r.invalidate(wid)
+    }
+}
+
+pub fn sync_tabs_native_menus(s: AppState) needs { CpTabs } {
+    let can_swap: i32 = if cp.core.LayoutKind.pane_count(s.layout_kind) >= 2u64 && s.panes.len() >= 2u64 { 1 } else { 0 }
+    let layout_idx = tabs_layout_index(s.layout_kind)
+    let _ = CpTabs.sync_menus(can_swap, layout_idx)
+}
+
+// ---------- QA Server Actions ----------
+
+pub fn tabs_ext_handle_qa_action(
+    a: str,
+    arg: str,
+    arg2: str,
+    idx_u64: u64,
+    mut s: AppState,
+    mut cmds: ui.Cmds<AppMsg>,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if a == "pin_tab" {
+        let tid = if idx_u64 > 0u64 { idx_u64 } else { active_tab_uid(s) }
+        update(mut s, .TabExt(.PinTab(tid)), mut cmds)
+        return .Some((true, "tab pinned"))
+    }
+    if a == "unpin_tab" {
+        let tid = if idx_u64 > 0u64 { idx_u64 } else { active_tab_uid(s) }
+        update(mut s, .TabExt(.UnpinTab(tid)), mut cmds)
+        return .Some((true, "tab unpinned"))
+    }
+    if a == "toggle_pin_tab" {
+        let tid = if idx_u64 > 0u64 { idx_u64 } else { active_tab_uid(s) }
+        update(mut s, .TabExt(.TogglePinTab(tid)), mut cmds)
+        return .Some((true, "tab pin toggled"))
+    }
+    if a == "rename_tab" {
+        let tid = if idx_u64 > 0u64 { idx_u64 } else { active_tab_uid(s) }
+        update(mut s, .TabExt(.OpenRenameTab(tid)), mut cmds)
+        update(mut s, .TabExt(.SetRenameTabInput(arg.clone())), mut cmds)
+        update(mut s, .TabExt(.ConfirmRenameTab), mut cmds)
+        return .Some((true, "tab renamed"))
+    }
+    if a == "open_rename_tab" {
+        let tid = if idx_u64 > 0u64 { idx_u64 } else { active_tab_uid(s) }
+        update(mut s, .TabExt(.OpenRenameTab(tid)), mut cmds)
+        return .Some((true, "rename modal opened"))
+    }
+    if a == "set_tab_color" {
+        let tid = if idx_u64 > 0u64 { idx_u64 } else { active_tab_uid(s) }
+        update(mut s, .TabExt(.SetTabColor { tab_id: tid, color: arg.clone() }), mut cmds)
+        return .Some((true, "tab color set"))
+    }
+    if a == "swap_panes" {
+        update(mut s, .TabExt(.SwapPanes), mut cmds)
+        return .Some((true, "panes swapped"))
+    }
+    if a == "open_workspace_num" {
+        let parsed_num: Option<u64> = try std.num.parse_u64(arg.trim())
+        let num = if idx_u64 > 0u64 { idx_u64 } else { parsed_num ?? 0u64 }
+        update(mut s, .TabExt(.OpenWorkspaceByNumber(num)), mut cmds)
+        return .Some((true, "workspace switched"))
+    }
+    if a == "tabs_ext_state" {
+        let _ = arg2
+        let snap = build_saved_session(s)
+        return .Some((true, std.json.encode(snap)))
+    }
+    .None
+}

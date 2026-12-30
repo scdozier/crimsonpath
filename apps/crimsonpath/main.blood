@@ -1,0 +1,1044 @@
+namespace crimsonpath
+
+priv struct CliConfig {
+    profile_dir: Option<str> = .None
+    root_dir: Option<str> = .None
+    view_mode: Option<cp.core.ViewMode> = .None
+    qa_port: Option<u16> = .None
+    dark: bool = false
+    light: bool = false
+    headless_smoke: bool = false
+    show_help: bool = false
+    error: Option<str> = .None
+}
+
+priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
+    let cfg = CliConfig {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            cfg.show_help = true
+            return cfg
+        } else if arg == "--dark" {
+            cfg.dark = true
+            i += 1u64
+        } else if arg == "--light" {
+            cfg.light = true
+            i += 1u64
+        } else if arg == "--headless-smoke" {
+            cfg.headless_smoke = true
+            i += 1u64
+        } else if arg == "--profile-dir" || arg == "--profile" {
+            if i + 1u64 >= args.len() {
+                cfg.error = .Some("Missing directory argument after ${arg}")
+                return cfg
+            }
+            cfg.profile_dir = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--root" {
+            if i + 1u64 >= args.len() {
+                cfg.error = .Some("Missing directory argument after --root")
+                return cfg
+            }
+            cfg.root_dir = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--view" {
+            if i + 1u64 >= args.len() {
+                cfg.error = .Some("Missing mode argument after --view")
+                return cfg
+            }
+            let raw = cp.core.ascii_lower(args[i + 1u64].trim())
+            if raw == "list" {
+                cfg.view_mode = .Some(.List)
+            } else if raw == "grid" || raw == "icon" {
+                cfg.view_mode = .Some(.Grid)
+            } else {
+                cfg.error = .Some("Invalid --view mode: ${args[i + 1u64]} (expected list or grid)")
+                return cfg
+            }
+            i += 2u64
+        } else if arg == "--qa-port" {
+            if i + 1u64 >= args.len() {
+                cfg.error = .Some("Missing port argument after --qa-port")
+                return cfg
+            }
+            let raw = args[i + 1u64]
+            let parsed: Option<u64> = try std.num.parse_u64(raw)
+            match parsed {
+                .Some(p) if p <= 65535u64 => cfg.qa_port = .Some(p.to_u16())
+                _ => {
+                    cfg.error = .Some("Invalid port for --qa-port: ${raw}")
+                    return cfg
+                }
+            }
+            i += 2u64
+        } else if arg.starts_with("-psn_") {
+            // macOS LaunchServices passes -psn_0_... when launching Finder-opened bundles
+            i += 1u64
+        } else if arg.starts_with("-Apple") || arg.starts_with("-NS") {
+            // Ignore AppKit/LaunchServices user-default flags and optional non-flag value
+            if i + 1u64 < args.len() && !args[i + 1u64].starts_with("-") {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if !arg.starts_with("-") && cfg.root_dir.is_none() {
+            cfg.root_dir = .Some(arg.clone())
+            i += 1u64
+        } else {
+            cfg.error = .Some("Unknown argument: ${arg}")
+            return cfg
+        }
+    }
+    cfg
+}
+
+priv fn usage_text() -> str {
+    "CrimsonPath — Native macOS Finder Replacement in Blood\n\nUsage:\n  crimsonpath [OPTIONS] [DIR]\n\nOptions:\n  --profile-dir <DIR>      Open or create a persistent SQLite profile directory\n  --root <DIR>             Initial folder to open in the active pane\n  --view <list|grid>       Initial view mode for the active pane\n  --qa-port <PORT>         Start local QA control (requires explicit test profile and root)\n  --dark                   Start in macOS Dark theme\n  --light                  Start in macOS Light theme\n  --headless-smoke         Render 10 headless UI frames, emit JSON summary, and exit 0\n  --help, -h               Show this help text\n"
+}
+
+@overflow(wrap)
+priv fn ipc_sock_hash_hex(s: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift: u64 = 60u64
+    for _ in 0u64..16u64 {
+        let nib = (h >> shift) & 15u64
+        let ch: view str = digits[nib..(nib + 1u64)]
+        out.push(ch)
+        if shift >= 4u64 { shift -= 4u64 }
+    }
+    out
+}
+
+priv fn build_ipc_sock_path(prof_dir: str) -> str {
+    if prof_dir.is_empty() {
+        return ""
+    }
+    let cand = cp.core.join_path(prof_dir, "instance.sock")
+    if cand.len() <= 100u64 {
+        return cand
+    }
+    "/tmp/cp-ipc-${ipc_sock_hash_hex(prof_dir)}.sock"
+}
+
+priv fn default_user_profile_dir(home: str) -> str {
+    if !home.trim().is_empty() {
+        return "${home}/Library/Application Support/CrimsonPath/default"
+    }
+    "/tmp/crimsonpath-profile-default"
+}
+
+pub fn draw_app(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let sb_w = clamp_sidebar_w(s.sidebar_w)
+    let has_sel = match active_pane_view(s) {
+        .Some(p) => !p.selected_paths.is_empty(),
+        .None => false,
+    }
+    let show_dl_space = pages_show_downloads_space_panel(s)
+    let show_inspector = !show_dl_space && s.inspector_open && s.active_tab == .Folder && s.layout_kind == .OnePane && has_sel
+    let content_bg = v.style(ui.Style { bg: .Some(th.canvas_bg) })
+
+    v.stack("cp_root", ui.Box { w: ui.Sizing.fill(), h: ui.Sizing.fill() }) { mut v =>
+        v.row("shell_row", ui.Box { w: ui.Sizing.fill(), h: ui.Sizing.fill() }) { mut v =>
+            if !s.settings.sidebar_hidden {
+                v.col("sidebar_wrap", ui.Box { w: ui.Sizing.fixed(sb_w), h: ui.Sizing.fill() }) { mut v =>
+                    draw_sidebar(s, mut v)
+                }
+                draw_splitter_handle("sidebar_split", true, th, mut v)
+            }
+            v.col("content_col", ui.Box { w: ui.Sizing.fill(), h: ui.Sizing.fill() }) { mut v =>
+                draw_toolbar(s, mut v)
+                draw_tab_bar(s, mut v)
+                v.row("body_row", ui.Box { w: ui.Sizing.fill(), h: ui.Sizing.fill() }) { mut v =>
+                    v.col("main_panel_${active_tab_uid(s)}", ui.Box { style: content_bg, w: ui.Sizing.fill(), h: ui.Sizing.fill() }) { mut v =>
+                        match s.active_tab {
+                            .Folder => draw_browser_canvas(s, mut v)
+                            .Workspace(wid) => draw_workspace_view(s, wid, mut v)
+                            .BookmarksAll | .BookmarksFavourites | .BookmarkCollection(_) => draw_bookmarks_view(s, mut v)
+                            .FreeUpSpace => draw_smart_clean_view(s, mut v)
+                            .Installed => draw_installed_view(s, mut v)
+                            .AiAgents => draw_ai_agents_view(s, mut v)
+                            .MarkdownDoc => draw_markdown_workspace(s, mut v)
+                        }
+                    }
+                    if show_dl_space {
+                        pages_draw_downloads_space_panel(s, mut v)
+                    } else if show_inspector {
+                        draw_inspector_panel(s, mut v)
+                    }
+                }
+                if s.settings.show_status_bar {
+                    draw_status_bar(s, mut v)
+                }
+            }
+        }
+        draw_toast_overlay(s, mut v)
+        draw_overlays(s, mut v)
+        draw_context_menu(s, mut v)
+        tags_draw_popover(s, mut v)
+        draw_folder_empty_context_menu(s, mut v)
+        draw_tab_overlays(s, mut v)
+        draw_cloud_tooltip(s, mut v)
+        bind_file_keys(s, mut v)
+        bind_tab_keys(s, mut v)
+    }
+}
+
+pub fn draw_window(_wid: WinId, s: AppState, mut v: ui.View<AppMsg>) {
+    draw_app(s, mut v)
+}
+
+pub fn build_shell(
+    s: AppState,
+    qa_fd: Option<i32>,
+    macos_fd: Option<i32>,
+    glass_fd: Option<i32>,
+    cloud_fd: Option<i32>,
+    mut sh: ui.app.Shell<WinId, AppMsg>,
+) {
+    let tok_theme = if s.theme.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+
+    if s.win_mgr.initialized && !s.win_mgr.windows.is_empty() {
+        for w in s.win_mgr.windows {
+            let wid = w.id
+            let ww = if wid == s.win_mgr.active_win { s.win_w } else { w.win_w }
+            let wh = if wid == s.win_mgr.active_win { s.win_h } else { w.win_h }
+            let w_sb = if wid == s.win_mgr.active_win { s.sidebar_w } else { w.sidebar_w }
+            let glass_w = if s.settings.sidebar_hidden { 0.0 } else { clamp_sidebar_w(w_sb) + SPLITTER_W }
+            let title = window_shell_title(s, wid)
+            sh.window_with(
+                wid,
+                title,
+                ui.app.WindowSpec {
+                    kind: .Standard {
+                        initial_size: ui.Size.new(ww, wh),
+                        initial_origin: w.initial_origin,
+                        min: .Some(ui.Size.new(920.0, 600.0)),
+                        toolbar: .Unified { sidebar_w: glass_w },
+                        close: .Ask,
+                        tabbed: true,
+                    },
+                    theme: tok_theme,
+                    capacity: 512u64,
+                },
+            )
+            sh.on_close(.Tab(.WindowCloseRequested(wid)))
+            sh.on_change { info => AppMsg.Tab(.WindowInfoChanged { wid, info }) }
+        }
+    } else {
+        let glass_w = if s.settings.sidebar_hidden { 0.0 } else { clamp_sidebar_w(s.sidebar_w) + SPLITTER_W }
+        sh.window_with(
+            .Main,
+            "CrimsonPath",
+            ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.Size.new(s.win_w, s.win_h),
+                    min: .Some(ui.Size.new(920.0, 600.0)),
+                    toolbar: .Unified { sidebar_w: glass_w },
+                    close: .Ask,
+                    tabbed: true,
+                },
+                theme: tok_theme,
+                capacity: 512u64,
+            },
+        )
+        sh.on_close(.Tab(.WindowCloseRequested(.Main)))
+        sh.on_change { info => AppMsg.Tab(.WindowInfoChanged { wid: .Main, info }) }
+    }
+    sh.on_quit(.Quit)
+
+    if qa_fd is .Some(fd) {
+        sh.fd(fd, .Noop)
+        if !s.pending_synth.is_empty() || s.pending_screenshot_path.is_some() {
+            sh.every("qa_poll", std.time.millis(30), .Noop)
+        }
+    }
+    if macos_fd is .Some(mfd) {
+        sh.fd(mfd, .Noop)
+    }
+    if glass_fd is .Some(gfd) {
+        sh.fd(gfd, .Noop)
+    }
+    if cloud_fd is .Some(cfd) {
+        sh.fd(cfd, .Noop)
+    }
+    if s.devtools.wake_fd is .Some(dfd) {
+        sh.fd(dfd, .Noop)
+    }
+    if s.search.wake_fd is .Some(sfd) {
+        sh.fd(sfd, .Noop)
+    }
+    if s.preview.wake_fd is .Some(pfd) {
+        sh.fd(pfd, .Noop)
+    }
+    if s.copy_jobs.copy_fd is .Some(cpfd) {
+        sh.fd(cpfd, .Noop)
+    }
+    if s.folder_views.wake_fd is .Some(vfd) {
+        sh.fd(vfd, .Noop)
+    }
+    if s.tab_ext.native_wake_fd is .Some(tfd) {
+        sh.fd(tfd, .Noop)
+    }
+    if list_cols_has_closing_dirs(s) {
+        sh.every("dir_close_settle", std.time.millis(30), .Noop)
+    }
+    if s.places.wake_fd is .Some(plfd) {
+        sh.fd(plfd, .Noop)
+    }
+    if s.settings_win.wake_fd is .Some(swfd) {
+        sh.fd(swfd, .Noop)
+    }
+    if s.network.wake_fd is .Some(nwfd) {
+        sh.fd(nwfd, .Noop)
+    }
+    if s.tag_ui.wake_fd is .Some(tgfd) {
+        sh.fd(tgfd, .Noop)
+    }
+    if s.get_info.wake_fd is .Some(gifd) {
+        sh.fd(gifd, .Noop)
+    }
+}
+
+priv fn run_headless_smoke(state: AppState) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let sess = ui.Session.open<AppMsg>(1024u64, state.win_w, state.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    let frames: u64 = 10u64
+    let timer = std.time.Timer.start()
+    for _ in 0u64..frames {
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(state, mut shell, text, draw_app)
+    }
+    let elapsed_ns = timer.elapsed_ns()
+    let frame_us = (elapsed_ns / frames) / 1000u64
+
+    let w = std.json.Writer.with_capacity(192u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("frames", frames)
+    w.field_u64("quads", shell.quads)
+    w.field_u64("runs", shell.runs)
+    w.field_u64("frame_us", frame_us)
+    w.end_object()
+    let out_bytes = std.bytes.of_str("${w.finish()}\n")
+    std.sys.Stdio.write_out(out_bytes) catch {
+        e => {
+            std.sys.Stdio.eprintln("stdout write failed: ${e}")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+priv fn build_initial_state(
+    cfg: CliConfig,
+) -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let home = (std.sys.Env.var("HOME") ?? "").trim()
+    let prof_dir = match cfg.profile_dir {
+        .Some(d) => d.trim()
+        .None => default_user_profile_dir(home)
+    }
+    if !prof_dir.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(prof_dir)
+    }
+    let db_path = if prof_dir.is_empty() { "" } else { cp.core.join_path(prof_dir, "crimsonpath.db") }
+    let now_ns = std.time.wall_ns()
+    let state = open_app_state_with_root(db_path, home, now_ns, cfg.qa_port.is_some(), cfg.root_dir.clone())
+
+    if cfg.dark {
+        state.theme = Theme.dark()
+        state.settings_win.cli_appearance_override = .Some(.Dark)
+    } else if cfg.light {
+        state.theme = Theme.light()
+        state.settings_win.cli_appearance_override = .Some(.Light)
+    }
+
+    if cfg.root_dir is .Some(root) {
+        let trimmed = root.trim()
+        if !trimmed.is_empty() && active_pane_path(state) != trimmed {
+            let cmds = ui.Cmds.new<AppMsg>()
+            if cp.core.path_basename(trimmed) == "Downloads" {
+                state.settings.downloads_dir = trimmed.clone()
+            }
+            update(mut state, .OpenFolderInActivePane(trimmed), mut cmds)
+        }
+    }
+    if cfg.view_mode is .Some(vm) {
+        for pi in 0u64..state.panes.len() {
+            state.panes[pi].view_mode = vm
+        }
+        if state.win_mgr.initialized {
+            for wi in 0u64..state.win_mgr.windows.len() {
+                for ti in 0u64..state.win_mgr.windows[wi].tabs.len() {
+                    for pi in 0u64..state.win_mgr.windows[wi].tabs[ti].panes.len() {
+                        state.win_mgr.windows[wi].tabs[ti].panes[pi].view_mode = vm
+                    }
+                }
+            }
+        }
+    }
+    state
+}
+
+priv fn flush_dirty_invalidations(mut state: AppState, mut r: ui.app.Runner<WinId, AppMsg>, fallback_wid: WinId) {
+    if state.win_mgr.dirty_all_windows {
+        state.win_mgr.dirty_all_windows = false
+        state.win_mgr.dirty_windows.clear()
+        r.invalidate_all()
+        return
+    }
+    r.invalidate(fallback_wid)
+    let extras = std.mem.take(mut state.win_mgr.dirty_windows)
+    for wid in extras {
+        if wid != fallback_wid {
+            r.invalidate(wid)
+        }
+    }
+}
+
+priv fn drain_macos_bridge_events(
+    mut state: AppState,
+    mut r: ui.app.Runner<WinId, AppMsg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, CpMacOs, CpViews } {
+    ensure_win_mgr_init(mut state)
+    let ev = MacOsBridgeEvent {}
+    let handled_wids: Vec<WinId> = []
+    let need_all = false
+
+    while CpMacOs.poll_event(mut ev) != 0 {
+        let target_wid = find_window_by_cg_wid(state, ev.cg_wid) ?? state.win_mgr.focused_win
+        if find_window_idx(state, target_wid).is_some() {
+            activate_window_into_state(mut state, target_wid)
+        }
+        let cmds = ui.Cmds.new<AppMsg>()
+        if ev.kind == MACOS_EVT_RENAME_COMMIT {
+            let buf = std.Vec.zeroed_u8(1024u64)
+            let n = CpMacOs.rename_take(mut buf.view_of_mut())
+            if n > 0 {
+                update(mut state, .SetRenameInput(std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])), mut cmds)
+                update(mut state, .ConfirmRename, mut cmds)
+            } else {
+                update(mut state, .CancelRename, mut cmds)
+            }
+            need_all = true
+        } else if ev.kind == MACOS_EVT_RENAME_CANCEL {
+            update(mut state, .CancelRename, mut cmds)
+            need_all = true
+        } else if ev.kind == MACOS_EVT_OPEN_SETTINGS {
+            update(mut state, .OpenSettings, mut cmds)
+        } else if ev.kind == MACOS_EVT_ABOUT_MAC {
+            update(mut state, .OpenAboutMac, mut cmds)
+        } else if ev.kind == MACOS_EVT_NEW_FOLDER {
+            update(mut state, .OpenNewFolderModal, mut cmds)
+        } else if ev.kind == MACOS_EVT_NEW_WORKSPACE {
+            update(mut state, .OpenNewWorkspaceModal, mut cmds)
+        } else if ev.kind == MACOS_EVT_TIDY_DOWNLOADS {
+            update(mut state, .OpenTidyDownloads, mut cmds)
+        } else if ev.kind == MACOS_EVT_TRASH_SELECTED {
+            update(mut state, .TrashSelected, mut cmds)
+            need_all = true
+        } else if ev.kind == MACOS_EVT_UNDO {
+            update(mut state, .UndoLastOp, mut cmds)
+            need_all = true
+        } else if ev.kind == MACOS_EVT_TOGGLE_DUAL {
+            let next: cp.core.LayoutKind = if state.layout_kind == .SideBySide { .OnePane } else { .SideBySide }
+            update(mut state, .SetLayoutKind(next), mut cmds)
+        } else if ev.kind == MACOS_EVT_TOGGLE_HIDDEN {
+            update(mut state, .ToggleShowHidden, mut cmds)
+            need_all = true
+        } else if ev.kind == MACOS_EVT_GLOBAL_SEARCH {
+            update(mut state, .OpenGlobalSearch, mut cmds)
+        } else if ev.kind == MACOS_EVT_GO_PATH {
+            update(mut state, .OpenPathBarEdit, mut cmds)
+        } else if ev.kind == MACOS_EVT_PEEK {
+            update(mut state, .TogglePeekSelected, mut cmds)
+        } else if ev.kind == MACOS_EVT_FS_CHANGED {
+            folder_views_on_fs_changed(mut state)
+            refresh_all_windows_active_tabs(mut state)
+            need_all = true
+        } else if ev.kind == MACOS_EVT_MD_IMAGE {
+            need_all = true
+        } else if ev.kind == MACOS_EVT_TOGGLE_LIST_COLUMN {
+            update(mut state, .ListCols(.ToggleColumnByTag(ev.x.to_i32())), mut cmds)
+            need_all = true
+        } else if ev.kind == MACOS_EVT_CONNECT_SERVER {
+            update(mut state, .Network(.OpenConnectDialog), mut cmds)
+        } else if ev.kind == MACOS_EVT_GO_NETWORK {
+            update(mut state, .OpenLocation(finder_network_uri()), mut cmds)
+        } else if ev.kind == MACOS_EVT_GET_INFO {
+            update(mut state, .GetInfoSelected, mut cmds)
+        } else if ev.kind == MACOS_EVT_SIZES_READY {
+            let _ = apply_ready_bundle_sizes(mut state)
+        } else if ev.kind == MACOS_EVT_MEMORY_PRESSURE {
+            let lvl = CpMacOs.memory_pressure_take()
+            folder_views_on_memory_pressure(mut state, lvl >= 2)
+            mem_on_pressure(mut state, if lvl > 0 { lvl } else { 1 })
+        } else if ev.kind == MACOS_EVT_NEW_WINDOW {
+            update(mut state, .Tab(.NewWindow), mut cmds)
+        } else if ev.kind == MACOS_EVT_NEW_TAB {
+            update(mut state, .Tab(.NewTab), mut cmds)
+        } else if ev.kind == MACOS_EVT_CLOSE_TAB {
+            update(mut state, .Tab(.CloseActiveTab), mut cmds)
+        } else if ev.kind == MACOS_EVT_CLOSE_WINDOW {
+            update(mut state, .Tab(.CloseActiveWindow), mut cmds)
+        } else if ev.kind == MACOS_EVT_REOPEN_TAB {
+            update(mut state, .Tab(.ReopenClosedTab), mut cmds)
+        } else if ev.kind == MACOS_EVT_NEXT_TAB {
+            update(mut state, .Tab(.NextTab), mut cmds)
+        } else if ev.kind == MACOS_EVT_PREV_TAB {
+            update(mut state, .Tab(.PrevTab), mut cmds)
+        } else if ev.kind == MACOS_EVT_SHOW_ALL_TABS {
+            update(mut state, .Tab(.ToggleShowAllTabs), mut cmds)
+        } else if ev.kind == MACOS_EVT_GO_DESKTOP {
+            update(mut state, .Tab(.GoDesktop), mut cmds)
+        } else if ev.kind == MACOS_EVT_TOGGLE_TAB_BAR {
+            update(mut state, .Tab(.ToggleTabBar), mut cmds)
+            need_all = true
+        } else if ev.kind == MACOS_EVT_MOVE_TAB_NEW_WIN {
+            update(mut state, .Tab(.MoveActiveTabToNewWindow), mut cmds)
+        } else if ev.kind == MACOS_EVT_MERGE_WINDOWS {
+            update(mut state, .Tab(.MergeAllWindows), mut cmds)
+        } else if ev.kind == MACOS_EVT_CLOSE_OTHER_TABS {
+            let tid = active_tab_uid(state)
+            update(mut state, .Tab(.CloseOtherTabs(tid)), mut cmds)
+        } else if ev.kind == MACOS_EVT_IPC_OPEN {
+            let pbuf = std.Vec.zeroed_u8(2048u64)
+            let plen = CpMacOs.poll_ipc_path(mut pbuf.view_of_mut())
+            let req_path = if plen > 0 {
+                std.text.from_utf8_lossy(pbuf.view_of()[..plen.to_u64()]).trim()
+            } else {
+                ""
+            }
+            if req_path.is_empty() {
+                update(mut state, .Tab(.NewWindow), mut cmds)
+            } else {
+                update(mut state, .Tab(.NewWindowAt(req_path)), mut cmds)
+            }
+            let _ = CpMacOs.activate_app()
+        }
+
+        let after_wid = state.win_mgr.active_win
+        if !handled_wids.contains(after_wid) {
+            handled_wids.push(after_wid)
+        }
+    }
+
+    if need_all || state.win_mgr.dirty_all_windows {
+        state.win_mgr.dirty_all_windows = false
+        state.win_mgr.dirty_windows.clear()
+        r.invalidate_all()
+    } else {
+        for wid in handled_wids {
+            r.invalidate(wid)
+        }
+        let extras = std.mem.take(mut state.win_mgr.dirty_windows)
+        for wid in extras {
+            r.invalidate(wid)
+        }
+    }
+}
+
+priv fn sync_watches(s: AppState, mut watched: str) needs { CpMacOs } {
+    let dirs: Vec<str> = []
+    for d in tabs_all_watched_dirs(s) {
+        for md in cp.fs.merged_app_dirs(d) {
+            if !dirs.contains(md) { dirs.push(md.clone()) }
+        }
+    }
+    let joined = std.text.join(dirs, "\n")
+    if joined != watched {
+        let bytes = std.bytes.of_str(joined)
+        let _ = CpMacOs.watch_dirs(bytes.view_of())
+        watched = joined.clone()
+    }
+}
+
+priv fn is_runner_shell_msg(msg: AppMsg) -> bool {
+    match msg {
+        .Noop | .Quit | .Tab(.WindowInfoChanged { .. }) | .Tab(.WindowCloseRequested(_)) => true
+        _ => false
+    }
+}
+
+/// Multi-window turn pump built on `ui.app.Runner`'s public step primitives.
+/// Swaps each window O(1) into `AppState` before draw/update and avoids redrawing
+/// untouched sibling windows on window-local actions.
+priv fn step_multi_window_turn(
+    mut r: ui.app.Runner<WinId, AppMsg>,
+    mut state: AppState,
+    qa_fd: Option<i32>,
+    macos_fd: Option<i32>,
+    glass_fd: Option<i32>,
+    cloud_fd: Option<i32>,
+    import_fd: Option<i32>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost } {
+    if r.should_exit() { return false }
+    let clean = false
+    defer { if !clean { r.abort_turn() } }
+
+    let shell_retries: u8 = 0u8
+    let shell_mode: u8 = 1u8
+    let probe_slot: u64 = 0u64
+    let probe_info = ui.WindowInfo {}
+    let pump = ui.app.TurnPump<AppMsg>.Done
+
+    loop {
+        if shell_mode != 0u8 {
+            let mode = shell_mode
+            shell_mode = 0u8
+            if mode == 3u8 { r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info) } else { r.sh.clear() }
+            build_shell(state, qa_fd, macos_fd, glass_fd, cloud_fd, mut r.sh)
+            if import_fd is .Some(ifd) {
+                r.sh.fd(ifd, .Noop)
+            }
+            if mode == 1u8 {
+                r.reconcile_windows()
+                pump = r.begin_pre_shell()
+            } else if mode == 3u8 {
+                pump = r.finish_shell_change(probe_slot, probe_info)
+            }
+        }
+        match move pump {
+            .Done => {
+                if r.is_post_route() { break }
+                if r.should_exit() { clean = true; return false }
+                if r.take_shell_dirty() {
+                    if shell_retries < 4u8 {
+                        shell_retries += 1u8
+                        shell_mode = 1u8
+                        pump = .Done
+                        continue
+                    }
+                    r.wake_now()
+                }
+                if r.take_shell_then_step() {
+                    let sp = r.begin_step()
+                    if !(sp is .Done) {
+                        pump = move sp
+                        continue
+                    }
+                }
+                if r.check_quit_after_step() { clean = true; return false }
+                if r.open_count() == 0u64 { r.sample_clock() }
+                let qp = r.maybe_queue_quit()
+                if !(qp is .Done) {
+                    pump = move qp
+                    continue
+                }
+                r.reconcile_wakes()
+                r.begin_post_route()
+                pump = r.poll_and_begin_route()
+            }
+            .Draw { slot } => {
+                let wid = r.slot_id(slot)
+                activate_window_into_state(mut state, wid)
+                let leased = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(slot, move lw)
+                    let fid = lw.session.scene.focused()
+                    state.undo.text_field_focused = !fid.is_none() && lw.session.scene.field_route(fid).is_some()
+                    draw_window(wid, state, mut lw.session.scene.draft)
+                }
+                pump = r.after_draw()
+            }
+            .On { slot, msg } => {
+                let shell_msg = is_runner_shell_msg(msg)
+                let shared_msg = msg_affects_all_windows(msg)
+                if slot is .Some(ix) {
+                    let wid = r.slot_id(ix)
+                    activate_window_into_state(mut state, wid)
+                }
+                let sink = r.begin_on_any(slot)
+                update(mut state, move msg, mut sink)
+                if !shell_msg && slot is .Some(ix) {
+                    // Routed window event: pump slot and clear cross-window dirty bookkeeping.
+                    if shared_msg || state.win_mgr.dirty_all_windows {
+                        state.win_mgr.dirty_all_windows = false
+                        r.invalidate_others(ix)
+                    } else if !state.win_mgr.dirty_windows.is_empty() {
+                        let extras = std.mem.take(mut state.win_mgr.dirty_windows)
+                        for dw in extras {
+                            r.invalidate(dw)
+                        }
+                    }
+                    pump = r.end_on_pump(ix, move sink)
+                } else {
+                    pump = r.end_on_any(slot, move sink)
+                }
+            }
+            .ShellChange { slot, info } => {
+                probe_slot = slot
+                probe_info = info
+                shell_mode = 3u8
+                pump = .Done
+            }
+        }
+    }
+    let fw = state.win_mgr.focused_win
+    if find_window_idx(state, fw).is_some() {
+        activate_window_into_state(mut state, fw)
+    }
+    for si in 0u64..r.open_count() {
+        if r.slot_id(si) == state.win_mgr.active_win {
+            let leased = r.take_slot(si)
+            if move leased is .Some(lw) {
+                let fid = lw.session.scene.focused()
+                state.undo.text_field_focused = !fid.is_none() && lw.session.scene.field_route(fid).is_some()
+                r.restore_slot(si, move lw)
+            }
+            break
+        }
+    }
+    clean = true
+    !r.should_exit()
+}
+
+priv fn run_desktop_runner(
+    move state: AppState,
+    qa_port: Option<u16>,
+    sock_path: str,
+) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, CpMacOs, CpGlass, CpCloud, CpDrag, CpDevtools, CpDevtoolsWake, CpSearch, CpImport, CpPreview, CpCopy, CpViews, CpTabs, CpPlaces, CpCleanup, CpSettings, CpNetwork, CpTags, CpSafeSave, CpGetInfo } {
+    let r = ui.app.Runner.open<WinId, AppMsg>()
+    defer r.close()
+    r.set_quit_policy(.LastWindowClosed)
+    state.editor.native_safesave_ready = true
+
+    let macos_raw_fd = CpMacOs.init()
+    let _ = CpMacOs.memory_init()
+    let macos_fd: Option<i32> = if macos_raw_fd >= 0 { .Some(macos_raw_fd) } else { .None }
+    let glass_raw_fd = CpGlass.init()
+    let glass_fd: Option<i32> = if glass_raw_fd >= 0 { .Some(glass_raw_fd) } else { .None }
+    let settings_raw_fd = CpSettings.init()
+    state.settings_win.wake_fd = if settings_raw_fd >= 0 { .Some(settings_raw_fd) } else { .None }
+    state.settings_win.native_ready = true
+    let getinfo_raw_fd = CpGetInfo.init()
+    state.get_info.wake_fd = if getinfo_raw_fd >= 0 { .Some(getinfo_raw_fd) } else { .None }
+    state.get_info.native_ready = true
+    let _ = CpGetInfo.set_qa_mode(if qa_port.is_some() { 1 } else { 0 })
+    defer {
+        let _ = CpGetInfo.close_all()
+    }
+    tags_init_native_discovery(mut state, qa_port.is_none())
+    settings_sync_system_appearance_live(mut state)
+    let cloud_raw_fd = CpCloud.init()
+    let cloud_fd: Option<i32> = if cloud_raw_fd >= 0 { .Some(cloud_raw_fd) } else { .None }
+    let dt_raw_fd = CpDevtools.init()
+    state.devtools.wake_fd = if dt_raw_fd >= 0 { .Some(dt_raw_fd) } else { .None }
+    state.devtools.bg_worker_active = true
+    let search_raw_fd = CpSearch.init()
+    let import_raw_fd = CpImport.init()
+    let import_fd: Option<i32> = if import_raw_fd >= 0 { .Some(import_raw_fd) } else { .None }
+    let preview_raw_fd = CpPreview.init()
+    state.preview.wake_fd = if preview_raw_fd >= 0 { .Some(preview_raw_fd) } else { .None }
+    state.preview.native_ready = true
+    let _ = CpPreview.set_qa_mode(if qa_port.is_some() { 1 } else { 0 })
+    let copy_raw_fd = CpCopy.init(if qa_port.is_some() { 1 } else { 0 })
+    state.copy_jobs.copy_fd = if copy_raw_fd >= 0 { .Some(copy_raw_fd) } else { .None }
+    state.copy_jobs.native_ready = true
+    let views_raw_fd = CpViews.init()
+    state.folder_views.wake_fd = if views_raw_fd >= 0 { .Some(views_raw_fd) } else { .None }
+    state.folder_views.native_ready = true
+    let tabs_raw_fd = CpTabs.init()
+    state.tab_ext.native_wake_fd = if tabs_raw_fd >= 0 { .Some(tabs_raw_fd) } else { .None }
+    let places_raw_fd = CpPlaces.init()
+    state.places.wake_fd = if places_raw_fd >= 0 { .Some(places_raw_fd) } else { .None }
+    state.places.native_ready = true
+    state.places.allow_real_trash = qa_port.is_none()
+    places_refresh_volumes_now(mut state)
+    places_refresh_cloud_drives_now(mut state)
+    let net_raw_fd = CpNetwork.init()
+    state.network.wake_fd = if net_raw_fd >= 0 { .Some(net_raw_fd) } else { .None }
+    state.network.native_ready = true
+    defer {
+        let _ = CpNetwork.stop_browse()
+    }
+    // A restored Trash tab was listed before the real Trash was allowed.
+    for pi in 0u64..state.panes.len() {
+        if places_is_trash_path(state, state.panes[pi].path) { places_list_trash_entries(mut state, pi) }
+    }
+    state.cloud.native_ready = true
+    state.search.native_ready = true
+    state.search.wake_fd = if search_raw_fd >= 0 { .Some(search_raw_fd) } else { .None }
+    for pi in 0u64..state.panes.len() {
+        cloud_schedule_async_meta(mut state, pi)
+        devtools_refresh_pane_git(mut state, pi)
+    }
+
+    if qa_port.is_none() && !sock_path.is_empty() {
+        let sb = std.bytes.of_str(sock_path)
+        let _ = CpMacOs.single_instance_listen(sb.view_of())
+    }
+
+    let qa_fd: Option<i32> = .None
+    let qa_opt: Option<QaServer> = match qa_port {
+        .Some(port) => {
+            match try QaServer.bind(port) {
+                .Ok(srv) => {
+                    qa_fd = .Some(srv.raw_fd)
+                    .Some(move srv)
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("Failed to bind --qa-port ${port}: ${e}")
+                    return 1u8
+                }
+            }
+        }
+        .None => .None
+    }
+    defer {
+        if move qa_opt is .Some(srv) {
+            srv.close()
+        }
+    }
+
+    let git_req_ch = std.sync.Channel.new<DevtoolsBgReq>(16u64)
+    let git_req_sink = git_req_ch.sink()
+    let nm_req_ch = std.sync.Channel.new<DevtoolsBgReq>(4u64)
+    let nm_req_sink = nm_req_ch.sink()
+    let dt_res_ch = std.sync.Channel.new<DevtoolsBgRes>(32u64)
+    let dt_res_sink_git = dt_res_ch.sink()
+    let dt_res_sink_nm = dt_res_ch.sink()
+    let pkg_req_ch = std.sync.Channel.new<PagesPkgReq>(4u64)
+    let pkg_req_sink = pkg_req_ch.sink()
+    let pkg_res_ch = std.sync.Channel.new<PagesPkgRes>(4u64)
+    let pkg_res_sink = pkg_res_ch.sink()
+    state.pages.pkg_worker_active = true
+    let cleanup_req_ch = std.sync.Channel.new<CleanupReq>(4u64)
+    let cleanup_req_sink = cleanup_req_ch.sink()
+    let cleanup_res_ch = std.sync.Channel.new<CleanupRes>(12u64)
+    let cleanup_res_sink = cleanup_res_ch.sink()
+    state.pages.cleanup_worker_active = true
+
+    scope {
+        let git_task = fork { devtools_bg_worker(git_req_ch, dt_res_sink_git) }
+        let nm_task = fork { devtools_bg_worker(nm_req_ch, dt_res_sink_nm) }
+        let pkg_task = fork { pages_pkg_bg_worker(pkg_req_ch, pkg_res_sink) }
+        let cleanup_task = fork { cleanup_bg_worker(cleanup_req_ch, cleanup_res_sink) }
+        defer {
+            let _ = CpCleanup.set_active_gen(state.pages.clean_scan_gen + 1000u64)
+            std.sync.Sink.close(git_req_sink)
+            std.sync.Sink.release(move git_req_sink)
+            std.sync.Sink.close(nm_req_sink)
+            std.sync.Sink.release(move nm_req_sink)
+            std.sync.Sink.close(pkg_req_sink)
+            std.sync.Sink.release(move pkg_req_sink)
+            std.sync.Sink.close(cleanup_req_sink)
+            std.sync.Sink.release(move cleanup_req_sink)
+            // Unblock any worker currently waiting on a full result channel before joining.
+            std.sync.Channel.close(dt_res_ch)
+            std.sync.Channel.close(pkg_res_ch)
+            std.sync.Channel.close(cleanup_res_ch)
+            let _ = std.tasks.Task.join_ok(move git_task)
+            let _ = std.tasks.Task.join_ok(move nm_task)
+            let _ = std.tasks.Task.join_ok(move pkg_task)
+            let _ = std.tasks.Task.join_ok(move cleanup_task)
+            std.sync.Sink.release(move dt_res_sink_git)
+            std.sync.Sink.release(move dt_res_sink_nm)
+            std.sync.Sink.release(move pkg_res_sink)
+            std.sync.Sink.release(move cleanup_res_sink)
+            std.sync.Channel.release(move git_req_ch)
+            std.sync.Channel.release(move nm_req_ch)
+            std.sync.Channel.release(move dt_res_ch)
+            std.sync.Channel.release(move pkg_req_ch)
+            std.sync.Channel.release(move pkg_res_ch)
+            std.sync.Channel.release(move cleanup_req_ch)
+            std.sync.Channel.release(move cleanup_res_ch)
+        }
+
+        let watched = ""
+        let boot_turns: u8 = 0
+        let mac_sync_done = false
+        let reopen_hooked = false
+
+        while !state.quit_requested {
+            let ar_pool = CpMacOs.autorelease_push()
+            defer { let _ = CpMacOs.autorelease_pop(ar_pool) }
+            let _ = CpMacOs.ensure_menus()
+            let _ = CpDevtools.ensure_menus()
+            let _ = CpTabs.ensure_menus()
+            let _ = CpPlaces.ensure_menus()
+            if !reopen_hooked {
+                if CpMacOs.install_reopen_hook() != 0 {
+                    reopen_hooked = true
+                }
+            }
+            drain_macos_bridge_events(mut state, mut r)
+            drain_tabs_bridge_events(mut state, mut r)
+            sync_tabs_native_menus(state)
+            drain_glass_bridge_events(mut state, mut r)
+            settings_window_drain_events(mut state, mut r)
+            get_info_drain_events(mut state, mut r)
+            if tags_drain_discovery(mut state) {
+                r.invalidate_all()
+            }
+            drain_device_import_events(mut state, mut r)
+            drain_preview_bridge_events(mut state, mut r)
+            drain_places_bridge_events(mut state, mut r)
+            drain_network_bridge_events(mut state, mut r)
+            let dt_updated = devtools_drain_runtime(mut state, mut r, git_req_sink, nm_req_sink, dt_res_ch)
+            let pkg_updated = pages_drain_pkg_worker(mut state, pkg_req_sink, pkg_res_ch)
+            let cleanup_updated = cleanup_drain_worker(mut state, cleanup_req_sink, cleanup_res_ch)
+            let _ = drag_drain_actions(mut state, mut r, qa_fd, macos_fd, false)
+            let (st_after, r_after) = drag_maybe_run_session(move state, move r, qa_fd, macos_fd)
+            state = move st_after
+            r = move r_after
+            if state.quit_requested {
+                r.request_quit()
+                break
+            }
+
+            if !mac_sync_done {
+                sync_mac_disk_and_model(mut state)
+                mac_sync_done = true
+            }
+
+            if qa_opt is .Some(srv) {
+                let qa_cmds = ui.Cmds.new<AppMsg>()
+                let had_qa = srv.poll(mut state, mut qa_cmds)
+                if copy_jobs_flush_and_drain(mut state) || had_qa {
+                    flush_dirty_invalidations(mut state, mut r, state.win_mgr.active_win)
+                }
+                if state.quit_requested {
+                    r.request_quit()
+                    break
+                }
+            }
+
+            let copy_updated = copy_jobs_flush_and_drain(mut state)
+            if state.quit_requested {
+                r.request_quit()
+                break
+            }
+
+            sync_watches(state, mut watched)
+
+            let active_wid = state.win_mgr.active_win
+            let thumbs_before = state.image_ids.len() + state.image_failed.len()
+            let macos_updated = false
+            let cloud_updated = false
+            let search_updated = flush_search_runtime(mut state)
+            let views_updated = flush_folder_views_runtime(mut state)
+            let places_updated = flush_places_runtime(mut state)
+            let network_updated = flush_network_runtime(mut state)
+            let _ = r.with_window(active_wid) { mut sh =>
+                macos_updated = flush_pending_macos_ops(mut state, mut sh)
+                cloud_updated = flush_cloud_runtime(mut state, mut sh)
+            }
+            let dt_updated_after = devtools_drain_runtime(mut state, mut r, git_req_sink, nm_req_sink, dt_res_ch)
+            let pkg_updated_after = pages_drain_pkg_worker(mut state, pkg_req_sink, pkg_res_ch)
+            let cleanup_updated_after = cleanup_drain_worker(mut state, cleanup_req_sink, cleanup_res_ch)
+            sync_glass_for_window(mut state)
+            settings_window_sync_native(mut state)
+            get_info_sync_native(mut state)
+            let import_updated = sync_device_import_for_window(mut state)
+            if flush_pointer_ops(mut state) {
+                r.invalidate_all()
+                r.wake_now()
+            }
+            // Nothing ticks while idle, so ask for another turn only when initial boot or updates arrived.
+            if boot_turns < 3 || dt_updated || dt_updated_after || macos_updated || cloud_updated || search_updated || views_updated || places_updated || network_updated || import_updated || copy_updated || pkg_updated || pkg_updated_after || cleanup_updated || cleanup_updated_after || state.image_ids.len() + state.image_failed.len() != thumbs_before {
+                boot_turns = std.num.min(boot_turns + 1, 3)
+                r.invalidate(active_wid)
+                r.wake_now()
+            }
+            if state.pending_screenshot_path.is_some() {
+                r.invalidate(active_wid)
+            }
+            sync_tabs_native_menus(state)
+
+            let keep_going = step_multi_window_turn(mut r, mut state, qa_fd, macos_fd, glass_fd, cloud_fd, import_fd)
+            if !keep_going {
+                break
+            }
+            for wi in 0u64..state.win_mgr.windows.len() {
+                if state.win_mgr.windows[wi].cg_wid <= 0 {
+                    let h = r.window_handle(state.win_mgr.windows[wi].id)
+                    if h != 0u64 {
+                        let cid = CpMacOs.window_cg_id_for_handle(h)
+                        if cid > 0 {
+                            state.win_mgr.windows[wi].cg_wid = cid
+                        }
+                    }
+                }
+            }
+            drag_sync_all_windows(mut state, mut r)
+            context_sync_all_windows(mut state, mut r)
+            rename_sync_native(mut state, mut r)
+            preview_sync_native(mut state, mut r)
+            settings_window_sync_native(mut state)
+            get_info_sync_native(mut state)
+            if std.mem.take(mut state.pending_screenshot_path) is .Some(shot_path) {
+                let shot_ok = false
+                let shot_wid = state.win_mgr.active_win
+                let _ = r.with_window(shot_wid) { mut sh =>
+                    shot_ok = sh.screenshot(shot_path)
+                }
+                state.last_screenshot_ok = shot_ok
+                state.screenshot_seq += 1u64
+            }
+        }
+        session_save(mut state)
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost, CpMacOs, CpGlass, CpCloud, CpDrag, CpDevtools, CpDevtoolsWake, CpSearch, CpImport, CpPreview, CpCopy, CpViews, CpTabs, CpPlaces, CpCleanup, CpSettings, CpNetwork, CpTags, CpSafeSave, CpGetInfo } {
+        let args = std.os.args()
+        let cfg = parse_cli_args(args)
+
+        if cfg.show_help {
+            let help_bytes = std.bytes.of_str(usage_text())
+            std.sys.Stdio.write_out(help_bytes) catch {
+                e => {
+                    std.sys.Stdio.eprintln("stdout write failed: ${e}")
+                    return 1u8
+                }
+            }
+            return 0u8
+        }
+        if cfg.error is .Some(msg) {
+            std.sys.Stdio.eprintln("crimsonpath: ${msg}\n\n${usage_text()}")
+            return 2u8
+        }
+
+        let home = (std.sys.Env.var("HOME") ?? "").trim()
+        let prof_dir = match cfg.profile_dir {
+            .Some(d) => d.trim()
+            .None => default_user_profile_dir(home)
+        }
+        if cfg.qa_port.is_some() && (prof_dir.is_empty() || prof_dir == default_user_profile_dir(home) || (cfg.root_dir ?? "").trim().is_empty()) {
+            std.sys.Stdio.eprintln("crimsonpath: --qa-port requires a separate test --profile-dir and an explicit test --root")
+            return 2u8
+        }
+        let sock_path = build_ipc_sock_path(prof_dir)
+
+        // Single-process reuse: if another CrimsonPath instance is already running for this profile,
+        // ask it to open a new window and exit immediately without spawning a second process.
+        if cfg.qa_port.is_none() && !cfg.headless_smoke && !sock_path.is_empty() {
+            let sb = std.bytes.of_str(sock_path)
+            let rb = std.bytes.of_str(cfg.root_dir ?? "")
+            if CpMacOs.single_instance_try_forward(sb.view_of(), rb.view_of()) != 0 {
+                return 0u8
+            }
+        }
+
+        let state = build_initial_state(cfg)
+
+        if cfg.headless_smoke {
+            return run_headless_smoke(state)
+        }
+
+        run_desktop_runner(move state, cfg.qa_port, sock_path)
+    }
+}

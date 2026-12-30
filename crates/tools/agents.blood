@@ -1,0 +1,3237 @@
+namespace cp.tools
+
+@derive(Eq, Show, std.Json)
+pub struct AiAgentCard {
+    pub id: str = ""
+    pub name: str = ""
+    pub badge_hex: str = "#8B7CF6"
+    pub has_token_logs: bool = false
+    pub tokens_7d: u64 = 0u64
+    pub tokens_30d: u64 = 0u64
+    pub sessions_7d: u64 = 0u64
+    pub sessions_30d: u64 = 0u64
+    pub total_sessions: u64 = 0u64
+    pub messages_7d: u64 = 0u64
+    pub messages_30d: u64 = 0u64
+    pub prompts_30d: u64 = 0u64
+    pub last_active_ns: i64 = 0i64
+    pub daily_14d: Vec<u64> = []
+    pub daily_30d: Vec<u64> = []
+    pub daily_unit: str = "sessions"
+    pub setup_files: Vec<cp.core.AgentSetupFile> = []
+    pub mcp_servers: Vec<cp.core.McpServerInfo> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AiProjectActivity {
+    pub path: str = ""
+    pub sessions_30d: u64 = 0u64
+    pub messages_30d: u64 = 0u64
+    pub last_active_ns: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AiDashboard {
+    pub snapshot: cp.core.AiAgentsSnapshot = cp.core.AiAgentsSnapshot {}
+    pub agent_cards: Vec<AiAgentCard> = []
+    pub project_activity: Vec<AiProjectActivity> = []
+}
+
+priv struct UsageRecord {
+    day: i64
+    agent: cp.core.AgentKind
+    tokens: u64
+    project_path: str
+}
+
+priv fn extract_u64_field(node: std.json.DocNode, key: str) -> u64 {
+    if node.get(key) is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            return n
+        }
+        if v.as_i64() is .Some(n) && n > 0i64 {
+            return n.to_u64()
+        }
+    }
+    0u64
+}
+
+priv fn extract_tokens_from_usage_node(u: std.json.DocNode) -> u64 {
+    if !u.is_object() {
+        return 0u64
+    }
+    let total = extract_u64_field(u, "total_tokens")
+    if total > 0u64 {
+        return total
+    }
+    let total_camel = extract_u64_field(u, "totalTokens")
+    if total_camel > 0u64 {
+        return total_camel
+    }
+    let sum: u64 = 0u64
+    let inp = extract_u64_field(u, "input_tokens") + extract_u64_field(u, "inputTokens")
+    sum += if inp > 0u64 { inp } else { extract_u64_field(u, "input") }
+    let outp = extract_u64_field(u, "output_tokens") + extract_u64_field(u, "outputTokens")
+    sum += if outp > 0u64 { outp } else { extract_u64_field(u, "output") }
+    let cr = extract_u64_field(u, "cache_read_input_tokens") + extract_u64_field(u, "cacheReadInputTokens")
+    sum += if cr > 0u64 { cr } else { extract_u64_field(u, "cacheRead") }
+    let cw = extract_u64_field(u, "cache_creation_input_tokens") + extract_u64_field(u, "cacheCreationInputTokens")
+    sum += if cw > 0u64 { cw } else { extract_u64_field(u, "cacheWrite") }
+    sum += extract_u64_field(u, "cached_input_tokens")
+    sum += extract_u64_field(u, "reasoning_output_tokens")
+    sum
+}
+
+/// Parses a single JSONL line into a UsageRecord if it contains a positive token count.
+priv fn parse_usage_jsonl_line(
+    raw_line: str,
+    default_agent: cp.core.AgentKind,
+    fallback_day: i64,
+) -> Option<UsageRecord> {
+    if raw_line.is_empty() {
+        return .None
+    }
+    let ln = if raw_line.byte(0u64) == '{' { raw_line } else { raw_line.trim() }
+    if ln.is_empty() || !ln.starts_with("{") {
+        return .None
+    }
+    let doc = try { std.json.Doc.parse(ln)? } catch { _ => return .None }
+    let root = doc.root()
+    if !root.is_object() {
+        return .None
+    }
+
+    let day = fallback_day
+    if root.get("timestamp") is .Some(tn) {
+        if tn.as_str() is .Some(ts) {
+            if day_from_date_prefix(ts) is .Some(d) {
+                day = d
+            }
+        }
+    } else if root.get("created_at") is .Some(tn) {
+        if tn.as_str() is .Some(ts) {
+            if day_from_date_prefix(ts) is .Some(d) {
+                day = d
+            }
+        }
+    } else if root.get("date") is .Some(dn) {
+        if dn.as_str() is .Some(ds) {
+            if day_from_date_prefix(ds) is .Some(d) {
+                day = d
+            }
+        }
+    }
+
+    let project_path = ""
+    if root.get("cwd") is .Some(cn) {
+        if cn.as_str() is .Some(cs) {
+            project_path = cs
+        }
+    } else if root.get("project_path") is .Some(pn) {
+        if pn.as_str() is .Some(ps) {
+            project_path = ps
+        }
+    } else if root.get("projectPath") is .Some(pn) {
+        if pn.as_str() is .Some(ps) {
+            project_path = ps
+        }
+    } else if root.get("payload") is .Some(pl) && pl.is_object() {
+        if pl.get("cwd") is .Some(cn) {
+            if cn.as_str() is .Some(cs) {
+                project_path = cs
+            }
+        }
+    }
+
+    let tokens: u64 = 0u64
+    if root.get("message") is .Some(msg) && msg.is_object() {
+        if msg.get("usage") is .Some(u) {
+            tokens = extract_tokens_from_usage_node(u)
+        }
+    }
+    if tokens == 0u64 {
+        if root.get("usage") is .Some(u) {
+            tokens = extract_tokens_from_usage_node(u)
+        }
+    }
+    if tokens == 0u64 {
+        if root.get("payload") is .Some(pl) && pl.is_object() {
+            if pl.get("info") is .Some(info) && info.is_object() {
+                if info.get("last_token_usage") is .Some(ltu) {
+                    tokens = extract_tokens_from_usage_node(ltu)
+                } else if info.get("total_token_usage") is .Some(ttu) {
+                    tokens = extract_tokens_from_usage_node(ttu)
+                }
+            }
+            if tokens == 0u64 {
+                if pl.get("usage") is .Some(u) {
+                    tokens = extract_tokens_from_usage_node(u)
+                }
+            }
+        }
+    }
+    if tokens == 0u64 {
+        tokens = extract_u64_field(root, "tokens")
+    }
+
+    if tokens > 0u64 {
+        return .Some(UsageRecord {
+            day,
+            agent: default_agent,
+            tokens,
+            project_path,
+        })
+    }
+    .None
+}
+
+/// Parses a JSONL text blob (Claude Code, Codex, Augment, or Grok Build session log) into UsageRecords.
+priv fn parse_usage_jsonl_text(
+    raw: str,
+    default_agent: cp.core.AgentKind,
+    fallback_day: i64,
+) -> Vec<UsageRecord> {
+    let out: Vec<UsageRecord> = []
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        if parse_usage_jsonl_line(lines[i], default_agent, fallback_day) is .Some(rec) {
+            out.push(rec)
+        }
+    }
+    out
+}
+
+/// Parses `~/.claude/stats-cache.json` dailyModelTokens into UsageRecords.
+priv fn parse_claude_stats_cache(raw: str) -> Vec<UsageRecord> {
+    let out: Vec<UsageRecord> = []
+    let doc = try { std.json.Doc.parse(raw)? } catch { _ => return out }
+    let root = doc.root()
+    if !root.is_object() {
+        return out
+    }
+    if root.get("dailyModelTokens") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(elem) {
+            if !elem.is_object() {
+                continue
+            }
+            let day_opt: Option<i64> = if elem.get("date") is .Some(dn) {
+                if dn.as_str() is .Some(ds) {
+                    day_from_date_prefix(ds)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let .Some(day) = day_opt else {
+                continue
+            }
+            let tokens: u64 = 0u64
+            if elem.get("tokensByModel") is .Some(tbm) && tbm.is_object() {
+                let fit = tbm.fields()
+                while fit.next(tbm) is .Some(f) {
+                    if f.value.as_u64() is .Some(n) {
+                        tokens += n
+                    } else if f.value.as_i64() is .Some(n) && n > 0i64 {
+                        tokens += n.to_u64()
+                    }
+                }
+            }
+            if tokens > 0u64 {
+                out.push(UsageRecord {
+                    day,
+                    agent: .ClaudeCode,
+                    tokens,
+                    project_path: "",
+                })
+            }
+        }
+    }
+    out
+}
+
+/// What an MCP server entry may show: the program name or URL host. Arguments, paths,
+/// query strings and userinfo can carry secrets, so they are never surfaced.
+priv fn safe_mcp_endpoint(raw: str) -> str {
+    let words = raw.trim().split(" ")
+    let parts = words[0].split("://")
+    if parts[0].contains("=") {
+        return ""
+    }
+    if parts.len() < 2u64 {
+        return cp.core.path_basename(parts[0])
+    }
+    let host = parts[1].clone()
+    for sep in ["/", "?", "#"] {
+        let cut = host.split(sep)
+        host = cut[0].clone()
+    }
+    let at = host.split("@")
+    "${parts[0]}://${at[at.len() - 1u64]}"
+}
+
+/// Parses MCP servers from JSON config files (`~/.claude.json`, `~/.augment/settings.json`, `.cursor/mcp.json`, `.mcp.json`).
+priv fn parse_mcp_json(raw: str, agent: str, scope: str) -> Vec<cp.core.McpServerInfo> {
+    let out: Vec<cp.core.McpServerInfo> = []
+    let doc = try { std.json.Doc.parse(raw)? } catch { _ => return out }
+    let root = doc.root()
+    if !root.is_object() {
+        return out
+    }
+    let servers_opt: Option<std.json.DocNode> = if root.get("mcpServers") is .Some(n) {
+        .Some(n)
+    } else {
+        root.get("mcp_servers")
+    }
+    let .Some(servers) = servers_opt else {
+        return out
+    }
+    if !servers.is_object() {
+        return out
+    }
+    let it = servers.fields()
+    while it.next(servers) is .Some(f) {
+        let name = f.key_str()
+        if name.is_empty() || !f.value.is_object() {
+            continue
+        }
+        let cmd = if f.value.get("command") is .Some(cn) {
+            cn.as_str() ?? ""
+        } else if f.value.get("url") is .Some(un) {
+            un.as_str() ?? ""
+        } else {
+            ""
+        }
+        out.push(cp.core.McpServerInfo {
+            name,
+            agent: agent.clone(),
+            command: safe_mcp_endpoint(cmd),
+            scope: scope.clone(),
+        })
+    }
+    out
+}
+
+/// Parses MCP servers from TOML config (`~/.codex/config.toml`, `.grok/config.toml`).
+priv fn parse_mcp_toml(raw: str, agent: str, scope: str) -> Vec<cp.core.McpServerInfo> {
+    let out: Vec<cp.core.McpServerInfo> = []
+    let val = try { toml.parse(raw)? } catch { _ => return out }
+    let tbl_opt: Option<toml.Value> = if val.get_table("mcp_servers") is .Some(t) {
+        .Some(t)
+    } else {
+        val.get_table("mcpServers")
+    }
+    let .Some(tbl) = tbl_opt else {
+        return out
+    }
+    match tbl {
+        .Table { entries } => {
+            for i in 0u64..entries.len() {
+                let name = entries[i].key.clone()
+                if name.is_empty() {
+                    continue
+                }
+                let sv = entries[i].value
+                let cmd = sv.get_str("command") ?? (sv.get_str("url") ?? "")
+                out.push(cp.core.McpServerInfo {
+                    name,
+                    agent: agent.clone(),
+                    command: safe_mcp_endpoint(cmd),
+                    scope: scope.clone(),
+                })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Parses `lsof -nP -iTCP -sTCP:LISTEN` output into LocalhostServer entries.
+priv fn parse_lsof_listen_output(raw: str) -> Vec<cp.core.LocalhostServer> {
+    let out: Vec<cp.core.LocalhostServer> = []
+    let seen = Set.new<str>()
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("COMMAND") {
+            continue
+        }
+        let cols = std.text.split_whitespace(ln)
+        if cols.len() < 9u64 {
+            continue
+        }
+        let command = cols[0].clone()
+        let pid = try { std.text.parse_u64(cols[1])? } catch { _ => 0u64 }
+        if pid == 0u64 {
+            continue
+        }
+        let addr_col = if cols[cols.len() - 1u64] == "(LISTEN)" && cols.len() >= 10u64 {
+            cols[cols.len() - 2u64].clone()
+        } else {
+            cols[cols.len() - 1u64].clone()
+        }
+        let colon_pos = try { addr_col.rfind(":")? } catch { _ => continue }
+        if colon_pos + 1u64 >= addr_col.len() {
+            continue
+        }
+        let port_view: view str = addr_col[colon_pos + 1u64..]
+        let port_u64 = try { std.text.parse_u64(port_view.to_owned())? } catch { _ => 0u64 }
+        if port_u64 == 0u64 || port_u64 > 65535u64 {
+            continue
+        }
+        let key = "${pid}:${port_u64}"
+        if seen.contains(key) {
+            continue
+        }
+        seen.insert(key)
+        out.push(cp.core.LocalhostServer {
+            port: port_u64.to_u16(),
+            pid,
+            command,
+            project_name: "",
+            project_path: "",
+            running_str: "PID ${pid}",
+        })
+    }
+    out
+}
+
+/// Parses `lsof -a -p <pids> -d cwd -Fn` output into a PID -> CWD map.
+priv fn parse_lsof_cwd_output(raw: str) -> Map<u64, str> {
+    let out = Map.new<u64, str>()
+    let cur_pid: u64 = 0u64
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln.len() < 2u64 {
+            continue
+        }
+        let tag = ln.byte(0u64)
+        let rest: view str = ln[1u64..]
+        if tag == 'p' {
+            cur_pid = try { std.text.parse_u64(rest.to_owned())? } catch { _ => 0u64 }
+        } else if tag == 'n' && cur_pid > 0u64 {
+            let p = rest.to_owned()
+            if !p.is_empty() {
+                out.insert(cur_pid, p)
+            }
+        }
+    }
+    out
+}
+
+/// Decodes a Claude encoded project directory name like `-Users-sam-my-app` against the filesystem.
+priv fn decode_claude_project_dir(encoded: str) -> str needs { std.sys.Fs } {
+    if !encoded.starts_with("-") || encoded.len() <= 1u64 {
+        return ""
+    }
+    let tail: view str = encoded[1u64..]
+    let parts = tail.to_owned().split("-")
+    let cur = "/"
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let cand = cp.core.join_path(cur, parts[i])
+        if is_dir_safe(cand) {
+            cur = cand
+            i += 1u64
+            continue
+        }
+        // Try joining consecutive hyphen-separated segments (e.g. "my-app" or "Personal_Projects")
+        let merged = parts[i].clone()
+        let found = false
+        let j = i + 1u64
+        while j < parts.len() && j < i + 5u64 {
+            merged.push("-")
+            merged.push(parts[j])
+            let mcand = cp.core.join_path(cur, merged)
+            if is_dir_safe(mcand) {
+                cur = mcand
+                i = j + 1u64
+                found = true
+                break
+            }
+            j += 1u64
+        }
+        if !found {
+            cur = cand
+            i += 1u64
+        }
+    }
+    cur
+}
+
+priv fn collect_recent_jsonl_files_rec(
+    dir: str,
+    depth: u64,
+    max_depth: u64,
+    cutoff_day: i64,
+    max_files: u64,
+    mut out: Vec<(str, i64)>,
+) needs { std.sys.Fs } {
+    if out.len() >= max_files || depth > max_depth {
+        return
+    }
+    let entries = list_dir_safe(dir)
+    for i in 0u64..entries.len() {
+        if out.len() >= max_files {
+            break
+        }
+        let e = entries[i]
+        let child = cp.core.join_path(dir, e.name)
+        match e.kind {
+            .File => {
+                if e.name.ends_with(".jsonl") {
+                    let fday = cutoff_day
+                    let include = true
+                    if stat_safe(child) is .Some(st) {
+                        if st.modified.ns > 0i64 {
+                            fday = day_from_ns(st.modified.ns)
+                            if fday < cutoff_day - 1i64 {
+                                include = false
+                            }
+                        }
+                    }
+                    if include {
+                        out.push((child, fday))
+                    }
+                }
+            }
+            .Dir => {
+                if depth < max_depth {
+                    collect_recent_jsonl_files_rec(child, depth + 1u64, max_depth, cutoff_day, max_files, mut out)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn read_git_branch(path: str) -> str needs { std.sys.Fs } {
+    let repo = try { git.discover(path)? } catch { _ => return "" }
+    let br_opt = try { git.refs.head_branch(repo)? } catch { _ => return "" }
+    br_opt ?? ""
+}
+
+priv fn push_agent_unique(mut agents: Vec<cp.core.AgentKind>, kind: cp.core.AgentKind) {
+    for i in 0u64..agents.len() {
+        if agents[i] == kind {
+            return
+        }
+    }
+    agents.push(kind)
+}
+
+priv fn push_mcp_unique(mut list: Vec<cp.core.McpServerInfo>, move item: cp.core.McpServerInfo) {
+    for i in 0u64..list.len() {
+        if list[i].name == item.name && list[i].agent == item.agent {
+            return
+        }
+    }
+    list.push(move item)
+}
+
+priv fn check_setup_file(
+    path: str,
+    display_name: str,
+    agent: str,
+    mut out: Vec<cp.core.AgentSetupFile>,
+) -> bool needs { std.sys.Fs } {
+    let .Some(st) = stat_safe(path) else {
+        return false
+    }
+    match st.kind {
+        .File => {
+            out.push(cp.core.AgentSetupFile {
+                name: display_name.clone(),
+                path: path.clone(),
+                agent: agent.clone(),
+                size_bytes: st.len,
+            })
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn parse_claude_project_mcps(claude_json_raw: str) -> Map<str, Vec<cp.core.McpServerInfo>> {
+    let out = Map.new<str, Vec<cp.core.McpServerInfo>>()
+    let doc = try { std.json.Doc.parse(claude_json_raw)? } catch { _ => return out }
+    let root = doc.root()
+    if !root.is_object() {
+        return out
+    }
+    let .Some(projs) = root.get("projects") else {
+        return out
+    }
+    if !projs.is_object() {
+        return out
+    }
+    let pit = projs.fields()
+    while pit.next(projs) is .Some(pf) {
+        let ppath = pf.key_str()
+        if ppath.is_empty() || !pf.value.is_object() {
+            continue
+        }
+        if pf.value.get("mcpServers") is .Some(ms) && ms.is_object() {
+            let list: Vec<cp.core.McpServerInfo> = []
+            let sit = ms.fields()
+            while sit.next(ms) is .Some(sf) {
+                let sname = sf.key_str()
+                if sname.is_empty() || !sf.value.is_object() {
+                    continue
+                }
+                let cmd = if sf.value.get("command") is .Some(cn) {
+                    cn.as_str() ?? ""
+                } else if sf.value.get("url") is .Some(un) {
+                    un.as_str() ?? ""
+                } else {
+                    ""
+                }
+                list.push(cp.core.McpServerInfo {
+                    name: sname,
+                    agent: "Claude Code",
+                    command: safe_mcp_endpoint(cmd),
+                    scope: "Project",
+                })
+            }
+            if !list.is_empty() {
+                out.insert(ppath, list)
+            }
+        }
+    }
+    out
+}
+
+// Bounds for the agent folders, which can hold hundreds of megabytes of transcripts.
+const AGENT_LINE_MAX: u64 = 16_777_216u64
+const AGENT_FILE_MAX: u64 = 8_388_608u64
+const AGENT_JSON_BUDGET: u64 = 33_554_432u64
+const AUGMENT_LOG_BUDGET: u64 = 536_870_912u64
+const ACTIVITY_STREAM_BUDGET: u64 = 134_217_728u64
+const AGENT_STREAM_FILE_MAX: u64 = 128u64
+const AGENT_DIR_MAX: u64 = 200u64
+
+priv struct SessionFile {
+    path: str
+    modified_ns: i64
+    len: u64
+}
+
+/// A directory an agent has worked in, and when it last did.
+priv struct ProjectHint {
+    path: str
+    modified_ns: i64
+    agent: cp.core.AgentKind
+}
+
+priv fn read_text_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_regular_bounded(path, max_bytes)?.to_str()?) } catch { _ => .None }
+}
+
+priv fn modified_ns(path: str) -> i64 needs { std.sys.Fs } {
+    let .Some(st) = stat_safe(path) else {
+        return 0i64
+    }
+    st.modified.ns
+}
+
+/// Files in `dir` ending in `suffix`, newest first.
+priv fn list_session_files(dir: str, suffix: str) -> Vec<SessionFile> needs { std.sys.Fs } {
+    let out: Vec<SessionFile> = []
+    let entries = list_dir_safe(dir)
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if !name.ends_with(suffix) {
+            continue
+        }
+        let path = cp.core.join_path(dir, name)
+        if stat_safe(path) is .Some(st) {
+            out.push(SessionFile { path, modified_ns: st.modified.ns, len: st.len })
+        }
+    }
+    sort_newest_first(mut out)
+    out
+}
+
+priv fn sort_newest_first(mut files: Vec<SessionFile>) {
+    files.sort_by(|a: SessionFile, b: SessionFile| -> std.Ordering {
+        if a.modified_ns > b.modified_ns { .Less }
+        else if a.modified_ns < b.modified_ns { .Greater }
+        else { .Equal }
+    })
+}
+
+priv fn pick_recent_capped(
+    files: Vec<SessionFile>,
+    cutoff_day: i64,
+    max_file: u64,
+    budget: u64,
+    max_count: u64,
+) -> Vec<SessionFile> {
+    let out: Vec<SessionFile> = []
+    let left = budget
+    for i in 0u64..files.len() {
+        if out.len() >= max_count {
+            break
+        }
+        let f = files[i]
+        if f.modified_ns > 0i64 && day_from_ns(f.modified_ns) < cutoff_day - 1i64 {
+            continue
+        }
+        if f.len > max_file || f.len > left {
+            continue
+        }
+        left -= f.len
+        out.push(f.clone())
+    }
+    out
+}
+
+/// The newest files of the period, capped by count and by total bytes.
+priv fn pick_recent(files: Vec<SessionFile>, cutoff_day: i64, max_file: u64, budget: u64) -> Vec<SessionFile> {
+    pick_recent_capped(files, cutoff_day, max_file, budget, 40u64)
+}
+
+priv fn line_is_user_message(line: str) -> bool {
+    line.contains("\"role\":\"user\"") || line.contains("\"role\": \"user\"") || line.contains("\"type\":\"user_message\"")
+}
+
+priv fn line_is_assistant_message(line: str) -> bool {
+    line.contains("\"role\":\"assistant\"") || line.contains("\"role\": \"assistant\"")
+}
+
+priv fn line_has_usage_marker(line: str) -> bool {
+    line.contains("\"usage\"") || line.contains("\"totalTokens\"") || line.contains("\"total_tokens\"") || line.contains("\"token_usage\"")
+}
+
+/// Working directory from the header line of an Augment session log.
+priv fn augment_log_cwd(line: str) -> str {
+    let doc = try { std.json.Doc.parse(line)? } catch { _ => return "" }
+    let root = doc.root()
+    if !root.is_object() {
+        return ""
+    }
+    if root.get("cwd") is .Some(cwd) {
+        return cwd.as_str() ?? ""
+    }
+    if root.get("payload") is .Some(pl) && pl.is_object() {
+        if pl.get("cwd") is .Some(cwd) {
+            return cwd.as_str() ?? ""
+        }
+    }
+    ""
+}
+
+/// Streams `~/.augment/sessions-v2/*/*.jsonl`: the header gives the directory, and only
+/// lines with a usage object are JSON-parsed. Counts user prompts & messages in the same pass.
+priv fn read_augment_log_with_stats(
+    path: str,
+    fallback_day: i64,
+    header_only: bool,
+) -> (str, Vec<UsageRecord>, u64, u64) needs { std.sys.Fs } {
+    let records: Vec<UsageRecord> = []
+    let cwd = ""
+    let msgs: u64 = 0u64
+    let prompts: u64 = 0u64
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { _ => return (cwd, records, 0u64, 0u64) }
+    let reader = std.io.FdLineReader.new(move fd, path, std.io.Options { max_line_bytes: AGENT_LINE_MAX, buffer_bytes: 65536u64 })
+    defer { reader.close_quiet() }
+    let first = true
+    loop {
+        let next = try { reader.next_line_bytes()? } catch { _ => break }
+        let .Some(bytes) = next else {
+            break
+        }
+        let line = try { std.text.from_utf8(bytes)? } catch { _ => continue }
+        if first {
+            first = false
+            cwd = augment_log_cwd(line)
+            if header_only {
+                break
+            }
+        }
+        if line_is_user_message(line) {
+            msgs += 1u64
+            prompts += 1u64
+        } else if line_is_assistant_message(line) {
+            msgs += 1u64
+        }
+        if line_has_usage_marker(line) && !line.contains("\"role\":\"toolResult\"") {
+            if parse_usage_jsonl_line(line, .Augment, fallback_day) is .Some(r) {
+                if r.project_path.is_empty() {
+                    r.project_path = cwd.clone()
+                }
+                records.push(r)
+            }
+        }
+    }
+    (cwd, records, msgs, prompts)
+}
+
+/// Streams `~/.augment/sessions-v2/*/*.jsonl`: the header gives the directory, and only
+/// lines with a usage object are parsed. `header_only` stops after the first line.
+priv fn read_augment_log(path: str, fallback_day: i64, header_only: bool) -> (str, Vec<UsageRecord>) needs { std.sys.Fs } {
+    let (cwd, records, _, _) = read_augment_log_with_stats(path, fallback_day, header_only)
+    (cwd, records)
+}
+
+/// Streams a JSONL session transcript (Codex / Claude) line-by-line with bounded RAM.
+priv fn read_usage_jsonl_streaming(
+    path: str,
+    default_agent: cp.core.AgentKind,
+    fallback_day: i64,
+    fallback_cwd: str,
+) -> (str, Vec<UsageRecord>, u64, u64) needs { std.sys.Fs } {
+    let records: Vec<UsageRecord> = []
+    let cwd = fallback_cwd.clone()
+    let msgs: u64 = 0u64
+    let prompts: u64 = 0u64
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { _ => return (cwd, records, 0u64, 0u64) }
+    let reader = std.io.FdLineReader.new(move fd, path, std.io.Options { max_line_bytes: AGENT_LINE_MAX, buffer_bytes: 65536u64 })
+    defer { reader.close_quiet() }
+    let line_idx: u64 = 0u64
+    loop {
+        let next = try { reader.next_line_bytes()? } catch { _ => break }
+        let .Some(bytes) = next else {
+            break
+        }
+        let line = try { std.text.from_utf8(bytes)? } catch { _ => continue }
+        line_idx += 1u64
+        if cwd.is_empty() && (line_idx <= 4u64 || line.contains("\"cwd\"")) {
+            let found = augment_log_cwd(line)
+            if !found.is_empty() {
+                cwd = found
+            }
+        }
+        if line_is_user_message(line) {
+            msgs += 1u64
+            prompts += 1u64
+        } else if line_is_assistant_message(line) {
+            msgs += 1u64
+        }
+        if (line_has_usage_marker(line) || (line.len() <= 4096u64 && line.contains("\"tokens\"")))
+            && !line.contains("\"type\":\"function_call_output\"")
+            && !line.contains("\"role\":\"toolResult\"")
+        {
+            if parse_usage_jsonl_line(line, default_agent, fallback_day) is .Some(r) {
+                if r.project_path.is_empty() {
+                    r.project_path = cwd.clone()
+                }
+                records.push(r)
+            }
+        }
+    }
+    (cwd, records, msgs, prompts)
+}
+
+/// Streams a local transcript (Cursor / Grok) to count real messages & user prompts without fabricating tokens.
+priv fn count_transcript_messages(path: str) -> (u64, u64) needs { std.sys.Fs } {
+    let msgs: u64 = 0u64
+    let prompts: u64 = 0u64
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { _ => return (0u64, 0u64) }
+    let reader = std.io.FdLineReader.new(move fd, path, std.io.Options { max_line_bytes: AGENT_LINE_MAX, buffer_bytes: 65536u64 })
+    defer { reader.close_quiet() }
+    loop {
+        let next = try { reader.next_line_bytes()? } catch { _ => break }
+        let .Some(bytes) = next else {
+            break
+        }
+        let line = try { std.text.from_utf8(bytes)? } catch { _ => continue }
+        if line_is_user_message(line) {
+            msgs += 1u64
+            prompts += 1u64
+        } else if line_is_assistant_message(line) {
+            msgs += 1u64
+        }
+    }
+    (msgs, prompts)
+}
+
+priv fn collect_session_files_rec(
+    dir: str,
+    depth: u64,
+    max_depth: u64,
+    max_entries: u64,
+    mut out: Vec<SessionFile>,
+) needs { std.sys.Fs } {
+    if out.len() >= max_entries || depth > max_depth {
+        return
+    }
+    let entries = list_dir_safe(dir)
+    for i in 0u64..entries.len() {
+        if out.len() >= max_entries {
+            break
+        }
+        let e = entries[i]
+        let child = cp.core.join_path(dir, e.name)
+        match e.kind {
+            .File => {
+                if e.name.ends_with(".jsonl") {
+                    if stat_safe(child) is .Some(st) {
+                        out.push(SessionFile { path: child, modified_ns: st.modified.ns, len: st.len })
+                    }
+                }
+            }
+            .Dir => {
+                if depth < max_depth {
+                    collect_session_files_rec(child, depth + 1u64, max_depth, max_entries, mut out)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn collect_json_files_rec(
+    dir: str,
+    depth: u64,
+    max_depth: u64,
+    max_entries: u64,
+    mut out: Vec<SessionFile>,
+) needs { std.sys.Fs } {
+    if out.len() >= max_entries || depth > max_depth {
+        return
+    }
+    let entries = list_dir_safe(dir)
+    for i in 0u64..entries.len() {
+        if out.len() >= max_entries {
+            break
+        }
+        let e = entries[i]
+        let child = cp.core.join_path(dir, e.name)
+        match e.kind {
+            .File => {
+                if e.name.ends_with(".json") {
+                    if stat_safe(child) is .Some(st) {
+                        out.push(SessionFile { path: child, modified_ns: st.modified.ns, len: st.len })
+                    }
+                }
+            }
+            .Dir => {
+                if depth < max_depth {
+                    collect_json_files_rec(child, depth + 1u64, max_depth, max_entries, mut out)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn empty_daily_14d() -> Vec<u64> {
+    Vec.filled(14u64, 0u64)
+}
+
+priv fn empty_daily_30d() -> Vec<u64> {
+    Vec.filled(30u64, 0u64)
+}
+
+priv fn add_daily_14d(mut buckets: Vec<u64>, day: i64, today_day: i64, amount: u64) {
+    let start_day = today_day - 13i64
+    if day >= start_day && day <= today_day {
+        let idx = (day - start_day).to_u64()
+        if idx < buckets.len() {
+            buckets[idx] += amount
+        }
+    }
+}
+
+priv fn add_daily_30d(mut buckets: Vec<u64>, day: i64, today_day: i64, amount: u64) {
+    let start_day = today_day - 29i64
+    if day >= start_day && day <= today_day {
+        let idx = (day - start_day).to_u64()
+        if idx < buckets.len() {
+            buckets[idx] += amount
+        }
+    }
+}
+
+priv fn record_card_daily(mut card: AiAgentCard, day: i64, today_day: i64, amount: u64) {
+    add_daily_14d(mut card.daily_14d, day, today_day, amount)
+    add_daily_30d(mut card.daily_30d, day, today_day, amount)
+}
+
+/// Returns true when `path` is `/tmp`, `/private/tmp`, or nested inside either temporary directory.
+pub fn is_temp_ai_project_path(path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let norm = cp.core.ascii_lower(std.path.normalize(trimmed))
+    norm == "/tmp"
+        || norm.starts_with("/tmp/")
+        || norm == "/private/tmp"
+        || norm.starts_with("/private/tmp/")
+}
+
+priv fn bump_project_activity(
+    path: str,
+    sessions: u64,
+    messages: u64,
+    ts_ns: i64,
+    mut proj_sessions: Map<str, u64>,
+    mut proj_messages: Map<str, u64>,
+    mut proj_last_ns: Map<str, i64>,
+) {
+    if path.is_empty() || is_temp_ai_project_path(path) {
+        return
+    }
+    if sessions > 0u64 {
+        let prev_s = proj_sessions.lookup(path) ?? 0u64
+        proj_sessions.insert(path.clone(), prev_s + sessions)
+    }
+    if messages > 0u64 {
+        let prev_m = proj_messages.lookup(path) ?? 0u64
+        proj_messages.insert(path.clone(), prev_m + messages)
+    }
+    if ts_ns > 0i64 {
+        let prev_t = proj_last_ns.lookup(path) ?? 0i64
+        if ts_ns > prev_t {
+            proj_last_ns.insert(path.clone(), ts_ns)
+        }
+    }
+}
+
+priv fn file_stem_jsonl(path: str) -> str {
+    let base = cp.core.path_basename(path)
+    if base.ends_with(".jsonl") && base.len() > 6u64 {
+        let v: view str = base[0u64..(base.len() - 6u64)]
+        return v.to_owned()
+    }
+    base
+}
+
+/// First workspace folder named by any request of an Augment `sessions/*.json` turn.
+priv fn augment_workspace_root(exchange: std.json.DocNode) -> str {
+    let .Some(nodes) = exchange.get("request_nodes") else {
+        return ""
+    }
+    if !nodes.is_array() {
+        return ""
+    }
+    let it = nodes.elems()
+    while it.next(nodes) is .Some(node) {
+        if !node.is_object() {
+            continue
+        }
+        let .Some(ide) = node.get("ide_state_node") else {
+            continue
+        }
+        if !ide.is_object() {
+            continue
+        }
+        let .Some(folders) = ide.get("workspace_folders") else {
+            continue
+        }
+        if !folders.is_array() {
+            continue
+        }
+        let fit = folders.elems()
+        while fit.next(folders) is .Some(folder) {
+            if folder.is_object() && folder.get("folder_root") is .Some(root) {
+                let path = root.as_str() ?? ""
+                if !path.is_empty() {
+                    return path
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Parses one `~/.augment/sessions/<id>.json`: its workspace folder, per-turn token counts, and turn count.
+priv fn parse_augment_session_with_turns(raw: str, fallback_day: i64) -> (str, Vec<UsageRecord>, u64) {
+    let records: Vec<UsageRecord> = []
+    let cwd = ""
+    let turns: u64 = 0u64
+    let doc = try { std.json.Doc.parse(raw)? } catch { _ => return (cwd, records, 0u64) }
+    let root = doc.root()
+    if !root.is_object() {
+        return (cwd, records, 0u64)
+    }
+    let .Some(history) = root.get("chatHistory") else {
+        return (cwd, records, 0u64)
+    }
+    if !history.is_array() {
+        return (cwd, records, 0u64)
+    }
+    let it = history.elems()
+    while it.next(history) is .Some(turn) {
+        if !turn.is_object() {
+            continue
+        }
+        let .Some(exchange) = turn.get("exchange") else {
+            continue
+        }
+        if !exchange.is_object() {
+            continue
+        }
+        turns += 1u64
+        if cwd.is_empty() {
+            cwd = augment_workspace_root(exchange)
+        }
+        let day = fallback_day
+        if turn.get("finishedAt") is .Some(fn_node) {
+            if fn_node.as_str() is .Some(ts) && day_from_date_prefix(ts) is .Some(d) {
+                day = d
+            }
+        }
+        let tokens: u64 = 0u64
+        if exchange.get("response_nodes") is .Some(nodes) && nodes.is_array() {
+            let nit = nodes.elems()
+            while nit.next(nodes) is .Some(node) {
+                if node.is_object() && node.get("token_usage") is .Some(u) {
+                    tokens += extract_tokens_from_usage_node(u)
+                }
+            }
+        }
+        if tokens > 0u64 {
+            records.push(UsageRecord { day, agent: .Augment, tokens, project_path: "" })
+        }
+    }
+    for r in mut records {
+        r.project_path = cwd.clone()
+    }
+    (cwd, records, turns)
+}
+
+/// Parses one `~/.augment/sessions/<id>.json`: its workspace folder and per-turn token counts.
+priv fn parse_augment_session(raw: str, fallback_day: i64) -> (str, Vec<UsageRecord>) {
+    let (cwd, records, _) = parse_augment_session_with_turns(raw, fallback_day)
+    (cwd, records)
+}
+
+/// Scans Augment sessions-v2 (JSONL, streamed) and legacy sessions (JSON), returning usage
+/// records and an honest AiAgentCard with 7d/30d token totals, sessions, messages, and 14d chart.
+priv fn scan_augment_full(
+    augment_dir: str,
+    today_day: i64,
+    mut hints: Vec<ProjectHint>,
+    mut proj_sessions: Map<str, u64>,
+    mut proj_messages: Map<str, u64>,
+    mut proj_last_ns: Map<str, i64>,
+) -> (Vec<UsageRecord>, AiAgentCard) needs { std.sys.Fs } {
+    let records: Vec<UsageRecord> = []
+    let cutoff_30d = today_day - 29i64
+    let cutoff_7d = today_day - 6i64
+    let card = AiAgentCard {
+        id: "augment",
+        name: "Augment",
+        badge_hex: "#34D399",
+        has_token_logs: true,
+        daily_14d: empty_daily_14d(),
+        daily_30d: empty_daily_30d(),
+        daily_unit: "tokens",
+    }
+
+    let logs: Vec<SessionFile> = []
+    let log_root = cp.core.join_path(augment_dir, "sessions-v2")
+    let dirs = list_dir_safe(log_root)
+    for i in 0u64..std.num.min(dirs.len(), AGENT_DIR_MAX) {
+        let files = list_session_files(cp.core.join_path(log_root, dirs[i].name), ".jsonl")
+        if files.is_empty() {
+            continue
+        }
+        let newest = files[0]
+        let (cwd, _) = read_augment_log(newest.path, cutoff_30d, true)
+        if !cwd.is_empty() {
+            let newest_day = if newest.modified_ns > 0i64 { day_from_ns(newest.modified_ns) } else { today_day }
+            if newest_day >= cutoff_30d {
+                hints.push(ProjectHint { path: cwd.clone(), modified_ns: newest.modified_ns, agent: .Augment })
+            }
+        }
+        for fi in 0u64..files.len() {
+            let f = files[fi]
+            card.total_sessions += 1u64
+            if f.modified_ns > card.last_active_ns {
+                card.last_active_ns = f.modified_ns
+            }
+            let fday = if f.modified_ns > 0i64 { day_from_ns(f.modified_ns) } else { today_day }
+            if fday >= cutoff_7d && fday <= today_day {
+                card.sessions_7d += 1u64
+            }
+            if fday >= cutoff_30d && fday <= today_day {
+                card.sessions_30d += 1u64
+            }
+            logs.push(f.clone())
+        }
+    }
+    sort_newest_first(mut logs)
+    let recent_logs = pick_recent_capped(logs, cutoff_30d, AUGMENT_LOG_BUDGET, AUGMENT_LOG_BUDGET, AGENT_STREAM_FILE_MAX)
+    for i in 0u64..recent_logs.len() {
+        let f = recent_logs[i]
+        let fday = if f.modified_ns > 0i64 { day_from_ns(f.modified_ns) } else { today_day }
+        let (cwd, parsed, msgs, prompts) = read_augment_log_with_stats(f.path, fday, false)
+        if fday >= cutoff_7d && fday <= today_day {
+            card.messages_7d += msgs
+        }
+        if fday >= cutoff_30d && fday <= today_day {
+            card.messages_30d += msgs
+            card.prompts_30d += prompts
+            bump_project_activity(cwd, 1u64, msgs, f.modified_ns, mut proj_sessions, mut proj_messages, mut proj_last_ns)
+        }
+        for pi in 0u64..parsed.len() {
+            let r = parsed[pi]
+            if r.day >= cutoff_7d && r.day <= today_day {
+                card.tokens_7d += r.tokens
+            }
+            if r.day >= cutoff_30d && r.day <= today_day {
+                card.tokens_30d += r.tokens
+            }
+            record_card_daily(mut card, r.day, today_day, r.tokens)
+            records.push(r.clone())
+        }
+    }
+
+    // Older CLI releases keep one JSON document per session.
+    let sessions = list_session_files(cp.core.join_path(augment_dir, "sessions"), ".json")
+    for si in 0u64..sessions.len() {
+        let f = sessions[si]
+        card.total_sessions += 1u64
+        if f.modified_ns > card.last_active_ns {
+            card.last_active_ns = f.modified_ns
+        }
+        let fday = if f.modified_ns > 0i64 { day_from_ns(f.modified_ns) } else { today_day }
+        if fday >= cutoff_7d && fday <= today_day {
+            card.sessions_7d += 1u64
+        }
+        if fday >= cutoff_30d && fday <= today_day {
+            card.sessions_30d += 1u64
+        }
+    }
+    let recent = pick_recent_capped(sessions, cutoff_30d, AGENT_FILE_MAX, AGENT_JSON_BUDGET, 60u64)
+    for i in 0u64..recent.len() {
+        let f = recent[i]
+        let fday = if f.modified_ns > 0i64 { day_from_ns(f.modified_ns) } else { today_day }
+        if read_text_bounded(f.path, AGENT_FILE_MAX) is .Some(raw) {
+            let (cwd, parsed, turns) = parse_augment_session_with_turns(raw, fday)
+            if !cwd.is_empty() {
+                hints.push(ProjectHint { path: cwd.clone(), modified_ns: f.modified_ns, agent: .Augment })
+                if fday >= cutoff_30d && fday <= today_day {
+                    bump_project_activity(cwd, 1u64, turns * 2u64, f.modified_ns, mut proj_sessions, mut proj_messages, mut proj_last_ns)
+                }
+            }
+            if fday >= cutoff_7d && fday <= today_day {
+                card.messages_7d += turns * 2u64
+            }
+            if fday >= cutoff_30d && fday <= today_day {
+                card.messages_30d += turns * 2u64
+                card.prompts_30d += turns
+            }
+            for pi in 0u64..parsed.len() {
+                let r = parsed[pi]
+                if r.day >= cutoff_7d && r.day <= today_day {
+                    card.tokens_7d += r.tokens
+                }
+                if r.day >= cutoff_30d && r.day <= today_day {
+                    card.tokens_30d += r.tokens
+                }
+                record_card_daily(mut card, r.day, today_day, r.tokens)
+                records.push(r.clone())
+            }
+        }
+    }
+
+    let _ = check_mcp_file(cp.core.join_path(augment_dir, "settings.json"), "~/.augment/settings.json", "Augment", "Global", mut card.setup_files, mut card.mcp_servers)
+    let _ = check_setup_file(cp.core.join_path(augment_dir, "AGENTS.md"), "~/.augment/AGENTS.md", "Augment", mut card.setup_files)
+    let _ = check_rules_dir(cp.core.join_path(augment_dir, "rules"), "~/.augment/rules", "Augment", mut card.setup_files)
+    (records, card)
+}
+
+/// Augment usage records for the period, plus the directories Augment has worked in.
+priv fn scan_augment(augment_dir: str, cutoff_day: i64, mut hints: Vec<ProjectHint>) -> Vec<UsageRecord> needs { std.sys.Fs } {
+    let ps = Map.new<str, u64>()
+    let pm = Map.new<str, u64>()
+    let pl = Map.new<str, i64>()
+    let (records, _) = scan_augment_full(augment_dir, cutoff_day + 29i64, mut hints, mut ps, mut pm, mut pl)
+    records
+}
+
+/// How Grok Build names a project folder: every run of other characters becomes one `-`.
+priv fn encode_project_name(name: str) -> str {
+    let out = ""
+    let gap = false
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        let keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !keep {
+            gap = true
+            continue
+        }
+        if gap && !out.is_empty() {
+            out.push("-")
+        }
+        gap = false
+        let ch: view str = name[i..i + 1u64]
+        out.push(ch)
+    }
+    out
+}
+
+/// Finds the directory under `cur` whose path encodes to `rest`; "" when none exists.
+priv fn decode_project_path(cur: str, rest: str, depth: u64) -> str needs { std.sys.Fs } {
+    if depth > 16u64 {
+        return ""
+    }
+    let entries = list_dir_safe(cur)
+    for i in 0u64..entries.len() {
+        let key = encode_project_name(entries[i].name)
+        if key.is_empty() || (rest != key && !rest.starts_with("${key}-")) {
+            continue
+        }
+        let child = cp.core.join_path(cur, entries[i].name)
+        if !is_dir_safe(child) {
+            continue
+        }
+        if rest == key {
+            return child
+        }
+        let tail: view str = rest[key.len() + 1u64..]
+        let found = decode_project_path(child, tail.to_owned(), depth + 1u64)
+        if !found.is_empty() {
+            return found
+        }
+    }
+    ""
+}
+
+/// Returns true when `dir` contains at least one `.jsonl` session transcript (bounded depth).
+priv fn dir_has_session_file(dir: str, depth: u64, max_depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > max_depth {
+        return false
+    }
+    let entries = list_dir_safe(dir)
+    for i in 0u64..std.num.min(entries.len(), 64u64) {
+        let e = entries[i]
+        let child = cp.core.join_path(dir, e.name)
+        match e.kind {
+            .File => {
+                if e.name.ends_with(".jsonl") {
+                    return true
+                }
+            }
+            .Dir => {
+                if depth < max_depth && dir_has_session_file(child, depth + 1u64, max_depth) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn safe_ms_to_ns(ms: i64) -> i64 {
+    if ms <= 0i64 {
+        return 0i64
+    }
+    if ms > 9_223_372_036_854i64 {
+        return 9_223_372_036_854_000_000i64
+    }
+    ms * 1_000_000i64
+}
+
+/// Parses Grok `agent-host-daemon/sessions/<id>/meta.json`: timestamp (ns) and first workspace path.
+priv fn parse_grok_session_meta(raw: str) -> (i64, str) {
+    let doc = try { std.json.Doc.parse(raw)? } catch { _ => return (0i64, "") }
+    let root = doc.root()
+    if !root.is_object() {
+        return (0i64, "")
+    }
+    let ms = extract_u64_field(root, "updatedAtMs")
+    let eff_ms = if ms > 0u64 { ms } else { extract_u64_field(root, "createdAtMs") }
+    let ts_ns = if eff_ms == 0u64 {
+        0i64
+    } else if eff_ms > 9_223_372_036_854u64 {
+        9_223_372_036_854_000_000i64
+    } else {
+        eff_ms.to_i64() * 1_000_000i64
+    }
+    let ws_path = ""
+    if root.get("workspacePaths") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        if it.next(arr) is .Some(first) {
+            ws_path = first.as_str() ?? ""
+        }
+    }
+    (ts_ns, ws_path)
+}
+
+/// Scans `~/.cursor` for honest local activity (sessions, messages, prompts, last active, 14d chart).
+/// Never fabricates or estimates token counts.
+priv fn scan_cursor_card(
+    cursor_dir: str,
+    today_day: i64,
+    mut hints: Vec<ProjectHint>,
+    mut proj_sessions: Map<str, u64>,
+    mut proj_messages: Map<str, u64>,
+    mut proj_last_ns: Map<str, i64>,
+) -> AiAgentCard needs { std.sys.Fs } {
+    let cutoff_30d = today_day - 29i64
+    let cutoff_7d = today_day - 6i64
+    let card = AiAgentCard {
+        id: "cursor",
+        name: "Cursor",
+        badge_hex: "#818CF8",
+        has_token_logs: false,
+        daily_14d: empty_daily_14d(),
+        daily_30d: empty_daily_30d(),
+        daily_unit: "sessions",
+    }
+
+    let recent_files: Vec<(SessionFile, str)> = []
+    let seen_ids = Set.new<str>()
+    let projects_root = cp.core.join_path(cursor_dir, "projects")
+    let entries = list_dir_safe(projects_root)
+    for i in 0u64..std.num.min(entries.len(), AGENT_DIR_MAX) {
+        let dir = cp.core.join_path(projects_root, entries[i].name)
+        let transcripts = cp.core.join_path(dir, "agent-transcripts")
+        let files: Vec<SessionFile> = []
+        collect_session_files_rec(transcripts, 0u64, 3u64, 400u64, mut files)
+        if files.is_empty() {
+            continue
+        }
+        let newest_ns: i64 = 0i64
+        let has_recent = false
+        for fi in 0u64..files.len() {
+            let f = files[fi]
+            let sid = file_stem_jsonl(f.path)
+            if seen_ids.contains(sid) {
+                continue
+            }
+            seen_ids.insert(sid)
+            card.total_sessions += 1u64
+            if f.modified_ns > card.last_active_ns {
+                card.last_active_ns = f.modified_ns
+            }
+            if f.modified_ns > newest_ns {
+                newest_ns = f.modified_ns
+            }
+            let fday = if f.modified_ns > 0i64 { day_from_ns(f.modified_ns) } else { today_day }
+            if fday >= cutoff_7d && fday <= today_day {
+                card.sessions_7d += 1u64
+            }
+            if fday >= cutoff_30d && fday <= today_day {
+                card.sessions_30d += 1u64
+                has_recent = true
+            }
+            record_card_daily(mut card, fday, today_day, 1u64)
+        }
+        // Only decode filesystem path when this Cursor project actually has recent activity (keeps scan fast & suppresses stale dirs).
+        if has_recent {
+            let decoded = decode_project_path("/", entries[i].name, 0u64)
+            if !decoded.is_empty() {
+                hints.push(ProjectHint { path: decoded.clone(), modified_ns: newest_ns, agent: .Grok })
+            }
+            for fi in 0u64..files.len() {
+                let f = files[fi]
+                let fday = if f.modified_ns > 0i64 { day_from_ns(f.modified_ns) } else { today_day }
+                if fday >= cutoff_30d && fday <= today_day {
+                    recent_files.push((f.clone(), decoded.clone()))
+                }
+            }
+        }
+    }
+
+    // Also include ~/.cursor/chats/*/*/meta.json if present.
+    let chats_root = cp.core.join_path(cursor_dir, "chats")
+    let chat_hashes = list_dir_safe(chats_root)
+    for hi in 0u64..std.num.min(chat_hashes.len(), 64u64) {
+        let hdir = cp.core.join_path(chats_root, chat_hashes[hi].name)
+        let cdirs = list_dir_safe(hdir)
+        for ci in 0u64..std.num.min(cdirs.len(), 200u64) {
+            let sid = cdirs[ci].name.clone()
+            if seen_ids.contains(sid) {
+                continue
+            }
+            let mp = cp.core.join_path(cp.core.join_path(hdir, sid), "meta.json")
+            if stat_safe(mp) is .Some(st) {
+                seen_ids.insert(sid)
+                card.total_sessions += 1u64
+                if st.modified.ns > card.last_active_ns {
+                    card.last_active_ns = st.modified.ns
+                }
+                let fday = if st.modified.ns > 0i64 { day_from_ns(st.modified.ns) } else { today_day }
+                if fday >= cutoff_7d && fday <= today_day {
+                    card.sessions_7d += 1u64
+                }
+                if fday >= cutoff_30d && fday <= today_day {
+                    card.sessions_30d += 1u64
+                }
+                record_card_daily(mut card, fday, today_day, 1u64)
+            }
+        }
+    }
+
+    // Stream newest recent transcripts (bounded) to count real messages & user prompts.
+    recent_files.sort_by(|a: (SessionFile, str), b: (SessionFile, str)| -> std.Ordering {
+        if a.0.modified_ns > b.0.modified_ns { .Less }
+        else if a.0.modified_ns < b.0.modified_ns { .Greater }
+        else { .Equal }
+    })
+    let left = ACTIVITY_STREAM_BUDGET
+    let streamed: u64 = 0u64
+    for i in 0u64..recent_files.len() {
+        let (f, ppath) = recent_files[i]
+        let fday = if f.modified_ns > 0i64 { day_from_ns(f.modified_ns) } else { today_day }
+        let msgs: u64 = 0u64
+        let prompts: u64 = 0u64
+        if streamed < 80u64 && f.len <= left {
+            left -= f.len
+            streamed += 1u64
+            let (m, p) = count_transcript_messages(f.path)
+            msgs = m
+            prompts = p
+        }
+        if fday >= cutoff_7d && fday <= today_day {
+            card.messages_7d += msgs
+        }
+        card.messages_30d += msgs
+        card.prompts_30d += prompts
+        bump_project_activity(ppath, 1u64, msgs, f.modified_ns, mut proj_sessions, mut proj_messages, mut proj_last_ns)
+    }
+
+    let _ = check_mcp_file(cp.core.join_path(cursor_dir, "mcp.json"), "~/.cursor/mcp.json", "Cursor", "Global", mut card.setup_files, mut card.mcp_servers)
+    let _ = check_setup_file(cp.core.join_path(cursor_dir, "hooks.json"), "~/.cursor/hooks.json", "Cursor", mut card.setup_files)
+    let _ = check_rules_dir(cp.core.join_path(cursor_dir, "rules"), "~/.cursor/rules", "Cursor", mut card.setup_files)
+    card
+}
+
+/// Scans `~/.grok` for honest local activity (sessions, messages, prompts, last active, 14d chart).
+/// Never fabricates or estimates token counts.
+priv fn scan_grok_card(
+    grok_dir: str,
+    today_day: i64,
+    mut hints: Vec<ProjectHint>,
+    mut proj_sessions: Map<str, u64>,
+    mut proj_messages: Map<str, u64>,
+    mut proj_last_ns: Map<str, i64>,
+) -> AiAgentCard needs { std.sys.Fs } {
+    let cutoff_30d = today_day - 29i64
+    let cutoff_7d = today_day - 6i64
+    let card = AiAgentCard {
+        id: "grok",
+        name: "Grok",
+        badge_hex: "#A78BFA",
+        has_token_logs: false,
+        daily_14d: empty_daily_14d(),
+        daily_30d: empty_daily_30d(),
+        daily_unit: "sessions",
+    }
+
+    let session_ts = Map.new<str, i64>()
+    let session_proj = Map.new<str, str>()
+    let sessions_root = cp.core.join_path(grok_dir, "agent-host-daemon/sessions")
+    let sdirs = list_dir_safe(sessions_root)
+    for i in 0u64..std.num.min(sdirs.len(), 1000u64) {
+        let sid = sdirs[i].name.clone()
+        let mp = cp.core.join_path(cp.core.join_path(sessions_root, sid), "meta.json")
+        if stat_safe(mp) is .Some(st) {
+            let ts_ns = st.modified.ns
+            let ws_path = ""
+            if read_text_bounded(mp, 65_536u64) is .Some(raw) {
+                let (parsed_ns, parsed_ws) = parse_grok_session_meta(raw)
+                if parsed_ns > 0i64 {
+                    ts_ns = parsed_ns
+                }
+                ws_path = parsed_ws
+            }
+            session_ts.insert(sid.clone(), ts_ns)
+            if !ws_path.is_empty() {
+                session_proj.insert(sid, ws_path.clone())
+                let sday = if ts_ns > 0i64 { day_from_ns(ts_ns) } else { today_day }
+                if sday >= cutoff_30d && is_dir_safe(ws_path) {
+                    hints.push(ProjectHint { path: ws_path, modified_ns: ts_ns, agent: .Grok })
+                }
+            }
+        }
+    }
+
+    // Collect transcripts under ~/.grok/agent-host-daemon/projects/*/agent-transcripts/**/*.jsonl
+    let recent_transcripts: Vec<(SessionFile, str)> = []
+    let projects_root = cp.core.join_path(grok_dir, "agent-host-daemon/projects")
+    let pentries = list_dir_safe(projects_root)
+    for i in 0u64..std.num.min(pentries.len(), AGENT_DIR_MAX) {
+        let dir = cp.core.join_path(projects_root, pentries[i].name)
+        let transcripts = cp.core.join_path(dir, "agent-transcripts")
+        let files: Vec<SessionFile> = []
+        collect_session_files_rec(transcripts, 0u64, 3u64, 400u64, mut files)
+        if files.is_empty() {
+            continue
+        }
+        let newest_ns: i64 = 0i64
+        let has_recent = false
+        for fi in 0u64..files.len() {
+            let f = files[fi]
+            if f.modified_ns > newest_ns {
+                newest_ns = f.modified_ns
+            }
+            let fday = if f.modified_ns > 0i64 { day_from_ns(f.modified_ns) } else { today_day }
+            if fday >= cutoff_30d && fday <= today_day {
+                has_recent = true
+            }
+            let sid = file_stem_jsonl(f.path)
+            let prev = session_ts.lookup(sid) ?? 0i64
+            if f.modified_ns > prev {
+                session_ts.insert(sid, f.modified_ns)
+            }
+        }
+        if has_recent {
+            let decoded = decode_project_path("/", pentries[i].name, 0u64)
+            if !decoded.is_empty() {
+                hints.push(ProjectHint { path: decoded.clone(), modified_ns: newest_ns, agent: .Grok })
+            }
+            for fi in 0u64..files.len() {
+                let f = files[fi]
+                let fday = if f.modified_ns > 0i64 { day_from_ns(f.modified_ns) } else { today_day }
+                if fday >= cutoff_30d && fday <= today_day {
+                    let sid = file_stem_jsonl(f.path)
+                    let ppath = if !decoded.is_empty() { decoded.clone() } else { session_proj.lookup(sid) ?? "" }
+                    if !ppath.is_empty() && session_proj.lookup(sid).is_none() {
+                        session_proj.insert(sid, ppath.clone())
+                    }
+                    recent_transcripts.push((f.clone(), ppath))
+                }
+            }
+        }
+    }
+
+    // Aggregate deduplicated session counts, last_active_ns, and 14d session bars.
+    let sids = session_ts.keys_view()
+    for i in 0u64..sids.len() {
+        let sid = sids[i]
+        let ts_ns = session_ts.lookup(sid) ?? 0i64
+        card.total_sessions += 1u64
+        if ts_ns > card.last_active_ns {
+            card.last_active_ns = ts_ns
+        }
+        let sday = if ts_ns > 0i64 { day_from_ns(ts_ns) } else { today_day }
+        if sday >= cutoff_7d && sday <= today_day {
+            card.sessions_7d += 1u64
+        }
+        if sday >= cutoff_30d && sday <= today_day {
+            card.sessions_30d += 1u64
+            if session_proj.lookup(sid) is .Some(ppath) {
+                bump_project_activity(ppath, 1u64, 0u64, ts_ns, mut proj_sessions, mut proj_messages, mut proj_last_ns)
+            }
+        }
+        record_card_daily(mut card, sday, today_day, 1u64)
+    }
+
+    // Stream newest recent transcripts (bounded) to count real messages & user prompts.
+    recent_transcripts.sort_by(|a: (SessionFile, str), b: (SessionFile, str)| -> std.Ordering {
+        if a.0.modified_ns > b.0.modified_ns { .Less }
+        else if a.0.modified_ns < b.0.modified_ns { .Greater }
+        else { .Equal }
+    })
+    let left = ACTIVITY_STREAM_BUDGET
+    let streamed: u64 = 0u64
+    for i in 0u64..recent_transcripts.len() {
+        if streamed >= 80u64 {
+            break
+        }
+        let (f, ppath) = recent_transcripts[i]
+        if f.len > left {
+            continue
+        }
+        left -= f.len
+        streamed += 1u64
+        let (msgs, prompts) = count_transcript_messages(f.path)
+        let fday = if f.modified_ns > 0i64 { day_from_ns(f.modified_ns) } else { today_day }
+        if fday >= cutoff_7d && fday <= today_day {
+            card.messages_7d += msgs
+        }
+        card.messages_30d += msgs
+        card.prompts_30d += prompts
+        bump_project_activity(ppath, 0u64, msgs, f.modified_ns, mut proj_sessions, mut proj_messages, mut proj_last_ns)
+    }
+
+    let _ = check_mcp_file(cp.core.join_path(grok_dir, "config.toml"), "~/.grok/config.toml", "Grok", "Global", mut card.setup_files, mut card.mcp_servers)
+    let _ = check_setup_file(cp.core.join_path(grok_dir, "AGENTS.md"), "~/.grok/AGENTS.md", "Grok", mut card.setup_files)
+    let _ = check_rules_dir(cp.core.join_path(grok_dir, "rules"), "~/.grok/rules", "Grok", mut card.setup_files)
+    card
+}
+
+/// Scans `~/.gemini` if installed (local & read-only).
+priv fn scan_gemini_card(gemini_dir: str, today_day: i64) -> AiAgentCard needs { std.sys.Fs } {
+    let cutoff_30d = today_day - 29i64
+    let cutoff_7d = today_day - 6i64
+    let card = AiAgentCard {
+        id: "gemini",
+        name: "Gemini CLI",
+        badge_hex: "#60A5FA",
+        has_token_logs: false,
+        daily_14d: empty_daily_14d(),
+        daily_30d: empty_daily_30d(),
+        daily_unit: "sessions",
+    }
+    let files: Vec<SessionFile> = []
+    collect_session_files_rec(cp.core.join_path(gemini_dir, "tmp"), 0u64, 4u64, 200u64, mut files)
+    for i in 0u64..files.len() {
+        let f = files[i]
+        card.total_sessions += 1u64
+        if f.modified_ns > card.last_active_ns {
+            card.last_active_ns = f.modified_ns
+        }
+        let fday = if f.modified_ns > 0i64 { day_from_ns(f.modified_ns) } else { today_day }
+        if fday >= cutoff_7d && fday <= today_day { card.sessions_7d += 1u64 }
+        if fday >= cutoff_30d && fday <= today_day { card.sessions_30d += 1u64 }
+        record_card_daily(mut card, fday, today_day, 1u64)
+    }
+    let _ = check_mcp_file(cp.core.join_path(gemini_dir, "settings.json"), "~/.gemini/settings.json", "Gemini CLI", "Global", mut card.setup_files, mut card.mcp_servers)
+    let _ = check_setup_file(cp.core.join_path(gemini_dir, "GEMINI.md"), "~/.gemini/GEMINI.md", "Gemini CLI", mut card.setup_files)
+    card
+}
+
+/// Strips JSONC `//` line comments, `/* */` block comments, and trailing commas before `}` or `]`.
+priv fn strip_jsonc(raw: str) -> str {
+    let n = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let in_str = false
+    let esc = false
+    while i < n {
+        let c = raw.byte(i)
+        if in_str {
+            out.push_byte(c)
+            if esc {
+                esc = false
+            } else if c == '\\' {
+                esc = true
+            } else if c == '"' {
+                in_str = false
+            }
+            i += 1u64
+            continue
+        }
+        if c == '"' {
+            in_str = true
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if c == '/' && i + 1u64 < n {
+            let nxt = raw.byte(i + 1u64)
+            if nxt == '/' {
+                i += 2u64
+                while i < n && raw.byte(i) != '\n' {
+                    i += 1u64
+                }
+                continue
+            }
+            if nxt == '*' {
+                i += 2u64
+                while i + 1u64 < n && !(raw.byte(i) == '*' && raw.byte(i + 1u64) == '/') {
+                    if raw.byte(i) == '\n' {
+                        out.push_byte('\n')
+                    }
+                    i += 1u64
+                }
+                i = if i + 1u64 < n { i + 2u64 } else { n }
+                continue
+            }
+        }
+        if c == ',' {
+            // Look ahead past whitespace & comments to detect trailing comma before `}` or `]`.
+            let j = i + 1u64
+            let skip_comma = false
+            while j < n {
+                let nc = raw.byte(j)
+                if nc == ' ' || nc == '\t' || nc == '\r' || nc == '\n' {
+                    j += 1u64
+                    continue
+                }
+                if nc == '/' && j + 1u64 < n {
+                    let nn = raw.byte(j + 1u64)
+                    if nn == '/' {
+                        j += 2u64
+                        while j < n && raw.byte(j) != '\n' {
+                            j += 1u64
+                        }
+                        continue
+                    }
+                    if nn == '*' {
+                        j += 2u64
+                        while j + 1u64 < n && !(raw.byte(j) == '*' && raw.byte(j + 1u64) == '/') {
+                            j += 1u64
+                        }
+                        j = if j + 1u64 < n { j + 2u64 } else { n }
+                        continue
+                    }
+                }
+                if nc == '}' || nc == ']' {
+                    skip_comma = true
+                }
+                break
+            }
+            if skip_comma {
+                i += 1u64
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    try { out.to_str()? } catch { _ => raw.clone() }
+}
+
+/// Parses OpenCode MCP configs (`opencode.json` / `opencode.jsonc`): both `mcp.servers.<name>` (v2)
+/// and `mcp.<name>` (v1), supporting string or array `command`, remote `url`, and `disabled: true`.
+priv fn parse_opencode_mcp_json(raw: str, agent: str, scope: str) -> Vec<cp.core.McpServerInfo> {
+    let out: Vec<cp.core.McpServerInfo> = []
+    let clean = strip_jsonc(raw)
+    let doc = try { std.json.Doc.parse(clean)? } catch { _ => return out }
+    let root = doc.root()
+    if !root.is_object() {
+        return out
+    }
+    if root.get("mcp") is .Some(mcp_node) && mcp_node.is_object() {
+        let servers = if mcp_node.get("servers") is .Some(sn) && sn.is_object() { sn } else { mcp_node }
+        let it = servers.fields()
+        while it.next(servers) is .Some(f) {
+            let name = f.key_str()
+            if name.is_empty() || name == "timeout" || !f.value.is_object() {
+                continue
+            }
+            let has_srv_keys = f.value.get("command").is_some() || f.value.get("url").is_some() || f.value.get("type").is_some()
+            if !has_srv_keys {
+                continue
+            }
+            if f.value.get("disabled") is .Some(dn) && dn.as_bool() == .Some(true) {
+                continue
+            }
+            if f.value.get("enabled") is .Some(en) && en.as_bool() == .Some(false) {
+                continue
+            }
+            let cmd = ""
+            if f.value.get("command") is .Some(cn) {
+                if cn.as_str() is .Some(cs) {
+                    cmd = cs
+                } else if cn.is_array() {
+                    let cit = cn.elems()
+                    if cit.next(cn) is .Some(first) {
+                        cmd = first.as_str() ?? ""
+                    }
+                }
+            }
+            if cmd.is_empty() {
+                if f.value.get("url") is .Some(un) {
+                    cmd = un.as_str() ?? ""
+                }
+            }
+            out.push(cp.core.McpServerInfo {
+                name,
+                agent: agent.clone(),
+                command: safe_mcp_endpoint(cmd),
+                scope: scope.clone(),
+            })
+        }
+    }
+    let fallback = parse_mcp_json(clean, agent.clone(), scope.clone())
+    for i in 0u64..fallback.len() {
+        push_mcp_unique(mut out, fallback[i].clone())
+    }
+    out
+}
+
+priv fn check_opencode_config_file(
+    path: str,
+    display_name: str,
+    scope: str,
+    mut files: Vec<cp.core.AgentSetupFile>,
+    mut mcps: Vec<cp.core.McpServerInfo>,
+) -> bool needs { std.sys.Fs } {
+    if !check_setup_file(path, display_name, "OpenCode", mut files) {
+        return false
+    }
+    if read_text_bounded(path, AGENT_FILE_MAX) is .Some(raw) {
+        let ms = parse_opencode_mcp_json(raw, "OpenCode", scope)
+        for i in 0u64..ms.len() {
+            push_mcp_unique(mut mcps, ms[i].clone())
+        }
+    }
+    true
+}
+
+priv fn check_opencode_subdir_rec(
+    dir: str,
+    display_prefix: str,
+    depth: u64,
+    max_depth: u64,
+    mut out: Vec<cp.core.AgentSetupFile>,
+) -> bool needs { std.sys.Fs } {
+    if depth > max_depth || !is_dir_safe(dir) {
+        return false
+    }
+    let found = false
+    let entries = list_dir_safe(dir)
+    for i in 0u64..std.num.min(entries.len(), 50u64) {
+        let e = entries[i]
+        if e.name.starts_with(".") {
+            continue
+        }
+        let child = cp.core.join_path(dir, e.name)
+        let disp = "${display_prefix}/${e.name}"
+        match e.kind {
+            .File => {
+                if check_setup_file(child, disp, "OpenCode", mut out) {
+                    found = true
+                }
+            }
+            .Dir => {
+                if depth < max_depth && check_opencode_subdir_rec(child, disp, depth + 1u64, max_depth, mut out) {
+                    found = true
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+priv fn opencode_ts_ms(raw_ts: i64) -> i64 {
+    if raw_ts <= 0i64 {
+        return 0i64
+    }
+    if raw_ts < 100_000_000_000i64 {
+        return raw_ts * 1_000i64
+    }
+    if raw_ts <= 10_000_000_000_000i64 {
+        return raw_ts
+    }
+    if raw_ts <= 10_000_000_000_000_000i64 {
+        return raw_ts / 1_000i64
+    }
+    raw_ts / 1_000_000i64
+}
+
+priv fn day_from_ms(ms: i64) -> i64 {
+    if ms <= 0i64 { 0i64 } else { ms / 86_400_000i64 }
+}
+
+priv fn extract_opencode_tokens(node: std.json.DocNode) -> u64 {
+    if !node.is_object() {
+        return 0u64
+    }
+    let total = extract_u64_field(node, "total")
+    if total > 0u64 {
+        return total
+    }
+    let sum = extract_u64_field(node, "input")
+        + extract_u64_field(node, "output")
+        + extract_u64_field(node, "reasoning")
+    if node.get("cache") is .Some(cn) && cn.is_object() {
+        sum += extract_u64_field(cn, "read") + extract_u64_field(cn, "write")
+    }
+    if sum > 0u64 {
+        return sum
+    }
+    extract_tokens_from_usage_node(node)
+}
+
+priv fn opencode_cell_i64(rows: bsqlite.RowSet, row: u64, col: u64, fallback: i64 = 0i64) -> i64 {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_i64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn opencode_cell_str(rows: bsqlite.RowSet, row: u64, col: u64, fallback: str = "") -> str {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_str() ?? fallback.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn opencode_is_installed(home: str) -> bool needs { std.sys.Fs } {
+    for rel in [".local/share/opencode", ".config/opencode", ".opencode", ".local/state/opencode"] {
+        if is_dir_safe(cp.core.join_path(home, rel)) {
+            return true
+        }
+    }
+    for rel_bin in [".opencode/bin/opencode", ".local/bin/opencode"] {
+        if stat_safe(cp.core.join_path(home, rel_bin)).is_some() {
+            return true
+        }
+    }
+    // Check standard Homebrew / system OpenCode installs only when scanning the real user $HOME
+    // so isolated TempDir unit tests stay completely independent of the host machine.
+    let is_real_home = (home.starts_with("/Users/") || home.starts_with("/home/")) && !home.contains("cp2test")
+    if is_real_home {
+        for sys_path in ["/opt/homebrew/bin/opencode", "/usr/local/bin/opencode", "/Applications/OpenCode.app"] {
+            if stat_safe(sys_path).is_some() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Reads OpenCode sessions, per-message tokens, and project directories from `~/.local/share/opencode/opencode.db` (read-only).
+/// Supports both current `session_v2`/`session_message` and legacy v1 `session`/`message` SQLite schemas.
+priv fn scan_opencode_db(
+    db_path: str,
+    today_day: i64,
+    mut card: AiAgentCard,
+    mut records: Vec<UsageRecord>,
+    mut hints: Vec<ProjectHint>,
+    mut proj_sessions: Map<str, u64>,
+    mut proj_messages: Map<str, u64>,
+    mut proj_last_ns: Map<str, i64>,
+) -> bool needs { std.sys.Fs } {
+    if stat_safe(db_path).is_none() {
+        return false
+    }
+    let db = try { bsqlite.Database.open(db_path)? } catch { _ => return false }
+    defer { bsqlite.Database.close(move db) }
+
+    let tables = try { db.query("SELECT name FROM sqlite_master WHERE type='table'")? } catch { _ => return false }
+    let has_session_v2 = false
+    let has_session_msg = false
+    let has_session_v1 = false
+    let has_msg_v1 = false
+    for ti in 0u64..tables.len() {
+        let tname = opencode_cell_str(tables, ti, 0u64)
+        if tname == "session_v2" { has_session_v2 = true }
+        else if tname == "session_message" { has_session_msg = true }
+        else if tname == "session" { has_session_v1 = true }
+        else if tname == "message" { has_msg_v1 = true }
+    }
+    if !has_session_v2 && !has_session_v1 {
+        return false
+    }
+
+    let cutoff_30d = today_day - 29i64
+    let cutoff_7d = today_day - 6i64
+    let cutoff_30d_ms = (cutoff_30d - 1i64) * 86_400_000i64
+    let session_dirs = Map.new<str, str>()
+    let session_fallback_tok = Map.new<str, (i64, u64)>()
+    let seen_msg_sessions = Set.new<str>()
+
+    if has_session_v2 {
+        let srows = try {
+            db.query("SELECT id, directory, time_created, time_updated, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write FROM session_v2 WHERE time_archived IS NULL ORDER BY time_updated DESC LIMIT 1000")?
+        } catch { _ => return false }
+        for ri in 0u64..srows.len() {
+            let sid = opencode_cell_str(srows, ri, 0u64)
+            let dir = opencode_cell_str(srows, ri, 1u64)
+            let created_ms = opencode_ts_ms(opencode_cell_i64(srows, ri, 2u64))
+            let updated_ms = opencode_ts_ms(opencode_cell_i64(srows, ri, 3u64))
+            let eff_ms = if updated_ms > 0i64 { updated_ms } else { created_ms }
+            let eff_ns = safe_ms_to_ns(eff_ms)
+            let sday = if eff_ms > 0i64 { day_from_ms(eff_ms) } else { today_day }
+            card.total_sessions += 1u64
+            if eff_ns > card.last_active_ns {
+                card.last_active_ns = eff_ns
+            }
+            if sday >= cutoff_7d && sday <= today_day {
+                card.sessions_7d += 1u64
+            }
+            if sday >= cutoff_30d && sday <= today_day {
+                card.sessions_30d += 1u64
+                if !dir.is_empty() {
+                    bump_project_activity(dir.clone(), 1u64, 0u64, eff_ns, mut proj_sessions, mut proj_messages, mut proj_last_ns)
+                    if is_dir_safe(dir) {
+                        hints.push(ProjectHint { path: dir.clone(), modified_ns: eff_ns, agent: .OpenCode })
+                    }
+                }
+            }
+            if !sid.is_empty() && !dir.is_empty() {
+                session_dirs.insert(sid.clone(), dir)
+            }
+            let st_raw = opencode_cell_i64(srows, ri, 4u64)
+                + opencode_cell_i64(srows, ri, 5u64)
+                + opencode_cell_i64(srows, ri, 6u64)
+                + opencode_cell_i64(srows, ri, 7u64)
+                + opencode_cell_i64(srows, ri, 8u64)
+            if !sid.is_empty() && st_raw > 0i64 {
+                session_fallback_tok.insert(sid, (sday, st_raw.to_u64()))
+            }
+        }
+
+        if has_session_msg {
+            let mrows = try {
+                db.query("SELECT session_id, type, time_created, data FROM session_message WHERE time_created >= ${cutoff_30d_ms} ORDER BY time_created DESC LIMIT 5000")?
+            } catch { _ => return true }
+            for mi in 0u64..mrows.len() {
+                let sid = opencode_cell_str(mrows, mi, 0u64)
+                let mtype = opencode_cell_str(mrows, mi, 1u64)
+                let ms = opencode_ts_ms(opencode_cell_i64(mrows, mi, 2u64))
+                let raw_data = opencode_cell_str(mrows, mi, 3u64)
+                let mday = if ms > 0i64 { day_from_ms(ms) } else { today_day }
+                let mns = safe_ms_to_ns(ms)
+                if mns > card.last_active_ns {
+                    card.last_active_ns = mns
+                }
+                if !sid.is_empty() {
+                    seen_msg_sessions.insert(sid.clone())
+                }
+                let ppath = session_dirs.lookup(sid) ?? ""
+                if mday >= cutoff_7d && mday <= today_day {
+                    card.messages_7d += 1u64
+                }
+                if mday >= cutoff_30d && mday <= today_day {
+                    card.messages_30d += 1u64
+                    if mtype == "user" {
+                        card.prompts_30d += 1u64
+                    }
+                    bump_project_activity(ppath.clone(), 0u64, 1u64, mns, mut proj_sessions, mut proj_messages, mut proj_last_ns)
+                }
+                let tok: u64 = 0u64
+                if !raw_data.is_empty() && (try std.json.Doc.parse(raw_data)) is .Ok(doc) {
+                    let root = doc.root()
+                    if root.is_object() {
+                        if mtype.is_empty() && mday >= cutoff_30d && mday <= today_day {
+                            if root.get("role") is .Some(rn) && rn.as_str() == .Some("user") {
+                                card.prompts_30d += 1u64
+                            }
+                        }
+                        if root.get("tokens") is .Some(tn) {
+                            tok = extract_opencode_tokens(tn)
+                        }
+                        if tok == 0u64 && root.get("usage") is .Some(un) {
+                            tok = extract_tokens_from_usage_node(un)
+                        }
+                    }
+                }
+                if tok > 0u64 {
+                    if mday >= cutoff_7d && mday <= today_day {
+                        card.tokens_7d += tok
+                    }
+                    if mday >= cutoff_30d && mday <= today_day {
+                        card.tokens_30d += tok
+                    }
+                    record_card_daily(mut card, mday, today_day, tok)
+                    records.push(UsageRecord { day: mday, agent: .OpenCode, tokens: tok, project_path: ppath })
+                }
+            }
+        }
+
+        let fk_sids = session_fallback_tok.keys_view()
+        for fi in 0u64..fk_sids.len() {
+            let sid = fk_sids[fi]
+            if seen_msg_sessions.contains(sid) {
+                continue
+            }
+            if session_fallback_tok.lookup(sid) is .Some((sday, stok)) {
+                let ppath = session_dirs.lookup(sid) ?? ""
+                if sday >= cutoff_7d && sday <= today_day {
+                    card.tokens_7d += stok
+                }
+                if sday >= cutoff_30d && sday <= today_day {
+                    card.tokens_30d += stok
+                }
+                record_card_daily(mut card, sday, today_day, stok)
+                records.push(UsageRecord { day: sday, agent: .OpenCode, tokens: stok, project_path: ppath })
+            }
+        }
+        return true
+    }
+
+    // Legacy v1 SQLite schema (`session` + `message` tables)
+    let srows = try {
+        db.query("SELECT id, directory, time_created, time_updated FROM session ORDER BY time_updated DESC LIMIT 1000")?
+    } catch { _ => return false }
+    for ri in 0u64..srows.len() {
+        let sid = opencode_cell_str(srows, ri, 0u64)
+        let dir = opencode_cell_str(srows, ri, 1u64)
+        let created_ms = opencode_ts_ms(opencode_cell_i64(srows, ri, 2u64))
+        let updated_ms = opencode_ts_ms(opencode_cell_i64(srows, ri, 3u64))
+        let eff_ms = if updated_ms > 0i64 { updated_ms } else { created_ms }
+        let eff_ns = eff_ms * 1_000_000i64
+        let sday = if eff_ms > 0i64 { day_from_ms(eff_ms) } else { today_day }
+        card.total_sessions += 1u64
+        if eff_ns > card.last_active_ns {
+            card.last_active_ns = eff_ns
+        }
+        if sday >= cutoff_7d && sday <= today_day { card.sessions_7d += 1u64 }
+        if sday >= cutoff_30d && sday <= today_day {
+            card.sessions_30d += 1u64
+            if !dir.is_empty() {
+                bump_project_activity(dir.clone(), 1u64, 0u64, eff_ns, mut proj_sessions, mut proj_messages, mut proj_last_ns)
+                if is_dir_safe(dir) {
+                    hints.push(ProjectHint { path: dir.clone(), modified_ns: eff_ns, agent: .OpenCode })
+                }
+            }
+        }
+        if !sid.is_empty() && !dir.is_empty() {
+            session_dirs.insert(sid, dir)
+        }
+    }
+    if has_msg_v1 {
+        let mrows = try {
+            db.query("SELECT session_id, time_created, data FROM message WHERE time_created >= ${cutoff_30d_ms} ORDER BY time_created DESC LIMIT 5000")?
+        } catch { _ => return true }
+        for mi in 0u64..mrows.len() {
+            let sid = opencode_cell_str(mrows, mi, 0u64)
+            let ms = opencode_ts_ms(opencode_cell_i64(mrows, mi, 1u64))
+            let raw_data = opencode_cell_str(mrows, mi, 2u64)
+            let mday = if ms > 0i64 { day_from_ms(ms) } else { today_day }
+            let mns = ms * 1_000_000i64
+            if mns > card.last_active_ns { card.last_active_ns = mns }
+            let ppath = session_dirs.lookup(sid) ?? ""
+            if mday >= cutoff_7d && mday <= today_day { card.messages_7d += 1u64 }
+            if mday >= cutoff_30d && mday <= today_day {
+                card.messages_30d += 1u64
+                bump_project_activity(ppath.clone(), 0u64, 1u64, mns, mut proj_sessions, mut proj_messages, mut proj_last_ns)
+            }
+            if !raw_data.is_empty() && (try std.json.Doc.parse(raw_data)) is .Ok(doc) {
+                let root = doc.root()
+                if root.is_object() {
+                    if mday >= cutoff_30d && mday <= today_day && root.get("role") is .Some(rn) && rn.as_str() == .Some("user") {
+                        card.prompts_30d += 1u64
+                    }
+                    let tok = if root.get("tokens") is .Some(tn) { extract_opencode_tokens(tn) } else { 0u64 }
+                    if tok == 0u64 && root.get("usage") is .Some(un) { tok = extract_tokens_from_usage_node(un) }
+                    if tok > 0u64 {
+                        if mday >= cutoff_7d && mday <= today_day { card.tokens_7d += tok }
+                        if mday >= cutoff_30d && mday <= today_day { card.tokens_30d += tok }
+                        record_card_daily(mut card, mday, today_day, tok)
+                        records.push(UsageRecord { day: mday, agent: .OpenCode, tokens: tok, project_path: ppath })
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Legacy JSON storage fallback (`~/.local/share/opencode/storage/session/*/*.json` and `storage/message/<sid>/*.json`).
+priv fn scan_opencode_storage_json(
+    data_dir: str,
+    today_day: i64,
+    mut card: AiAgentCard,
+    mut records: Vec<UsageRecord>,
+    mut hints: Vec<ProjectHint>,
+    mut proj_sessions: Map<str, u64>,
+    mut proj_messages: Map<str, u64>,
+    mut proj_last_ns: Map<str, i64>,
+) needs { std.sys.Fs } {
+    let sess_root = cp.core.join_path(data_dir, "storage/session")
+    let msg_root = cp.core.join_path(data_dir, "storage/message")
+    if !is_dir_safe(sess_root) {
+        return
+    }
+    let cutoff_30d = today_day - 29i64
+    let cutoff_7d = today_day - 6i64
+    let sfiles: Vec<SessionFile> = []
+    collect_json_files_rec(sess_root, 0u64, 2u64, 400u64, mut sfiles)
+    sort_newest_first(mut sfiles)
+    for fi in 0u64..sfiles.len() {
+        let f = sfiles[fi]
+        let sid = cp.core.path_basename(f.path)
+        if sid.ends_with(".json") && sid.len() > 5u64 {
+            let v: view str = sid[0u64..(sid.len() - 5u64)]
+            sid = v.to_owned()
+        }
+        let dir = ""
+        let eff_ns = f.modified_ns
+        if read_text_bounded(f.path, 65_536u64) is .Some(raw) && (try std.json.Doc.parse(raw)) is .Ok(doc) {
+            let root = doc.root()
+            if root.is_object() {
+                if root.get("id") is .Some(idn) && idn.as_str() is .Some(ids) && !ids.is_empty() {
+                    sid = ids
+                }
+                if root.get("directory") is .Some(dn) && dn.as_str() is .Some(ds) {
+                    dir = ds
+                }
+                if root.get("time") is .Some(tn) && tn.is_object() {
+                    let ums = extract_u64_field(tn, "updated")
+                    let cms = extract_u64_field(tn, "created")
+                    let ms = opencode_ts_ms(if ums > 0u64 { ums.to_i64() } else { cms.to_i64() })
+                    if ms > 0i64 {
+                        eff_ns = ms * 1_000_000i64
+                    }
+                }
+            }
+        }
+        card.total_sessions += 1u64
+        if eff_ns > card.last_active_ns { card.last_active_ns = eff_ns }
+        let sday = if eff_ns > 0i64 { day_from_ns(eff_ns) } else { today_day }
+        if sday >= cutoff_7d && sday <= today_day { card.sessions_7d += 1u64 }
+        if sday >= cutoff_30d && sday <= today_day {
+            card.sessions_30d += 1u64
+            if !dir.is_empty() {
+                bump_project_activity(dir.clone(), 1u64, 0u64, eff_ns, mut proj_sessions, mut proj_messages, mut proj_last_ns)
+                if is_dir_safe(dir) {
+                    hints.push(ProjectHint { path: dir.clone(), modified_ns: eff_ns, agent: .OpenCode })
+                }
+            }
+            let mdir = cp.core.join_path(msg_root, sid)
+            let mfiles: Vec<SessionFile> = []
+            collect_json_files_rec(mdir, 0u64, 1u64, 200u64, mut mfiles)
+            for mi in 0u64..mfiles.len() {
+                let mf = mfiles[mi]
+                if read_text_bounded(mf.path, 262_144u64) is .Some(mraw) && (try std.json.Doc.parse(mraw)) is .Ok(mdoc) {
+                    let mroot = mdoc.root()
+                    if !mroot.is_object() {
+                        continue
+                    }
+                    let mns = mf.modified_ns
+                    if mroot.get("time") is .Some(mtn) && mtn.is_object() {
+                        let mms = opencode_ts_ms(extract_u64_field(mtn, "created").to_i64())
+                        if mms > 0i64 { mns = mms * 1_000_000i64 }
+                    }
+                    if mns > card.last_active_ns { card.last_active_ns = mns }
+                    let mday = if mns > 0i64 { day_from_ns(mns) } else { sday }
+                    if mday >= cutoff_7d && mday <= today_day { card.messages_7d += 1u64 }
+                    if mday >= cutoff_30d && mday <= today_day {
+                        card.messages_30d += 1u64
+                        if mroot.get("role") is .Some(rn) && rn.as_str() == .Some("user") {
+                            card.prompts_30d += 1u64
+                        }
+                        bump_project_activity(dir.clone(), 0u64, 1u64, mns, mut proj_sessions, mut proj_messages, mut proj_last_ns)
+                    }
+                    let tok = if mroot.get("tokens") is .Some(tn) { extract_opencode_tokens(tn) } else { 0u64 }
+                    if tok == 0u64 && mroot.get("usage") is .Some(un) { tok = extract_tokens_from_usage_node(un) }
+                    if tok > 0u64 {
+                        if mday >= cutoff_7d && mday <= today_day { card.tokens_7d += tok }
+                        if mday >= cutoff_30d && mday <= today_day { card.tokens_30d += tok }
+                        record_card_daily(mut card, mday, today_day, tok)
+                        records.push(UsageRecord { day: mday, agent: .OpenCode, tokens: tok, project_path: dir.clone() })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scans OpenCode SQLite/legacy session logs and global `~/.config/opencode` / `~/.opencode` setup & MCP config.
+priv fn scan_opencode_card(
+    home: str,
+    today_day: i64,
+    mut hints: Vec<ProjectHint>,
+    mut proj_sessions: Map<str, u64>,
+    mut proj_messages: Map<str, u64>,
+    mut proj_last_ns: Map<str, i64>,
+) -> (Vec<UsageRecord>, AiAgentCard) needs { std.sys.Fs } {
+    let records: Vec<UsageRecord> = []
+    let card = AiAgentCard {
+        id: "opencode",
+        name: "OpenCode",
+        badge_hex: "#14B8A6",
+        has_token_logs: true,
+        daily_14d: empty_daily_14d(),
+        daily_30d: empty_daily_30d(),
+        daily_unit: "tokens",
+    }
+
+    let data_dir = cp.core.join_path(home, ".local/share/opencode")
+    let cfg_dir = cp.core.join_path(home, ".config/opencode")
+    let legacy_dir = cp.core.join_path(home, ".opencode")
+
+    let loaded_db = scan_opencode_db(
+        cp.core.join_path(data_dir, "opencode.db"),
+        today_day,
+        mut card,
+        mut records,
+        mut hints,
+        mut proj_sessions,
+        mut proj_messages,
+        mut proj_last_ns,
+    )
+    if !loaded_db {
+        loaded_db = scan_opencode_db(
+            cp.core.join_path(data_dir, "opencode-next.db"),
+            today_day,
+            mut card,
+            mut records,
+            mut hints,
+            mut proj_sessions,
+            mut proj_messages,
+            mut proj_last_ns,
+        )
+    }
+    if card.total_sessions == 0u64 {
+        scan_opencode_storage_json(
+            data_dir,
+            today_day,
+            mut card,
+            mut records,
+            mut hints,
+            mut proj_sessions,
+            mut proj_messages,
+            mut proj_last_ns,
+        )
+    }
+
+    for name in ["opencode.json", "opencode.jsonc", "config.json"] {
+        let _ = check_opencode_config_file(cp.core.join_path(cfg_dir, name), "~/.config/opencode/${name}", "Global", mut card.setup_files, mut card.mcp_servers)
+    }
+    let _ = check_setup_file(cp.core.join_path(cfg_dir, "AGENTS.md"), "~/.config/opencode/AGENTS.md", "OpenCode", mut card.setup_files)
+    for sub in ["agents", "agent", "commands", "command", "skills"] {
+        let _ = check_opencode_subdir_rec(cp.core.join_path(cfg_dir, sub), "~/.config/opencode/${sub}", 0u64, 2u64, mut card.setup_files)
+    }
+    for name in ["opencode.json", "opencode.jsonc"] {
+        let _ = check_opencode_config_file(cp.core.join_path(legacy_dir, name), "~/.opencode/${name}", "Global", mut card.setup_files, mut card.mcp_servers)
+    }
+    let _ = check_setup_file(cp.core.join_path(legacy_dir, "AGENTS.md"), "~/.opencode/AGENTS.md", "OpenCode", mut card.setup_files)
+    for sub in ["agents", "agent", "commands", "command", "skills"] {
+        let _ = check_opencode_subdir_rec(cp.core.join_path(legacy_dir, sub), "~/.opencode/${sub}", 0u64, 2u64, mut card.setup_files)
+    }
+    (records, card)
+}
+
+/// Grok Build keeps one folder per project, named after its path.
+priv fn collect_grok_build_projects(root: str, mut hints: Vec<ProjectHint>) needs { std.sys.Fs } {
+    let entries = list_dir_safe(root)
+    for i in 0u64..std.num.min(entries.len(), AGENT_DIR_MAX) {
+        let path = decode_project_path("/", entries[i].name, 0u64)
+        if path.is_empty() {
+            continue
+        }
+        let dir = cp.core.join_path(root, entries[i].name)
+        let transcripts = cp.core.join_path(dir, "agent-transcripts")
+        if !dir_has_session_file(transcripts, 0u64, 3u64) {
+            continue
+        }
+        let newest = std.num.max(modified_ns(dir), modified_ns(transcripts))
+        hints.push(ProjectHint { path, modified_ns: newest, agent: .Grok })
+    }
+}
+
+/// Lists the instruction files of a rules directory.
+priv fn check_rules_dir(
+    dir: str,
+    display_prefix: str,
+    agent: str,
+    mut out: Vec<cp.core.AgentSetupFile>,
+) -> bool needs { std.sys.Fs } {
+    let found = false
+    let entries = list_dir_safe(dir)
+    for i in 0u64..std.num.min(entries.len(), 50u64) {
+        let name = entries[i].name.clone()
+        if !name.starts_with(".") && check_setup_file(cp.core.join_path(dir, name), "${display_prefix}/${name}", agent, mut out) {
+            found = true
+        }
+    }
+    found
+}
+
+/// Records a config file and the MCP servers it declares (JSON, or TOML for `.toml`).
+priv fn check_mcp_file(
+    path: str,
+    display_name: str,
+    agent: str,
+    scope: str,
+    mut files: Vec<cp.core.AgentSetupFile>,
+    mut mcps: Vec<cp.core.McpServerInfo>,
+) -> bool needs { std.sys.Fs } {
+    if !check_setup_file(path, display_name, agent, mut files) {
+        return false
+    }
+    if read_text_bounded(path, AGENT_FILE_MAX) is .Some(raw) {
+        let ms = if path.ends_with(".toml") { parse_mcp_toml(raw, agent, scope) } else { parse_mcp_json(raw, agent, scope) }
+        for i in 0u64..ms.len() {
+            push_mcp_unique(mut mcps, ms[i].clone())
+        }
+    }
+    true
+}
+
+/// Adds period records to the totals and credits their project.
+priv fn add_usage_records(
+    parsed: Vec<UsageRecord>,
+    cutoff_day: i64,
+    today_day: i64,
+    mut records: Vec<UsageRecord>,
+    mut project_tokens: Map<str, u64>,
+    mut project_agents: Map<str, Vec<cp.core.AgentKind>>,
+) {
+    for pi in 0u64..parsed.len() {
+        let r = parsed[pi]
+        if !r.project_path.is_empty() && !is_temp_ai_project_path(r.project_path) && r.day >= cutoff_day && r.day <= today_day {
+            let prev = project_tokens.lookup(r.project_path) ?? 0u64
+            project_tokens.insert(r.project_path.clone(), prev + r.tokens)
+            let ags = project_agents.lookup(r.project_path) ?? []
+            push_agent_unique(mut ags, r.agent)
+            project_agents.insert(r.project_path.clone(), ags)
+        }
+        records.push(r.clone())
+    }
+}
+
+/// Collects non-temporary candidate project directories from workspaces, favorites, server CWDs, and agent hints.
+priv fn collect_ai_candidate_paths(
+    home: str,
+    workspaces: Vec<cp.core.WorkspaceDef>,
+    favorites: Vec<str>,
+    servers: Vec<cp.core.LocalhostServer>,
+    pid_cwds: Map<u64, str>,
+    mut hints: Vec<ProjectHint>,
+    mut project_agents: Map<str, Vec<cp.core.AgentKind>>,
+) -> Vec<str> needs { std.sys.Fs } {
+    let candidate_paths: Vec<str> = []
+    let seen_paths = Set.new<str>()
+    seen_paths.insert(home.clone())
+    seen_paths.insert("/")
+
+    for wi in 0u64..workspaces.len() {
+        let items = workspaces[wi].items
+        for ii in 0u64..items.len() {
+            let p = items[ii].path
+            if !p.is_empty() && !is_temp_ai_project_path(p) && !seen_paths.contains(p) && is_dir_safe(p) {
+                seen_paths.insert(p.clone())
+                candidate_paths.push(p.clone())
+            }
+        }
+    }
+    for fi in 0u64..favorites.len() {
+        let p = favorites[fi]
+        if !p.is_empty() && !is_temp_ai_project_path(p) && !seen_paths.contains(p) && is_dir_safe(p) {
+            seen_paths.insert(p.clone())
+            candidate_paths.push(p.clone())
+        }
+    }
+    for si in 0u64..servers.len() {
+        if pid_cwds.lookup(servers[si].pid) is .Some(cwd) {
+            if !cwd.is_empty() && !is_temp_ai_project_path(cwd) && !seen_paths.contains(cwd) && is_dir_safe(cwd) {
+                seen_paths.insert(cwd.clone())
+                candidate_paths.push(cwd)
+            }
+        }
+    }
+    // Most recently used first, so the card limit drops the stalest projects.
+    hints.sort_by(|a: ProjectHint, b: ProjectHint| -> std.Ordering {
+        if a.modified_ns > b.modified_ns { .Less }
+        else if a.modified_ns < b.modified_ns { .Greater }
+        else { .Equal }
+    })
+    for hi in 0u64..hints.len() {
+        let h = hints[hi]
+        if h.path.is_empty() || is_temp_ai_project_path(h.path) {
+            continue
+        }
+        let ags = project_agents.lookup(h.path) ?? []
+        push_agent_unique(mut ags, h.agent)
+        project_agents.insert(h.path.clone(), ags)
+        if !seen_paths.contains(h.path) && is_dir_safe(h.path) {
+            seen_paths.insert(h.path.clone())
+            candidate_paths.push(h.path.clone())
+        }
+    }
+    candidate_paths
+}
+
+/// Matches each localhost server to its best non-temporary project path while preserving standalone servers.
+priv fn attribute_localhost_servers(
+    mut servers: Vec<cp.core.LocalhostServer>,
+    pid_cwds: Map<u64, str>,
+    candidate_paths: Vec<str>,
+    home: str,
+) {
+    for si in 0u64..servers.len() {
+        if pid_cwds.lookup(servers[si].pid) is .Some(cwd) {
+            if is_temp_ai_project_path(cwd) {
+                continue
+            }
+            let best_path = ""
+            for pi in 0u64..candidate_paths.len() {
+                let cp = candidate_paths[pi]
+                if is_temp_ai_project_path(cp) {
+                    continue
+                }
+                if cwd == cp || cwd.starts_with("${cp}/") {
+                    if cp.len() > best_path.len() {
+                        best_path = cp.clone()
+                    }
+                }
+            }
+            if !best_path.is_empty() {
+                servers[si].project_path = best_path.clone()
+                servers[si].project_name = cp.core.path_basename(best_path)
+            } else if cwd != "/" && cwd != home {
+                servers[si].project_path = cwd.clone()
+                servers[si].project_name = cp.core.path_basename(cwd)
+            }
+        }
+    }
+}
+
+priv fn aggregate_usage_buckets(
+    records: Vec<UsageRecord>,
+    period: cp.core.UsagePeriod,
+    today_day: i64,
+) -> (Vec<cp.core.AgentDayUsage>, u64, u64, u64, u64, u64) {
+    let days: Vec<cp.core.AgentDayUsage> = []
+    match period {
+        .Month => {
+            // 7 buckets spanning the full 30 days [today_day - 29 .. today_day]
+            let start_day = today_day - 29i64
+            for b in 0u64..7u64 {
+                let bucket_end = if b == 6u64 { today_day } else { start_day + ((b.to_i64() + 1i64) * 30i64 / 7i64) - 1i64 }
+                days.push(cp.core.AgentDayUsage {
+                    label: short_day_label(bucket_end),
+                    claude_tokens: 0u64,
+                    codex_tokens: 0u64,
+                    other_tokens: 0u64,
+                    total_tokens: 0u64,
+                })
+            }
+            for ri in 0u64..records.len() {
+                let r = records[ri]
+                if r.day < start_day || r.day > today_day {
+                    continue
+                }
+                let raw_idx = (((r.day - start_day) * 7i64) / 30i64).to_u64()
+                let idx = std.num.min(raw_idx, 6u64)
+                match r.agent {
+                    .ClaudeCode => days[idx].claude_tokens += r.tokens
+                    .Codex => days[idx].codex_tokens += r.tokens
+                    _ => days[idx].other_tokens += r.tokens
+                }
+                days[idx].total_tokens += r.tokens
+            }
+        }
+        _ => {
+            // Today or Week: 7 daily buckets [today_day - 6 .. today_day]
+            let start_day = today_day - 6i64
+            for b in 0u64..7u64 {
+                let d = start_day + b.to_i64()
+                let lbl = if b == 6u64 { "Today" } else { weekday_short_from_day(d) }
+                days.push(cp.core.AgentDayUsage {
+                    label: lbl,
+                    claude_tokens: 0u64,
+                    codex_tokens: 0u64,
+                    other_tokens: 0u64,
+                    total_tokens: 0u64,
+                })
+            }
+            for ri in 0u64..records.len() {
+                let r = records[ri]
+                if r.day < start_day || r.day > today_day {
+                    continue
+                }
+                let idx = (r.day - start_day).to_u64()
+                if idx < 7u64 {
+                    match r.agent {
+                        .ClaudeCode => days[idx].claude_tokens += r.tokens
+                        .Codex => days[idx].codex_tokens += r.tokens
+                        _ => days[idx].other_tokens += r.tokens
+                    }
+                    days[idx].total_tokens += r.tokens
+                }
+            }
+        }
+    }
+
+    let claude_tokens: u64 = 0u64
+    let codex_tokens: u64 = 0u64
+    let other_tokens: u64 = 0u64
+    match period {
+        .Today => {
+            if days.len() >= 7u64 {
+                claude_tokens = days[6].claude_tokens
+                codex_tokens = days[6].codex_tokens
+                other_tokens = days[6].other_tokens
+            }
+        }
+        _ => {
+            for b in 0u64..days.len() {
+                claude_tokens += days[b].claude_tokens
+                codex_tokens += days[b].codex_tokens
+                other_tokens += days[b].other_tokens
+            }
+        }
+    }
+    let total_tokens = claude_tokens + codex_tokens + other_tokens
+    // Blended estimate: ~$3/1M Claude tokens, ~$2/1M Codex/other tokens
+    let cost_cents = (claude_tokens * 300u64 + codex_tokens * 200u64 + other_tokens * 200u64) / 1_000_000u64
+    let estimated_cost_usd = (cost_cents + 50u64) / 100u64
+    (days, total_tokens, estimated_cost_usd, claude_tokens, codex_tokens, other_tokens)
+}
+
+/// Scans local AI coding agent usage, honest per-agent cards, localhost dev servers, and active projects.
+pub fn scan_ai_dashboard(
+    home: str,
+    workspaces: Vec<cp.core.WorkspaceDef>,
+    favorites: Vec<str>,
+    period: cp.core.UsagePeriod,
+    now_ns: i64,
+) -> AiDashboard needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let eff_now_ns = if now_ns > 0i64 { now_ns } else { std.time.wall_ns() }
+    let today_day = day_from_ns(eff_now_ns)
+    let cutoff_7d = today_day - 6i64
+    let cutoff_30d = today_day - 29i64
+    let cutoff_day = match period {
+        .Today => cutoff_7d
+        .Week => cutoff_7d
+        .Month => cutoff_30d
+    }
+
+    let claude_dir = cp.core.join_path(home, ".claude")
+    let codex_dir = cp.core.join_path(home, ".codex")
+    let cursor_dir = cp.core.join_path(home, ".cursor")
+    let grok_dir = cp.core.join_path(home, ".grok")
+    let augment_dir = cp.core.join_path(home, ".augment")
+    let gemini_dir = cp.core.join_path(home, ".gemini")
+
+    let has_claude = is_dir_safe(claude_dir)
+    let has_codex = is_dir_safe(codex_dir)
+    let has_cursor = is_dir_safe(cursor_dir)
+    let has_grok = is_dir_safe(grok_dir)
+    let has_augment = is_dir_safe(augment_dir)
+    let has_gemini = is_dir_safe(gemini_dir)
+    let has_opencode = opencode_is_installed(home)
+
+    // 1. Collect AI usage records and honest per-agent activity
+    let records: Vec<UsageRecord> = []
+    let project_tokens = Map.new<str, u64>()
+    let project_agents = Map.new<str, Vec<cp.core.AgentKind>>()
+    let proj_sessions = Map.new<str, u64>()
+    let proj_messages = Map.new<str, u64>()
+    let proj_last_ns = Map.new<str, i64>()
+    let hints: Vec<ProjectHint> = []
+    let agent_cards: Vec<AiAgentCard> = []
+
+    // --- Claude Code ---
+    let claude_card = AiAgentCard {
+        id: "claude",
+        name: "Claude Code",
+        badge_hex: "#E07A48",
+        has_token_logs: true,
+        daily_14d: empty_daily_14d(),
+        daily_30d: empty_daily_30d(),
+        daily_unit: "tokens",
+    }
+    let stats_cache_path = cp.core.join_path(claude_dir, "stats-cache.json")
+    let used_stats_cache = false
+    if has_claude {
+        let hist_ns = modified_ns(cp.core.join_path(claude_dir, "history.jsonl"))
+        if hist_ns > claude_card.last_active_ns {
+            claude_card.last_active_ns = hist_ns
+        }
+        if read_text_safe(stats_cache_path) is .Some(raw_stats) {
+            let sc_recs = parse_claude_stats_cache(raw_stats)
+            if !sc_recs.is_empty() {
+                used_stats_cache = true
+                for i in 0u64..sc_recs.len() {
+                    let r = sc_recs[i]
+                    if r.day >= cutoff_7d && r.day <= today_day { claude_card.tokens_7d += r.tokens }
+                    if r.day >= cutoff_30d && r.day <= today_day { claude_card.tokens_30d += r.tokens }
+                    record_card_daily(mut claude_card, r.day, today_day, r.tokens)
+                    records.push(r.clone())
+                }
+            }
+            if (try std.json.Doc.parse(raw_stats)) is .Ok(doc) {
+                let root = doc.root()
+                if root.is_object() {
+                    let ts = extract_u64_field(root, "totalSessions")
+                    if ts > claude_card.total_sessions {
+                        claude_card.total_sessions = ts
+                    }
+                }
+            }
+        }
+
+        let claude_projects_dir = cp.core.join_path(claude_dir, "projects")
+        let cp_entries = list_dir_safe(claude_projects_dir)
+        let claude_recent: Vec<(SessionFile, str)> = []
+        let claude_files_seen: u64 = 0u64
+        for i in 0u64..std.num.min(cp_entries.len(), AGENT_DIR_MAX) {
+            let e = cp_entries[i]
+            match e.kind {
+                .Dir => {
+                    let decoded = decode_claude_project_dir(e.name)
+                    let sub_dir = cp.core.join_path(claude_projects_dir, e.name)
+                    let sub_files: Vec<SessionFile> = []
+                    collect_session_files_rec(sub_dir, 0u64, 2u64, 80u64, mut sub_files)
+                    let newest_ns: i64 = 0i64
+                    let has_recent = false
+                    for fi in 0u64..sub_files.len() {
+                        let f = sub_files[fi]
+                        claude_files_seen += 1u64
+                        if f.modified_ns > claude_card.last_active_ns { claude_card.last_active_ns = f.modified_ns }
+                        if f.modified_ns > newest_ns { newest_ns = f.modified_ns }
+                        let fday = if f.modified_ns > 0i64 { day_from_ns(f.modified_ns) } else { today_day }
+                        if fday >= cutoff_7d && fday <= today_day { claude_card.sessions_7d += 1u64 }
+                        if fday >= cutoff_30d && fday <= today_day {
+                            claude_card.sessions_30d += 1u64
+                            has_recent = true
+                            claude_recent.push((f.clone(), decoded.clone()))
+                        }
+                    }
+                    if has_recent && !decoded.is_empty() && is_dir_safe(decoded) {
+                        hints.push(ProjectHint { path: decoded, modified_ns: newest_ns, agent: .ClaudeCode })
+                    }
+                }
+                _ => {}
+            }
+        }
+        if claude_files_seen > claude_card.total_sessions {
+            claude_card.total_sessions = claude_files_seen
+        }
+        claude_recent.sort_by(|a: (SessionFile, str), b: (SessionFile, str)| -> std.Ordering {
+            if a.0.modified_ns > b.0.modified_ns { .Less }
+            else if a.0.modified_ns < b.0.modified_ns { .Greater }
+            else { .Equal }
+        })
+        let left = ACTIVITY_STREAM_BUDGET
+        let streamed: u64 = 0u64
+        for fi in 0u64..claude_recent.len() {
+            if streamed >= 60u64 {
+                break
+            }
+            let (f, decoded) = claude_recent[fi]
+            if f.len > left {
+                continue
+            }
+            left -= f.len
+            streamed += 1u64
+            let fday = if f.modified_ns > 0i64 { day_from_ns(f.modified_ns) } else { today_day }
+            let (cwd, parsed, msgs, prompts) = read_usage_jsonl_streaming(f.path, .ClaudeCode, fday, decoded)
+            if fday >= cutoff_7d && fday <= today_day { claude_card.messages_7d += msgs }
+            claude_card.messages_30d += msgs
+            claude_card.prompts_30d += prompts
+            bump_project_activity(cwd, 1u64, msgs, f.modified_ns, mut proj_sessions, mut proj_messages, mut proj_last_ns)
+            for pi in 0u64..parsed.len() {
+                let r = parsed[pi]
+                if !r.project_path.is_empty() && !is_temp_ai_project_path(r.project_path) && r.day >= cutoff_day && r.day <= today_day {
+                    let prev = project_tokens.lookup(r.project_path) ?? 0u64
+                    project_tokens.insert(r.project_path.clone(), prev + r.tokens)
+                    let ags = project_agents.lookup(r.project_path) ?? []
+                    push_agent_unique(mut ags, .ClaudeCode)
+                    project_agents.insert(r.project_path.clone(), ags)
+                }
+                if !used_stats_cache {
+                    if r.day >= cutoff_7d && r.day <= today_day { claude_card.tokens_7d += r.tokens }
+                    if r.day >= cutoff_30d && r.day <= today_day { claude_card.tokens_30d += r.tokens }
+                    record_card_daily(mut claude_card, r.day, today_day, r.tokens)
+                    records.push(r.clone())
+                }
+            }
+        }
+    }
+
+    // --- Codex (streamed line-by-line, sorted newest-first) ---
+    let codex_card = AiAgentCard {
+        id: "codex",
+        name: "Codex",
+        badge_hex: "#38BDF8",
+        has_token_logs: true,
+        daily_14d: empty_daily_14d(),
+        daily_30d: empty_daily_30d(),
+        daily_unit: "tokens",
+    }
+    if has_codex {
+        let codex_all: Vec<SessionFile> = []
+        collect_session_files_rec(cp.core.join_path(codex_dir, "sessions"), 0u64, 4u64, 600u64, mut codex_all)
+        sort_newest_first(mut codex_all)
+        for fi in 0u64..codex_all.len() {
+            let f = codex_all[fi]
+            codex_card.total_sessions += 1u64
+            if f.modified_ns > codex_card.last_active_ns { codex_card.last_active_ns = f.modified_ns }
+            let fday = if f.modified_ns > 0i64 { day_from_ns(f.modified_ns) } else { today_day }
+            if fday >= cutoff_7d && fday <= today_day { codex_card.sessions_7d += 1u64 }
+            if fday >= cutoff_30d && fday <= today_day { codex_card.sessions_30d += 1u64 }
+        }
+        let codex_recent = pick_recent_capped(codex_all, cutoff_30d, AUGMENT_LOG_BUDGET, AUGMENT_LOG_BUDGET, AGENT_STREAM_FILE_MAX)
+        for fi in 0u64..codex_recent.len() {
+            let f = codex_recent[fi]
+            let fday = if f.modified_ns > 0i64 { day_from_ns(f.modified_ns) } else { today_day }
+            let (cwd, parsed, msgs, prompts) = read_usage_jsonl_streaming(f.path, .Codex, fday, "")
+            if !cwd.is_empty() && is_dir_safe(cwd) {
+                hints.push(ProjectHint { path: cwd.clone(), modified_ns: f.modified_ns, agent: .Codex })
+            }
+            if fday >= cutoff_7d && fday <= today_day { codex_card.messages_7d += msgs }
+            if fday >= cutoff_30d && fday <= today_day {
+                codex_card.messages_30d += msgs
+                codex_card.prompts_30d += prompts
+                bump_project_activity(cwd, 1u64, msgs, f.modified_ns, mut proj_sessions, mut proj_messages, mut proj_last_ns)
+            }
+            for pi in 0u64..parsed.len() {
+                let r = parsed[pi]
+                if r.day >= cutoff_7d && r.day <= today_day { codex_card.tokens_7d += r.tokens }
+                if r.day >= cutoff_30d && r.day <= today_day { codex_card.tokens_30d += r.tokens }
+                record_card_daily(mut codex_card, r.day, today_day, r.tokens)
+            }
+            add_usage_records(parsed, cutoff_day, today_day, mut records, mut project_tokens, mut project_agents)
+        }
+    }
+
+    // --- Augment CLI sessions ---
+    if has_augment {
+        let (augment_records, augment_card) = scan_augment_full(
+            augment_dir,
+            today_day,
+            mut hints,
+            mut proj_sessions,
+            mut proj_messages,
+            mut proj_last_ns,
+        )
+        add_usage_records(augment_records, cutoff_day, today_day, mut records, mut project_tokens, mut project_agents)
+        agent_cards.push(augment_card)
+    }
+
+    // --- Cursor (honest local activity, never fabricated tokens) ---
+    if has_cursor {
+        let cursor_card = scan_cursor_card(
+            cursor_dir,
+            today_day,
+            mut hints,
+            mut proj_sessions,
+            mut proj_messages,
+            mut proj_last_ns,
+        )
+        agent_cards.push(cursor_card)
+    }
+
+    // --- Grok (honest local activity, never fabricated tokens) ---
+    if has_grok {
+        let grok_card = scan_grok_card(
+            grok_dir,
+            today_day,
+            mut hints,
+            mut proj_sessions,
+            mut proj_messages,
+            mut proj_last_ns,
+        )
+        agent_cards.push(grok_card)
+    }
+
+    // --- Gemini CLI (only when installed) ---
+    if has_gemini {
+        agent_cards.push(scan_gemini_card(gemini_dir, today_day))
+    }
+
+    // --- OpenCode (only when installed; SQLite DB + legacy storage + JSONC config) ---
+    let opencode_global_files: Vec<cp.core.AgentSetupFile> = []
+    let opencode_global_mcps: Vec<cp.core.McpServerInfo> = []
+    if has_opencode {
+        let (oc_records, oc_card) = scan_opencode_card(
+            home,
+            today_day,
+            mut hints,
+            mut proj_sessions,
+            mut proj_messages,
+            mut proj_last_ns,
+        )
+        add_usage_records(oc_records, cutoff_day, today_day, mut records, mut project_tokens, mut project_agents)
+        for fi in 0u64..oc_card.setup_files.len() {
+            opencode_global_files.push(oc_card.setup_files[fi].clone())
+        }
+        for mi in 0u64..oc_card.mcp_servers.len() {
+            opencode_global_mcps.push(oc_card.mcp_servers[mi].clone())
+        }
+        agent_cards.push(oc_card)
+    }
+
+    let (days, total_tokens, estimated_cost_usd, claude_tokens, codex_tokens, other_tokens) =
+        aggregate_usage_buckets(records, period, today_day)
+
+    // 2. Detect live localhost servers via lsof
+    let timeout_ns: u64 = 4_000_000_000u64
+    let servers: Vec<cp.core.LocalhostServer> = if run_cmd_allow_nonzero("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"], timeout_ns) is .Some(raw_lsof) {
+        parse_lsof_listen_output(raw_lsof)
+    } else {
+        []
+    }
+
+    let pid_cwds = Map.new<u64, str>()
+    if !servers.is_empty() {
+        let pid_strs: Vec<str> = []
+        let seen_pids = Set.new<u64>()
+        for i in 0u64..servers.len() {
+            if !seen_pids.contains(servers[i].pid) {
+                seen_pids.insert(servers[i].pid)
+                pid_strs.push("${servers[i].pid}")
+            }
+        }
+        let pid_csv = std.text.join(pid_strs, ",")
+        if run_cmd_allow_nonzero("lsof", ["-a", "-p", pid_csv, "-d", "cwd", "-Fn"], timeout_ns) is .Some(raw_cwd) {
+            pid_cwds = parse_lsof_cwd_output(raw_cwd)
+        }
+    }
+
+    // 3. Build Global "Your Mac" card & attach per-agent global setup/MCP to Claude & Codex cards
+    let global_agents: Vec<cp.core.AgentKind> = []
+    if has_claude { push_agent_unique(mut global_agents, .ClaudeCode) }
+    if has_codex { push_agent_unique(mut global_agents, .Codex) }
+    if has_cursor || has_grok { push_agent_unique(mut global_agents, .Grok) }
+    if has_augment { push_agent_unique(mut global_agents, .Augment) }
+    if has_opencode { push_agent_unique(mut global_agents, .OpenCode) }
+
+    // AGENTS.md is shared, so credit it to whichever of its readers are installed.
+    let agents_md_readers: Vec<cp.core.AgentKind> = []
+    let reader_names: Vec<str> = []
+    for kind in global_agents {
+        if kind != .ClaudeCode {
+            agents_md_readers.push(kind)
+            reader_names.push(kind.label())
+        }
+    }
+    let agents_md_label = if reader_names.is_empty() { "Shared" } else { std.text.join(reader_names, ", ") }
+
+    let global_setup: Vec<cp.core.AgentSetupFile> = []
+    let global_mcps: Vec<cp.core.McpServerInfo> = []
+
+    let claude_json_path = cp.core.join_path(home, ".claude.json")
+    let claude_proj_mcps = Map.new<str, Vec<cp.core.McpServerInfo>>()
+    if check_setup_file(claude_json_path, "~/.claude.json", "Claude Code", mut global_setup) {
+        let _ = check_setup_file(claude_json_path, "~/.claude.json", "Claude Code", mut claude_card.setup_files)
+        if read_text_safe(claude_json_path) is .Some(raw) {
+            let ms = parse_mcp_json(raw, "Claude Code", "Global")
+            for i in 0u64..ms.len() {
+                push_mcp_unique(mut global_mcps, ms[i].clone())
+                push_mcp_unique(mut claude_card.mcp_servers, ms[i].clone())
+            }
+            claude_proj_mcps = parse_claude_project_mcps(raw)
+        }
+    }
+
+    let claude_settings_path = cp.core.join_path(claude_dir, "settings.json")
+    if check_setup_file(claude_settings_path, "~/.claude/settings.json", "Claude Code", mut global_setup) {
+        let _ = check_setup_file(claude_settings_path, "~/.claude/settings.json", "Claude Code", mut claude_card.setup_files)
+        if read_text_safe(claude_settings_path) is .Some(raw) {
+            let ms = parse_mcp_json(raw, "Claude Code", "Global")
+            for i in 0u64..ms.len() {
+                push_mcp_unique(mut global_mcps, ms[i].clone())
+                push_mcp_unique(mut claude_card.mcp_servers, ms[i].clone())
+            }
+        }
+    }
+    let claude_md_path = cp.core.join_path(claude_dir, "CLAUDE.md")
+    if check_setup_file(claude_md_path, "~/.claude/CLAUDE.md", "Claude Code", mut global_setup) {
+        let _ = check_setup_file(claude_md_path, "~/.claude/CLAUDE.md", "Claude Code", mut claude_card.setup_files)
+    }
+
+    let codex_toml_path = cp.core.join_path(codex_dir, "config.toml")
+    if check_setup_file(codex_toml_path, "~/.codex/config.toml", "Codex", mut global_setup) {
+        let _ = check_setup_file(codex_toml_path, "~/.codex/config.toml", "Codex", mut codex_card.setup_files)
+        if read_text_safe(codex_toml_path) is .Some(raw) {
+            let ms = parse_mcp_toml(raw, "Codex", "Global")
+            for i in 0u64..ms.len() {
+                push_mcp_unique(mut global_mcps, ms[i].clone())
+                push_mcp_unique(mut codex_card.mcp_servers, ms[i].clone())
+            }
+        }
+    }
+    let codex_agents_md = cp.core.join_path(codex_dir, "AGENTS.md")
+    if check_setup_file(codex_agents_md, "~/.codex/AGENTS.md", "Codex", mut global_setup) {
+        let _ = check_setup_file(codex_agents_md, "~/.codex/AGENTS.md", "Codex", mut codex_card.setup_files)
+    }
+
+    if has_claude { agent_cards.push(claude_card) }
+    if has_codex { agent_cards.push(codex_card) }
+
+    // Sort installed agent cards: most recently active first, then highest 30d usage.
+    agent_cards.sort_by(|a: AiAgentCard, b: AiAgentCard| -> std.Ordering {
+        let a_active = a.tokens_30d > 0u64 || a.sessions_30d > 0u64
+        let b_active = b.tokens_30d > 0u64 || b.sessions_30d > 0u64
+        if a_active && !b_active { .Less }
+        else if !a_active && b_active { .Greater }
+        else if a.last_active_ns > b.last_active_ns { .Less }
+        else if a.last_active_ns < b.last_active_ns { .Greater }
+        else if a.tokens_30d > b.tokens_30d { .Less }
+        else if a.tokens_30d < b.tokens_30d { .Greater }
+        else { .Equal }
+    })
+
+    let _ = check_mcp_file(cp.core.join_path(grok_dir, "config.toml"), "~/.grok/config.toml", "Grok Build", "Global", mut global_setup, mut global_mcps)
+    let _ = check_mcp_file(cp.core.join_path(cursor_dir, "mcp.json"), "~/.cursor/mcp.json", "Grok Build", "Global", mut global_setup, mut global_mcps)
+    let _ = check_setup_file(cp.core.join_path(grok_dir, "AGENTS.md"), "~/.grok/AGENTS.md", "Grok Build", mut global_setup)
+    let _ = check_rules_dir(cp.core.join_path(grok_dir, "rules"), "~/.grok/rules", "Grok Build", mut global_setup)
+
+    let _ = check_mcp_file(cp.core.join_path(augment_dir, "settings.json"), "~/.augment/settings.json", "Augment", "Global", mut global_setup, mut global_mcps)
+    let _ = check_rules_dir(cp.core.join_path(augment_dir, "rules"), "~/.augment/rules", "Augment", mut global_setup)
+
+    for fi in 0u64..opencode_global_files.len() {
+        global_setup.push(opencode_global_files[fi].clone())
+    }
+    for mi in 0u64..opencode_global_mcps.len() {
+        push_mcp_unique(mut global_mcps, opencode_global_mcps[mi].clone())
+    }
+
+    let projects: Vec<cp.core.AgentProject> = []
+    projects.push(cp.core.AgentProject {
+        name: "Your Mac",
+        path: home.clone(),
+        branch: "",
+        port: .None,
+        agents: global_agents,
+        setup_files: global_setup,
+        mcp_servers: global_mcps,
+        tokens: total_tokens,
+        is_global: true,
+    })
+
+    // 4. Discover candidate project directories from workspaces, favorites, server CWDs, and recent agent history
+    let candidate_paths = collect_ai_candidate_paths(
+        home,
+        workspaces,
+        favorites,
+        servers,
+        pid_cwds,
+        mut hints,
+        mut project_agents,
+    )
+
+    // Match each localhost server to the best non-temporary project path
+    attribute_localhost_servers(mut servers, pid_cwds, candidate_paths, home)
+
+    // Sort servers so workspace/project-backed local servers come before system background listeners
+    servers.sort_by(|a: cp.core.LocalhostServer, b: cp.core.LocalhostServer| -> std.Ordering {
+        let a_has = !a.project_name.is_empty()
+        let b_has = !b.project_name.is_empty()
+        if a_has && !b_has { .Less }
+        else if !a_has && b_has { .Greater }
+        else if a.port < b.port { .Less }
+        else if a.port > b.port { .Greater }
+        else { .Equal }
+    })
+
+    // Build active project cards (bounded to 40 real projects; suppress empty zero-activity directories)
+    let project_activity: Vec<AiProjectActivity> = []
+    for pi in 0u64..candidate_paths.len() {
+        if projects.len() >= 41u64 {
+            break
+        }
+        let ppath = candidate_paths[pi]
+        let pname = cp.core.path_basename(ppath)
+        let setup_files: Vec<cp.core.AgentSetupFile> = []
+        let mcp_servers: Vec<cp.core.McpServerInfo> = []
+        let agents: Vec<cp.core.AgentKind> = project_agents.lookup(ppath) ?? []
+
+        if check_setup_file(cp.core.join_path(ppath, "CLAUDE.md"), "CLAUDE.md", "Claude Code", mut setup_files) {
+            push_agent_unique(mut agents, .ClaudeCode)
+        }
+        if check_setup_file(cp.core.join_path(ppath, ".claude/CLAUDE.md"), ".claude/CLAUDE.md", "Claude Code", mut setup_files) {
+            push_agent_unique(mut agents, .ClaudeCode)
+        }
+        if check_setup_file(cp.core.join_path(ppath, "AGENTS.md"), "AGENTS.md", agents_md_label, mut setup_files) {
+            for kind in agents_md_readers {
+                push_agent_unique(mut agents, kind)
+            }
+        }
+        if check_setup_file(cp.core.join_path(ppath, ".cursorrules"), ".cursorrules", "Grok Build", mut setup_files) {
+            push_agent_unique(mut agents, .Grok)
+        }
+        for rules in [".cursor/rules", ".grok/rules"] {
+            if check_rules_dir(cp.core.join_path(ppath, rules), rules, "Grok Build", mut setup_files) {
+                push_agent_unique(mut agents, .Grok)
+            }
+        }
+        for config in [".cursor/mcp.json", ".grok/config.toml"] {
+            if check_mcp_file(cp.core.join_path(ppath, config), config, "Grok Build", "Project", mut setup_files, mut mcp_servers) {
+                push_agent_unique(mut agents, .Grok)
+            }
+        }
+        if check_setup_file(cp.core.join_path(ppath, ".augment-guidelines"), ".augment-guidelines", "Augment", mut setup_files) {
+            push_agent_unique(mut agents, .Augment)
+        }
+        if check_rules_dir(cp.core.join_path(ppath, ".augment/rules"), ".augment/rules", "Augment", mut setup_files) {
+            push_agent_unique(mut agents, .Augment)
+        }
+        for config in [".augment/settings.json", ".augment/settings.local.json"] {
+            if check_mcp_file(cp.core.join_path(ppath, config), config, "Augment", "Project", mut setup_files, mut mcp_servers) {
+                push_agent_unique(mut agents, .Augment)
+            }
+        }
+        for config in ["opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"] {
+            if check_opencode_config_file(cp.core.join_path(ppath, config), config, "Project", mut setup_files, mut mcp_servers) {
+                push_agent_unique(mut agents, .OpenCode)
+            }
+        }
+        for sub in ["agents", "agent", "commands", "command", "skills"] {
+            let rel = ".opencode/${sub}"
+            if check_opencode_subdir_rec(cp.core.join_path(ppath, rel), rel, 0u64, 2u64, mut setup_files) {
+                push_agent_unique(mut agents, .OpenCode)
+            }
+        }
+        let proj_mcp_path = cp.core.join_path(ppath, ".mcp.json")
+        if check_setup_file(proj_mcp_path, ".mcp.json", "MCP", mut setup_files) {
+            if read_text_safe(proj_mcp_path) is .Some(raw) {
+                let ms = parse_mcp_json(raw, "MCP", "Project")
+                for mi in 0u64..ms.len() {
+                    push_mcp_unique(mut mcp_servers, ms[mi].clone())
+                }
+            }
+        }
+        if claude_proj_mcps.lookup(ppath) is .Some(cms) {
+            for mi in 0u64..cms.len() {
+                push_mcp_unique(mut mcp_servers, cms[mi].clone())
+            }
+            push_agent_unique(mut agents, .ClaudeCode)
+        }
+
+        let port: Option<u16> = .None
+        for si in 0u64..servers.len() {
+            if servers[si].project_path == ppath {
+                port = .Some(servers[si].port)
+                break
+            }
+        }
+        let p_tokens = project_tokens.lookup(ppath) ?? 0u64
+        let p_sessions = proj_sessions.lookup(ppath) ?? 0u64
+        let p_msgs = proj_messages.lookup(ppath) ?? 0u64
+        let p_last = proj_last_ns.lookup(ppath) ?? 0i64
+
+        // Suppress empty zero-activity directories (0 setup files, 0 MCP servers, 0 tokens, 0 recent sessions, no port).
+        let has_real_activity = !setup_files.is_empty()
+            || !mcp_servers.is_empty()
+            || p_tokens > 0u64
+            || p_sessions > 0u64
+            || port.is_some()
+        if !has_real_activity {
+            continue
+        }
+        let branch = read_git_branch(ppath)
+
+        projects.push(cp.core.AgentProject {
+            name: pname,
+            path: ppath.clone(),
+            branch,
+            port,
+            agents,
+            setup_files,
+            mcp_servers,
+            tokens: p_tokens,
+            is_global: false,
+        })
+        project_activity.push(AiProjectActivity {
+            path: ppath.clone(),
+            sessions_30d: p_sessions,
+            messages_30d: p_msgs,
+            last_active_ns: p_last,
+        })
+    }
+
+    let snapshot = cp.core.AiAgentsSnapshot {
+        period,
+        total_tokens,
+        estimated_cost_usd,
+        days,
+        claude_tokens,
+        codex_tokens,
+        other_tokens,
+        servers,
+        projects,
+    }
+    AiDashboard {
+        snapshot,
+        agent_cards,
+        project_activity,
+    }
+}
+
+/// Scans local AI coding agent usage, live localhost dev servers, and global + project agent setups.
+pub fn scan_ai_agents(
+    home: str,
+    workspaces: Vec<cp.core.WorkspaceDef>,
+    favorites: Vec<str>,
+    period: cp.core.UsagePeriod,
+    now_ns: i64,
+) -> cp.core.AiAgentsSnapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    scan_ai_dashboard(home, workspaces, favorites, period, now_ns).snapshot
+}
+
+/// Safely sends SIGTERM to a running localhost server PID.
+pub fn stop_localhost_server(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 {
+        return false
+    }
+    run_cmd_safe("kill", ["-TERM", "${pid}"], 3_000_000_000u64).is_some()
+}

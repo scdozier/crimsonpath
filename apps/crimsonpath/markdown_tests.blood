@@ -1,0 +1,494 @@
+namespace crimsonpath
+
+priv fn image_spans(block: MdBlock) -> Vec<MdSpan> {
+    match block {
+        .Images { items } => items.clone(),
+        _ => [],
+    }
+}
+
+test "readme html and badges become pictures, links and hidden comments" {
+    let src = "<div align=\"center\">\n  <picture>\n    <source media=\"(prefers-color-scheme: dark)\" srcset=\"https://x.test/dark.png\">\n    <source media=\"(prefers-color-scheme: light)\" srcset=\"https://x.test/day.png\">\n    <img src=\"https://x.test/light.png\" alt=\"Logo\" width=\"200\">\n  </picture>\n</div>\n\n[![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://python.org)\n[![Docs](https://img.shields.io/badge/Docs-a.io%2Fm-purple.svg)](https://a.io/)\n\n<!--\nhidden words\n-->\n> **[site.dev](https://site.dev)** and [ref][r].\n\n- [ ] ship\n\n[r]: https://ref.test/\n"
+    let doc = parse_markdown_doc(src)
+    assert doc.blocks.len() == 4u64
+    assert doc.centered.len() == doc.blocks.len()
+
+    let logo = image_spans(doc.blocks[0])
+    assert logo.len() == 1u64 && doc.centered[0]
+    assert logo[0].width == 200u64 && logo[0].dark_src == "https://x.test/dark.png"
+    assert md_image_source(logo[0], false) == "https://x.test/day.png"
+
+    let badges = image_spans(doc.blocks[1])
+    assert badges.len() == 2u64 && !doc.centered[1]
+    assert badges[0].target == "https://python.org"
+    let docs = md_shields_badge(badges[1].src) ?? MdBadge {}
+    assert docs.label == "Docs" && docs.message == "a.io/m" && docs.color == 0x800080u32
+
+    let quoted = false
+    let ticked_line = 0u64
+    for block in doc.blocks {
+        match block {
+            .Quote { spans } => {
+                for sp in spans {
+                    assert !sp.text.contains("hidden") && !sp.text.contains("](")
+                    if sp.text == "site.dev" { quoted = sp.bold && sp.target == "https://site.dev" }
+                }
+                assert plain_spans_text(spans).contains("ref")
+            }
+            .TaskItem { line_idx, .. } => { ticked_line = line_idx }
+            _ => (),
+        }
+    }
+    assert quoted
+    // The HTML rewrite keeps one output line per source line, so ticking still edits this one.
+    assert ticked_line == 16u64
+}
+
+test "a bold summary keeps one set of bold markers" {
+    let spans = match parse_markdown_doc("<details>\n<summary><b>Codex</b> (beta)</summary>\n</details>\n").blocks[0] {
+        .Paragraph { spans } => spans.clone(),
+        _ => [],
+    }
+    assert plain_spans_text(spans) == "Codex (beta)" && spans[0].bold
+}
+
+test "badge and path helpers" {
+    let b = md_shields_badge("https://img.shields.io/badge/License-Apache%202.0-green.svg") ?? MdBadge {}
+    assert b.label == "License" && b.message == "Apache 2.0" && b.color == 0x97ca00u32
+    assert md_shields_badge("https://x.test/a.png").is_none()
+    assert md_resolve_target("/a/b/README.md", "docs/x%20y.gif?raw=true") == "/a/b/docs/x y.gif"
+    assert md_resolve_target("/a/b/README.md", "//x.test/a.png") == "https://x.test/a.png"
+}
+
+test "markdown preview lays out rich blocks in every view mode" {
+    provide { std.sys.Host } {
+        let s = make_test_state(false)
+        s.md_open_path = .Some("/tmp/README.md")
+        s.md_title = "README.md"
+        s.md_text = "<p align=\"center\"><img src=\"missing.png\" alt=\"Demo\" width=\"900\"></p>\n\n[![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://python.org)\n\nSome **bold**, `code` and a [link](other.md) that wraps across a line because this sentence is long enough to need a second one in a narrow pane. https://example.com/a/very/long/address/that/cannot/break/anywhere/at/all/because/it/has/no/spaces/in/it\n\n| A | B |\n| --- | --- |\n| `x` | **y** |\n\n> [!TIP]\n> Run `memoir` ~~now~~ <br> then ==again==.\n"
+        s.active_tab = .MarkdownDoc
+        let pictures = md_doc_image_sources(parse_markdown_doc(s.md_text), "/tmp/README.md", false)
+        // Only the local picture needs loading; the badge is drawn natively.
+        assert pictures.len() == 1u64 && pictures[0] == "/tmp/missing.png"
+        step_and_audit(s)
+        s.md_mode = .Split
+        step_and_audit(s)
+        s.win_w = 980.0
+        step_and_audit(s)
+    }
+}
+
+test "document links open the web and markdown, and never launch other files" {
+    provide { std.sys.Host } {
+        let s = make_test_state(false)
+        let cmds = ui.Cmds.new<AppMsg>()
+        let script = "/tmp/crimsonpath-link-test.command"
+        let _ = try std.sys.Fs.write(script, std.bytes.of_str("echo no"))
+        s.md_open_path = .Some("/tmp/README.md")
+
+        update(mut s, .MdOpenLink("https://example.com"), mut cmds)
+        assert (s.pending_open_external ?? "") == "https://example.com"
+        s.pending_open_external = .None
+
+        update(mut s, .MdOpenLink("crimsonpath-link-test.command"), mut cmds)
+        assert (s.pending_reveal_path ?? "") == script
+        assert s.pending_open_external.is_none()
+        s.pending_reveal_path = .None
+
+        update(mut s, .MdOpenLink("file:///System/Applications/Calculator.app"), mut cmds)
+        assert s.pending_open_external.is_none() && s.pending_reveal_path.is_none()
+    }
+}
+
+priv fn editor_test_dir(tag: str) -> str needs { std.sys.Fs } {
+    let dir = "qa/artifacts/data/cp2test-editor-${tag}"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+test "w2 editor: unsaved edits guard protects open, new, tab switch/close, window close, and quit" {
+    provide { std.sys.Host } {
+        let dir = editor_test_dir("unsaved")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let f1 = cp.core.join_path(dir, "cp2test-one.md")
+        let f2 = cp.core.join_path(dir, "cp2test-two.md")
+        std.sys.write_text(f1, "# One\nhello")?
+        std.sys.write_text(f2, "# Two\nworld")?
+
+        let s = open_app_state("", dir, 1_700_000_000_000_000_000i64, true)
+        s.editor.drafts_dir_override = cp.core.join_path(dir, "cp2test-drafts")
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Open f1 and edit so md_dirty == true
+        update(mut s, .OpenMarkdownFile(f1.clone()), mut cmds)
+        assert s.active_tab == .MarkdownDoc
+        assert !s.md_dirty
+        update(mut s, .MdInsert("!"), mut cmds)
+        assert s.md_dirty
+        assert s.md_text.starts_with("!")
+
+        // 1. Opening f2 while dirty prompts instead of silently dropping edits
+        update(mut s, .OpenMarkdownFile(f2.clone()), mut cmds)
+        assert s.editor.prompt != .None
+        assert s.md_open_path == .Some(f1.clone())
+
+        // Cancel preserves unsaved edits on f1
+        update(mut s, .Editor(.UnsavedCancel), mut cmds)
+        assert s.editor.prompt == .None
+        assert s.md_open_path == .Some(f1.clone())
+        assert s.md_dirty
+
+        // 2. RequestNewDraft while dirty prompts; Save persists f1 then creates draft
+        update(mut s, .Editor(.RequestNewDraft), mut cmds)
+        assert s.editor.prompt != .None
+        update(mut s, .Editor(.UnsavedSave), mut cmds)
+        assert s.editor.prompt == .None
+        assert s.editor.is_draft
+        let saved_f1 = std.sys.Fs.read_text(f1)?
+        assert saved_f1 == "!# One\nhello"
+
+        // Cleanly discard draft, re-open f1, dirty it again, test Don't Save -> opens f2
+        update(mut s, .Editor(.RequestDiscardDraft), mut cmds)
+        update(mut s, .OpenMarkdownFile(f1.clone()), mut cmds)
+        update(mut s, .MdInsert("DROPPED"), mut cmds)
+        assert s.md_dirty
+        update(mut s, .OpenMarkdownFile(f2.clone()), mut cmds)
+        assert s.editor.prompt != .None
+        update(mut s, .Editor(.UnsavedDontSave), mut cmds)
+        assert s.md_open_path == .Some(f2.clone())
+        assert !s.md_dirty
+        assert std.sys.Fs.read_text(f1)? == "!# One\nhello"
+
+        // 3. Tab switch and tab close guards
+        update(mut s, .Tab(.NewTab), mut cmds)
+        assert active_window_tab_count(s) == 2u64
+        update(mut s, .OpenMarkdownFile(f2.clone()), mut cmds)
+        update(mut s, .MdInsert("TABEDIT"), mut cmds)
+        assert s.md_dirty
+        let active_before = active_tab_uid(s)
+        update(mut s, .Tab(.NextTab), mut cmds)
+        assert s.editor.prompt != .None
+        assert active_tab_uid(s) == active_before
+        update(mut s, .Editor(.UnsavedCancel), mut cmds)
+        assert active_tab_uid(s) == active_before
+
+        // CloseActiveTab while dirty prompts; Cancel keeps tab open
+        update(mut s, .Tab(.CloseActiveTab), mut cmds)
+        assert s.editor.prompt != .None
+        assert active_window_tab_count(s) == 2u64
+        update(mut s, .Editor(.UnsavedCancel), mut cmds)
+        assert active_window_tab_count(s) == 2u64
+
+        // 4. Window close and Quit guards
+        update(mut s, .Tab(.WindowCloseRequested(s.win_mgr.active_win)), mut cmds)
+        assert s.editor.prompt != .None
+        assert !s.quit_requested
+        update(mut s, .Editor(.UnsavedCancel), mut cmds)
+
+        update(mut s, .Quit, mut cmds)
+        assert s.editor.prompt != .None
+        assert !s.quit_requested
+        update(mut s, .Editor(.UnsavedDontSave), mut cmds)
+        assert s.quit_requested
+    }
+}
+
+test "w2 editor: disk mtime/size conflict guard prevents clobbering external edits" {
+    provide { std.sys.Host } {
+        let dir = editor_test_dir("conflict")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let fp = cp.core.join_path(dir, "cp2test-conflict.md")
+        std.sys.write_text(fp, "v1 initial")?
+
+        let s = open_app_state("", dir, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenMarkdownFile(fp.clone()), mut cmds)
+        assert s.editor.has_loaded_stat
+        assert s.editor.loaded_size == 10u64
+
+        // Edit in-memory
+        update(mut s, .MdInsert("EDITOR:"), mut cmds)
+        assert s.md_dirty
+
+        // Simulate external program modifying the file on disk (different size & mtime)
+        std.sys.write_text(fp, "external edit from another app — must not be clobbered")?
+
+        // Attempting Save must trigger DiskConflict prompt instead of overwriting!
+        update(mut s, .MdSave, mut cmds)
+        assert match s.editor.prompt { .DiskConflict { .. } => true, _ => false }
+        assert std.sys.Fs.read_text(fp)? == "external edit from another app — must not be clobbered"
+
+        // Cancel preserves both disk bytes AND user's in-memory edits
+        update(mut s, .Editor(.ConflictCancel), mut cmds)
+        assert s.editor.prompt == .None
+        assert s.md_dirty
+        assert s.md_text == "EDITOR:v1 initial"
+        assert std.sys.Fs.read_text(fp)? == "external edit from another app — must not be clobbered"
+
+        // Reload from Disk adopts external edits and clears dirty
+        update(mut s, .MdSave, mut cmds)
+        assert match s.editor.prompt { .DiskConflict { .. } => true, _ => false }
+        update(mut s, .Editor(.ConflictReload), mut cmds)
+        assert !s.md_dirty
+        assert s.md_text == "external edit from another app — must not be clobbered"
+
+        // Conflict again -> Overwrite explicitly writes editor text and updates stat
+        update(mut s, .MdInsert("FINAL "), mut cmds)
+        std.sys.write_text(fp, "yet another external write")?
+        update(mut s, .MdSave, mut cmds)
+        assert match s.editor.prompt { .DiskConflict { .. } => true, _ => false }
+        update(mut s, .Editor(.ConflictOverwrite), mut cmds)
+        assert !s.md_dirty
+        assert std.sys.Fs.read_text(fp)? == "FINAL external edit from another app — must not be clobbered"
+    }
+}
+
+test "w2 editor: non-UTF-8 and binary files open read-only and never corrupt original bytes" {
+    provide { std.sys.Host } {
+        let dir = editor_test_dir("nonutf8")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let latin1 = cp.core.join_path(dir, "cp2test-latin1.txt")
+        let orig_bytes: Vec<u8> = [0x43u8, 0x61u8, 0x66u8, 0xE9u8, 0x20u8, 0xFFu8, 0xFEu8, 0x0Au8]
+        std.sys.Fs.write(latin1, orig_bytes.clone())?
+
+        let binf = cp.core.join_path(dir, "cp2test-bin.dat")
+        let bin_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x00u8, 0x01u8, 0x02u8, 0x03u8]
+        std.sys.Fs.write(binf, bin_bytes.clone())?
+
+        let s = open_app_state("", dir, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Open non-UTF-8 Latin-1 file
+        update(mut s, .OpenMarkdownFile(latin1.clone()), mut cmds)
+        assert s.editor.encoding_lossy
+        assert s.editor.read_only
+        assert !s.md_dirty
+
+        // Editing and Save are blocked; original bytes remain identical
+        update(mut s, .MdInsert("CORRUPT"), mut cmds)
+        update(mut s, .MdSave, mut cmds)
+        assert !s.md_dirty
+        assert std.sys.Fs.read(latin1)? == orig_bytes
+
+        // Save Copy as UTF-8 refuses to overwrite original path
+        update(mut s, .Editor(.SaveCopyUtf8To(latin1.clone())), mut cmds)
+        assert std.sys.Fs.read(latin1)? == orig_bytes
+
+        // Save Copy as UTF-8 to a new path succeeds while keeping original untouched
+        let utf8_copy = cp.core.join_path(dir, "cp2test-latin1-utf8.txt")
+        update(mut s, .Editor(.SaveCopyUtf8To(utf8_copy.clone())), mut cmds)
+        assert std.sys.Fs.read(latin1)? == orig_bytes
+        assert std.sys.Fs.exists(utf8_copy)?
+        assert s.md_open_path == .Some(utf8_copy)
+        assert !s.editor.read_only
+
+        // Open binary file with NUL bytes
+        update(mut s, .OpenMarkdownFile(binf.clone()), mut cmds)
+        assert s.editor.encoding_lossy
+        assert s.editor.read_only
+        update(mut s, .MdSave, mut cmds)
+        assert std.sys.Fs.read(binf)? == bin_bytes
+    }
+}
+
+test "w2 editor: syntax highlighting, folder tree, drafts persistence, and open-with support" {
+    provide { std.sys.Host } {
+        let dir = editor_test_dir("features")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let sub = cp.core.join_path(dir, "cp2test-sub")
+        std.sys.Fs.make_dir_all(sub)?
+        let py_file = cp.core.join_path(dir, "cp2test-demo.py")
+        let blood_file = cp.core.join_path(sub, "cp2test-nested.blood")
+        std.sys.write_text(py_file, "# comment\ndef greet(name):\n    return \"hi \" + str(42)\n")?
+        std.sys.write_text(blood_file, "pub fn add(a: u64, b: u64) -> u64 {\n    a + b\n}\n")?
+
+        // Open With eligibility
+        assert openwith_offers_builtin_editor([py_file.clone()])
+        assert openwith_offers_builtin_editor([blood_file.clone()])
+        assert openwith_offers_builtin_editor(["/tmp/cp2test-readme.md"])
+        assert !openwith_offers_builtin_editor(["/tmp/cp2test-photo.png"])
+
+        // Syntax highlighting via pkg/syntax
+        let py_spans = editor_highlight_single_line("py", "def greet(x): return 42")
+        let has_kw = false
+        let has_num = false
+        for sp in py_spans {
+            if sp.tone == .Keyword { has_kw = true }
+            if sp.tone == .Number { has_num = true }
+        }
+        assert has_kw && has_num
+
+        let s = open_app_state("", dir, 1_700_000_000_000_000_000i64, true)
+        let drafts_dir = cp.core.join_path(dir, "cp2test-drafts")
+        s.editor.drafts_dir_override = drafts_dir.clone()
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Empty state renders cleanly when clicking Editor under Tools with no open file
+        update(mut s, .SelectTab(.MarkdownDoc), mut cmds)
+        assert s.md_open_path.is_none()
+        step_and_audit(s)
+
+        // Open Python file -> code Edit mode + syntax lang
+        update(mut s, .OpenMarkdownFile(py_file.clone()), mut cmds)
+        assert !s.editor.is_markdown
+        assert s.md_mode == .Edit
+        assert s.editor.syntax_lang == "py"
+
+        // Toggle folder tree, expand subfolder, open nested .blood file
+        update(mut s, .Editor(.ToggleTree), mut cmds)
+        assert s.editor.tree_open
+        assert !s.editor.tree_rows.is_empty()
+        update(mut s, .Editor(.TreeToggleDir(sub.clone())), mut cmds)
+        let found_nested = false
+        for row in s.editor.tree_rows {
+            if row.path == blood_file { found_nested = true }
+        }
+        assert found_nested
+        step_and_audit(s)
+
+        update(mut s, .Editor(.TreeOpenFile(blood_file.clone())), mut cmds)
+        assert s.md_open_path == .Some(blood_file.clone())
+        assert s.editor.syntax_lang == "blood"
+
+        // Draft persistence: create draft -> edit -> auto-saved on disk -> Save As -> draft removed
+        update(mut s, .Editor(.RequestNewDraft), mut cmds)
+        assert s.editor.is_draft
+        let dp = (s.editor.draft_path ?? "").clone()
+        assert !dp.is_empty() && std.sys.Fs.exists(dp)?
+        update(mut s, .MdInsert("draft body line 1"), mut cmds)
+        assert std.sys.Fs.read_text(dp)? == "draft body line 1"
+
+        let saved_dest = cp.core.join_path(dir, "cp2test-saved-draft.txt")
+        update(mut s, .Editor(.SaveAsTo(saved_dest.clone())), mut cmds)
+        assert !s.editor.is_draft
+        assert !s.md_dirty
+        assert std.sys.Fs.read_text(saved_dest)? == "draft body line 1"
+        assert !std.sys.Fs.exists(dp)?
+
+        // Create second draft and discard cleanly
+        update(mut s, .Editor(.RequestNewDraft), mut cmds)
+        let dp2 = (s.editor.draft_path ?? "").clone()
+        update(mut s, .MdInsert("throwaway"), mut cmds)
+        assert std.sys.Fs.exists(dp2)?
+        update(mut s, .Editor(.RequestDiscardDraft), mut cmds)
+        assert !s.editor.is_draft
+        assert !std.sys.Fs.exists(dp2)?
+    }
+}
+
+test "w2 editor: byte-capped delta undo stays under budget and restores edits accurately" {
+    provide { std.sys.Host } {
+        let dir = editor_test_dir("undo")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let fp = cp.core.join_path(dir, "cp2test-undo.txt")
+        std.sys.write_text(fp, "base")?
+
+        let s = open_app_state("", dir, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenMarkdownFile(fp.clone()), mut cmds)
+        s.editor.undo_max_bytes = 1024u64
+
+        // Insert 30 chunks (exceeding 1024 bytes when deleting/re-inserting) and verify strict byte cap
+        let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        for _i in 0u64..30u64 {
+            update(mut s, .MdInsert(chunk.clone()), mut cmds)
+            assert s.editor.undo_bytes <= s.editor.undo_max_bytes
+            assert s.md_history.is_empty()
+        }
+        let len_after_30 = s.md_text.len()
+        assert len_after_30 == 4u64 + 30u64 * chunk.len()
+
+        // Undo 3 times and verify exact restoration
+        update(mut s, .MdUndo, mut cmds)
+        update(mut s, .MdUndo, mut cmds)
+        update(mut s, .MdUndo, mut cmds)
+        assert s.md_text.len() == len_after_30 - 3u64 * chunk.len()
+        assert s.editor.undo_bytes <= s.editor.undo_max_bytes
+    }
+}
+
+test "w2 editor: line virtualization renders only visible lines and responds to real Wheel input" {
+    provide { std.sys.Host } {
+        let dir = editor_test_dir("virtual")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let big = cp.core.join_path(dir, "cp2test-large.py")
+        let buf = std.bytes.Bytes.with_capacity(200000u64)
+        for i in 0u64..4000u64 {
+            buf.push_str("def fn_${i}(x):\n    return x + ${i}\n")
+        }
+        std.sys.Fs.write(big, std.bytes.Bytes.into_vec(move buf))?
+
+        let s = open_app_state("", dir, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenMarkdownFile(big.clone()), mut cmds)
+        assert editor_line_count(s) == 8001u64
+
+        let (at0, max_s) = editor_visible_line_window(s)
+        assert at0.first == 0u64
+        assert at0.end < 80u64
+        assert max_s > 100000.0
+
+        // Render through real ui.Session and dispatch a real ui.Input.Wheel event over source_scroll
+        let sess = ui.Session.open<AppMsg>(1024u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+
+        let ws_id = ui.Id.root()
+            .child("cp_root")
+            .child("shell_row")
+            .child("content_col")
+            .child("body_row")
+            .child("main_panel_${active_tab_uid(s)}")
+            .child("markdown_workspace")
+            .child("md_body")
+            .child("md_editor")
+            .child("source_scroll")
+        let .Some(sr) = sess.scene.rect_of(ws_id) else {
+            assert false
+            return
+        }
+        // Verify offscreen line 5000 was NOT built into the scene tree
+        assert sess.scene.rect_of(ws_id.child("line_0")).is_some()
+        assert sess.scene.rect_of(ws_id.child("line_5000")).is_none()
+
+        // Send a real wheel event over the editor viewport
+        let wheel_ev = ui.Input.Wheel {
+            x: sr.x + sr.w * 0.5,
+            y: sr.y + sr.h * 0.5,
+            dy: 2100.0,
+            precise: true,
+        }
+        sess.scene.input_with(
+            mut s,
+            wheel_ev,
+            draw_app,
+            { mut st, move msg, move inner_cmds =>
+                match move msg {
+                    .Editor(.Scroll(dy)) => editor_scroll_by(mut st, dy)
+                    _ => ()
+                }
+                inner_cmds
+            },
+        )
+        assert s.editor.scroll_y > 1000.0
+        let (at1, _) = editor_visible_line_window(s)
+        assert at1.first > 50u64
+        assert (at1.end - at1.first) < 80u64
+
+        // Re-render after wheel scroll: line_0 is now offscreen, visible lines around line 100 exist
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        assert sess.scene.rect_of(ws_id.child("line_0")).is_none()
+        assert sess.scene.rect_of(ws_id.child("line_100")).is_some()
+    }
+}

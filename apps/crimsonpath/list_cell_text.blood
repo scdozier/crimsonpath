@@ -1,0 +1,89 @@
+namespace crimsonpath
+
+pub struct ListCellText {
+    pub text: str
+    pub tooltip: str = ""
+}
+
+/// Pick whole date strings by measured width, never an abbreviated time.
+pub fn list_date_to_width<M>(
+    ts_ns: i64, now_ns: i64, tz: cp.core.LocalTimeZone, width: f32,
+    mut ctx: M, measure: |mut M, move str| -> f32,
+) -> ListCellText {
+    if ts_ns <= 0i64 {
+        return ListCellText { text: if measure(mut ctx, "--") <= width { "--" } else { "" } }
+    }
+    let full = cp.core.format_finder_date_ns_in_tz(ts_ns, now_ns, tz)
+    if measure(mut ctx, full.clone()) <= width {
+        return ListCellText { text: full }
+    }
+    let absolute = cp.core.format_finder_date_ns_in_tz(ts_ns, 0i64, tz)
+    let day = if full.starts_with("Today ") {
+        "Today"
+    } else if full.starts_with("Yesterday ") {
+        "Yesterday"
+    } else {
+        cp.core.format_date_ns_in_tz(ts_ns, tz)
+    }
+    if measure(mut ctx, day.clone()) <= width {
+        return ListCellText { text: day, tooltip: absolute }
+    }
+    let date = std.time.at_offset(std.time.Timestamp { ns: ts_ns }, tz.offset_at(ts_ns)).date
+    let year = date.year % 100i32
+    let yy = if year < 10i32 { "0${year}" } else { "${year}" }
+    let month = std.time.month_short(date.month)
+    let short = "${date.month.to_u64()}/${date.day.to_u64()}/${yy}"
+    let month_day = "${month} ${date.day.to_u64()}"
+    let text = if measure(mut ctx, short.clone()) <= width { short }
+        else if measure(mut ctx, month_day.clone()) <= width { month_day }
+        else if measure(mut ctx, "--") <= width { "--" }
+        else { "" }
+    ListCellText { text, tooltip: absolute }
+}
+
+/// Keep both ends of a filename and its complete final extension when it fits.
+/// A leading dot alone is not an extension. All slice offsets are scalar boundaries.
+pub fn middle_truncate_to_width<M>(name: str, width: f32, mut ctx: M, measure: |mut M, move str| -> f32) -> str {
+    if measure(mut ctx, name.clone()) <= width {
+        return name.clone()
+    }
+    if measure(mut ctx, "…") > width {
+        return ""
+    }
+    let offsets: Vec<u64> = []
+    let ext_start = name.len()
+    for i in 0u64..name.len() {
+        if name.is_char_boundary(i) {
+            if i > 0u64 && i + 1u64 < name.len() && name.byte(i) == '.' { ext_start = i }
+            offsets.push(i)
+        }
+    }
+    offsets.push(name.len())
+    let stem = offsets.len() - 1u64
+    for i in 0u64..stem {
+        if offsets[i] == ext_start {
+            stem = i
+            break
+        }
+    }
+    if measure(mut ctx, "…${name[ext_start..]}") > width {
+        return "…"
+    }
+    let best_prefix = 0u64
+    let best_suffix = ext_start
+    let low: u64 = 1u64
+    let high = if stem > 0u64 { stem - 1u64 } else { 0u64 }
+    while low <= high {
+        let kept = low + (high - low) / 2u64
+        let prefix = offsets[(kept + 1u64) / 2u64]
+        let suffix = offsets[stem - kept / 2u64]
+        if measure(mut ctx, "${name[..prefix]}…${name[suffix..]}") <= width {
+            best_prefix = prefix
+            best_suffix = suffix
+            low = kept + 1u64
+        } else {
+            high = kept - 1u64
+        }
+    }
+    "${name[..best_prefix]}…${name[best_suffix..]}"
+}

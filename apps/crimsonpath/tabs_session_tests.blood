@@ -1,0 +1,549 @@
+namespace crimsonpath
+
+priv fn tabs_ext_test_on(mut s: AppState, move msg: AppMsg, move c: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    update(mut s, move msg, mut c)
+    c
+}
+
+priv fn step_tabs_ext_audit(s: AppState) {
+    let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    assert shell.quads > 0u64
+    assert shell.runs > 0u64
+    let violations = run_layout_audit(s)
+    assert violations.is_empty()
+}
+
+test "session restore preserves multi-window tabs pane layouts view mode sort pin rename and color" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("cp-sess-rt-") else { assert false; return }
+        defer { tmp.close_quiet() }
+        let base = tmp.path()
+        let prof = cp.core.join_path(base, "prof")
+        let dir_a = cp.core.join_path(base, "Alpha")
+        let dir_b = cp.core.join_path(base, "Beta")
+        let dir_c = cp.core.join_path(base, "Gamma")
+        let dir_d = cp.core.join_path(base, "Delta")
+        let _ = try std.sys.Fs.make_dir_all(prof)
+        let _ = try std.sys.Fs.make_dir_all(dir_a)
+        let _ = try std.sys.Fs.make_dir_all(dir_b)
+        let _ = try std.sys.Fs.make_dir_all(dir_c)
+        let _ = try std.sys.Fs.make_dir_all(dir_d)
+        let _ = try std.sys.write_text(cp.core.join_path(dir_a, "one.txt"), "1")
+        let _ = try std.sys.write_text(cp.core.join_path(dir_c, "three.txt"), "3")
+        let db = cp.core.join_path(prof, "crimsonpath.db")
+
+        let s = open_app_state(db.clone(), base.clone(), 1_766_900_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Window 1, Tab 1: pinned, renamed, Blue, SideBySide with distinct folders/views/sorts, active pane 1
+        update(mut s, .OpenFolderInActivePane(dir_a.clone()), mut cmds)
+        update(mut s, .SetLayoutKind(.SideBySide), mut cmds)
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+        update(mut s, .SetPaneSort { pane: 0u64, key: .Size }, mut cmds)
+        update(mut s, .FocusPane(1u64), mut cmds)
+        update(mut s, .OpenFolderInActivePane(dir_b.clone()), mut cmds)
+        update(mut s, .SetPaneViewMode { pane: 1u64, mode: .Grid }, mut cmds)
+        update(mut s, .SetPaneSort { pane: 1u64, key: .DateModified }, mut cmds)
+        update(mut s, .TogglePaneSortAsc(1u64), mut cmds)
+        let w1_t1 = active_tab_uid(s)
+        update(mut s, .TabExt(.PinTab(w1_t1)), mut cmds)
+        update(mut s, .TabExt(.OpenRenameTab(w1_t1)), mut cmds)
+        update(mut s, .TabExt(.SetRenameTabInput("Design Docs")), mut cmds)
+        update(mut s, .TabExt(.ConfirmRenameTab), mut cmds)
+        update(mut s, .TabExt(.SetTabColor { tab_id: w1_t1, color: "Blue" }), mut cmds)
+
+        // Window 1, Tab 2 (active tab of Window 1): ThreeColumns, active pane 2, Green
+        update(mut s, .Tab(.OpenPathInNewTab(dir_c.clone())), mut cmds)
+        let w1_t2 = active_tab_uid(s)
+        update(mut s, .TabExt(.SetTabColor { tab_id: w1_t2, color: "Green" }), mut cmds)
+        update(mut s, .SetLayoutKind(.ThreeColumns), mut cmds)
+        update(mut s, .FocusPane(1u64), mut cmds)
+        update(mut s, .OpenFolderInActivePane(dir_a.clone()), mut cmds)
+        update(mut s, .FocusPane(2u64), mut cmds)
+        update(mut s, .OpenFolderInActivePane(dir_d.clone()), mut cmds)
+
+        // Window 2 (active window): FourPanes, pinned + renamed + Orange, active pane 3
+        update(mut s, .Tab(.NewWindowAt(dir_d.clone())), mut cmds)
+        let w2_t1 = active_tab_uid(s)
+        update(mut s, .TabExt(.PinTab(w2_t1)), mut cmds)
+        update(mut s, .TabExt(.OpenRenameTab(w2_t1)), mut cmds)
+        update(mut s, .TabExt(.SetRenameTabInput("Builds")), mut cmds)
+        update(mut s, .TabExt(.ConfirmRenameTab), mut cmds)
+        update(mut s, .TabExt(.SetTabColor { tab_id: w2_t1, color: "Orange" }), mut cmds)
+        update(mut s, .SetLayoutKind(.FourPanes), mut cmds)
+        update(mut s, .FocusPane(3u64), mut cmds)
+        update(mut s, .OpenFolderInActivePane(dir_b.clone()), mut cmds)
+
+        let sess_path = session_file_path(db)
+        assert std.sys.Fs.exists(sess_path)?
+
+        // Relaunch with same profile (no --root) -> full session restored!
+        let r = open_app_state(db.clone(), base.clone(), 1_766_900_000_000_000_000i64, true)
+        assert r.win_mgr.windows.len() == 2u64
+        // Active window is Window 2
+        assert r.layout_kind == .FourPanes
+        assert r.active_pane_idx == 3u64
+        assert r.panes[0u64].path == dir_d
+        assert r.panes[3u64].path == dir_b
+        let .Some(r_w2i) = find_window_idx(r, r.win_mgr.active_win) else { assert false; return }
+        assert r.win_mgr.windows[r_w2i].tabs[0u64].pinned
+        assert r.win_mgr.windows[r_w2i].tabs[0u64].custom_title == "Builds"
+        assert r.win_mgr.windows[r_w2i].tabs[0u64].color == "Orange"
+
+        // Focus Window 1 and verify both tabs + inactive tab hydration
+        update(mut r, .Tab(.FocusWindow(.Main)), mut cmds)
+        assert active_window_tab_count(r) == 2u64
+        // Active tab of Window 1 is Tab 2 (index 1, ThreeColumns, active pane 2 = dir_d)
+        assert r.win_mgr.windows[0u64].active_tab_idx == 1u64
+        assert r.layout_kind == .ThreeColumns
+        assert r.active_pane_idx == 2u64
+        assert r.panes[0u64].path == dir_c
+        assert r.panes[1u64].path == dir_a
+        assert r.panes[2u64].path == dir_d
+        assert r.win_mgr.windows[0u64].tabs[1u64].color == "Green"
+
+        // Switch to Tab 1 (index 0, pinned, renamed, Blue, SideBySide)
+        update(mut r, .Tab(.SelectTabIndex(0u64)), mut cmds)
+        assert r.win_mgr.windows[0u64].tabs[0u64].pinned
+        assert r.win_mgr.windows[0u64].tabs[0u64].custom_title == "Design Docs"
+        assert r.win_mgr.windows[0u64].tabs[0u64].color == "Blue"
+        assert r.layout_kind == .SideBySide
+        assert r.active_pane_idx == 1u64
+        assert r.panes[0u64].path == dir_a
+        assert r.panes[0u64].view_mode == .List
+        assert r.panes[0u64].sort_key == .Size
+        assert !r.panes[0u64].sort_asc
+        assert !r.panes[0u64].entries.is_empty()
+        assert r.panes[1u64].path == dir_b
+        assert r.panes[1u64].view_mode == .Grid
+        assert r.panes[1u64].sort_key == .DateModified
+        assert r.panes[1u64].sort_asc
+    }
+}
+
+test "closing last window saves session missing folder falls back to nearest parent and --root wins" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("cp-sess-fb-") else { assert false; return }
+        defer { tmp.close_quiet() }
+        let base = tmp.path()
+        let prof = cp.core.join_path(base, "prof")
+        let keep = cp.core.join_path(base, "Keep")
+        let sub = cp.core.join_path(keep, "Sub")
+        let gone = cp.core.join_path(sub, "Gone")
+        let override_dir = cp.core.join_path(base, "Override")
+        let _ = try std.sys.Fs.make_dir_all(prof)
+        let _ = try std.sys.Fs.make_dir_all(gone)
+        let _ = try std.sys.Fs.make_dir_all(override_dir)
+        let db = cp.core.join_path(prof, "crimsonpath.db")
+
+        let s = open_app_state(db.clone(), base.clone(), 1_766_900_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenFolderInActivePane(gone.clone()), mut cmds)
+        let t1 = active_tab_uid(s)
+        update(mut s, .TabExt(.PinTab(t1)), mut cmds)
+        update(mut s, .Tab(.OpenPathInNewTab(keep.clone())), mut cmds)
+
+        // Closing the last window captures the session before removing the window
+        update(mut s, .Tab(.CloseActiveWindow), mut cmds)
+        assert s.quit_requested
+
+        // Delete Gone and Sub before relaunch
+        let _ = try std.sys.Fs.remove(gone)
+        let _ = try std.sys.Fs.remove(sub)
+
+        // Relaunch: Tab 1 falls back to nearest existing parent (Keep) without error
+        let r = open_app_state(db.clone(), base.clone(), 1_766_900_000_000_000_000i64, true)
+        assert active_window_tab_count(r) == 2u64
+        assert r.status_toast.is_empty()
+        update(mut r, .Tab(.SelectTabIndex(0u64)), mut cmds)
+        assert r.win_mgr.windows[0u64].tabs[0u64].pinned
+        assert active_pane_path(r) == keep
+        assert r.status_toast.is_empty()
+
+        // --root still wins over the saved session
+        let r_root = open_app_state_with_root(db.clone(), base.clone(), 1_766_900_000_000_000_000i64, true, .Some(override_dir.clone()))
+        assert r_root.active_tab == .Folder
+        assert active_pane_path(r_root) == override_dir
+    }
+}
+
+test "damaged session file never blocks startup" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("cp-sess-bad-") else { assert false; return }
+        defer { tmp.close_quiet() }
+        let base = tmp.path()
+        let prof = cp.core.join_path(base, "prof")
+        let _ = try std.sys.Fs.make_dir_all(prof)
+        let db = cp.core.join_path(prof, "crimsonpath.db")
+        let sess = session_file_path(db)
+
+        // Garbage JSON
+        let _ = try std.sys.write_text(sess.clone(), "{corrupt!! not json")
+        let s1 = open_app_state(db.clone(), base.clone(), 1_766_900_000_000_000_000i64, true)
+        assert s1.win_mgr.windows.len() == 1u64
+        assert !s1.panes.is_empty()
+
+        // Invalid UTF-8 bytes
+        let bad_utf8: Vec<u8> = [0xffu8, 0xfeu8, 0x80u8, 0x00u8]
+        let _ = try std.sys.Fs.write(sess.clone(), bad_utf8)
+        let s2 = open_app_state(db.clone(), base.clone(), 1_766_900_000_000_000_000i64, true)
+        assert s2.win_mgr.windows.len() == 1u64
+        assert !s2.panes.is_empty()
+
+        // Empty windows array
+        let _ = try std.sys.write_text(sess.clone(), "{\"version\":1,\"always_show_tab_bar\":false,\"active_win_idx\":0,\"windows\":[]}")
+        let s3 = open_app_state(db.clone(), base.clone(), 1_766_900_000_000_000_000i64, true)
+        assert s3.win_mgr.windows.len() == 1u64
+        assert !s3.panes.is_empty()
+
+        // Out-of-bounds indices clamp cleanly
+        let oob = "{\"version\":1,\"always_show_tab_bar\":true,\"active_win_idx\":99,\"windows\":[{\"win_w\":100.0,\"win_h\":100.0,\"sidebar_w\":10.0,\"active_tab_idx\":99,\"tabs\":[{\"active_tab_kind\":\"workspace:9999\",\"layout_kind\":\"SideBySide\",\"active_pane_idx\":99,\"splitter_ratio\":9.0,\"inspector_open\":true,\"pinned\":true,\"custom_title\":\"Ok\",\"color\":\"UnknownColor\",\"panes\":[{\"path\":\"/nonexistent/zz/yy\",\"view_mode\":\"List\",\"sort_key\":\"Name\",\"sort_asc\":true}]}]}]}"
+        let _ = try std.sys.write_text(sess.clone(), oob)
+        let s4 = open_app_state(db.clone(), base.clone(), 1_766_900_000_000_000_000i64, true)
+        assert s4.win_mgr.windows.len() == 1u64
+        assert s4.layout_kind == .SideBySide
+        assert s4.panes.len() == 2u64
+        assert s4.active_pane_idx < 2u64
+        assert s4.active_tab == .Folder
+        assert s4.win_mgr.windows[0u64].tabs[0u64].color.is_empty()
+    }
+}
+
+test "pinned tabs stay left require explicit unpin to close and rename/color render cleanly in light and dark mode" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("cp-pin-rc-") else { assert false; return }
+        defer { tmp.close_quiet() }
+        let base = tmp.path()
+        let d1 = cp.core.join_path(base, "First")
+        let d2 = cp.core.join_path(base, "Second")
+        let d3 = cp.core.join_path(base, "Third")
+        let _ = try std.sys.Fs.make_dir_all(d1)
+        let _ = try std.sys.Fs.make_dir_all(d2)
+        let _ = try std.sys.Fs.make_dir_all(d3)
+
+        let s = open_app_state("", base, 1_766_900_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenFolderInActivePane(d1.clone()), mut cmds)
+        let _t1 = active_tab_uid(s)
+        update(mut s, .Tab(.OpenPathInNewTab(d2.clone())), mut cmds)
+        let t2 = active_tab_uid(s)
+        update(mut s, .Tab(.OpenPathInNewTab(d3.clone())), mut cmds)
+        let t3 = active_tab_uid(s)
+
+        // Pin t3 (currently at index 2) -> moves to index 0!
+        update(mut s, .TabExt(.PinTab(t3)), mut cmds)
+        assert s.win_mgr.windows[0u64].tabs[0u64].id == t3
+        assert s.win_mgr.windows[0u64].tabs[0u64].pinned
+        assert active_tab_uid(s) == t3
+
+        // Opening a new tab while on pinned t3 inserts AFTER pinned tabs (index 1, not breaking pinned block)
+        update(mut s, .Tab(.NewTab), mut cmds)
+        assert s.win_mgr.windows[0u64].tabs[0u64].id == t3
+        assert s.win_mgr.windows[0u64].tabs[0u64].pinned
+        let t4 = active_tab_uid(s)
+        assert s.win_mgr.windows[0u64].tabs[1u64].id == t4
+
+        // Reordering unpinned tab t4 to index 0 is clamped to index 1 (never ahead of pinned t3)
+        update(mut s, .Tab(.ReorderTab { from_idx: 1u64, to_idx: 0u64 }), mut cmds)
+        assert s.win_mgr.windows[0u64].tabs[0u64].id == t3
+        assert s.win_mgr.windows[0u64].tabs[1u64].id == t4
+
+        // CloseActiveTab (Cmd+W) on pinned tab t3 refuses to close it!
+        update(mut s, .Tab(.SelectTabById(t3)), mut cmds)
+        let count_before = active_window_tab_count(s)
+        update(mut s, .Tab(.CloseActiveTab), mut cmds)
+        assert active_window_tab_count(s) == count_before
+        assert active_tab_uid(s) == t3
+        assert s.status_toast.contains("Unpin")
+
+        // CloseOtherTabs(t2) skips pinned t3!
+        update(mut s, .Tab(.CloseOtherTabs(t2)), mut cmds)
+        assert active_window_tab_count(s) == 2u64
+        assert s.win_mgr.windows[0u64].tabs[0u64].id == t3
+        assert s.win_mgr.windows[0u64].tabs[1u64].id == t2
+
+        // Rename & colour t3, audit rendering in Light & Dark modes (tab bar, context menu, rename modal, show all tabs)
+        update(mut s, .TabExt(.OpenRenameTab(t3)), mut cmds)
+        assert s.tab_ext.rename_open
+        step_tabs_ext_audit(s)
+        update(mut s, .TabExt(.SetRenameTabInput("Pinned Work")), mut cmds)
+        update(mut s, .TabExt(.ConfirmRenameTab), mut cmds)
+        assert !s.tab_ext.rename_open
+        update(mut s, .TabExt(.SetTabColor { tab_id: t3, color: "Purple" }), mut cmds)
+        assert window_shell_title(s, .Main).contains("Pinned Work") || s.win_mgr.windows[0u64].tabs[0u64].custom_title == "Pinned Work"
+
+        update(mut s, .Tab(.OpenTabContextMenu { tab_id: t3, x: 320.0, y: 76.0 }), mut cmds)
+        step_tabs_ext_audit(s)
+        update(mut s, .ToggleTheme, mut cmds)
+        step_tabs_ext_audit(s)
+        update(mut s, .Tab(.CloseTabContextMenu), mut cmds)
+        update(mut s, .Tab(.ToggleShowAllTabs), mut cmds)
+        step_tabs_ext_audit(s)
+        update(mut s, .Tab(.CloseShowAllTabs), mut cmds)
+
+        // Reset custom title restores folder title
+        update(mut s, .TabExt(.ResetTabTitle(t3)), mut cmds)
+        assert s.win_mgr.windows[0u64].tabs[0u64].custom_title.is_empty()
+
+        // Explicitly unpin t3 -> now CloseActiveTab closes it!
+        update(mut s, .Tab(.SelectTabById(t3)), mut cmds)
+        update(mut s, .TabExt(.UnpinTab(t3)), mut cmds)
+        assert !s.win_mgr.windows[0u64].tabs[0u64].pinned
+        update(mut s, .Tab(.CloseActiveTab), mut cmds)
+        assert active_window_tab_count(s) == 1u64
+        assert active_tab_uid(s) == t2
+    }
+}
+
+test "swap panes pane layout shortcuts and control-1..9 workspace shortcuts via real key dispatch" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("cp-keys-") else { assert false; return }
+        defer { tmp.close_quiet() }
+        let base = tmp.path()
+        let d1 = cp.core.join_path(base, "LeftDir")
+        let d2 = cp.core.join_path(base, "RightDir")
+        let _ = try std.sys.Fs.make_dir_all(d1)
+        let _ = try std.sys.Fs.make_dir_all(d2)
+        let prof = cp.core.join_path(base, "prof")
+        let _ = try std.sys.Fs.make_dir_all(prof)
+        let db = cp.core.join_path(prof, "crimsonpath.db")
+
+        let s = open_app_state(db.clone(), base.clone(), 1_766_900_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        // Ensure at least 2 workspaces exist for Ctrl+1 / Ctrl+2 testing
+        update(mut s, .OpenNewWorkspaceModal, mut cmds)
+        update(mut s, .SetWsModalName("Alpha WS"), mut cmds)
+        update(mut s, .ConfirmNewWorkspace, mut cmds)
+        update(mut s, .OpenNewWorkspaceModal, mut cmds)
+        update(mut s, .SetWsModalName("Beta WS"), mut cmds)
+        update(mut s, .ConfirmNewWorkspace, mut cmds)
+        assert s.workspaces.len() >= 2u64
+        let ws1_id = s.workspaces[0u64].id
+        let ws2_id = s.workspaces[1u64].id
+
+        update(mut s, .SelectTab(.Folder), mut cmds)
+        update(mut s, .OpenFolderInActivePane(d1.clone()), mut cmds)
+
+        let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+
+        let cmd_opt = ui.Mods { cmd: true, opt: true }
+        let ctrl = ui.Mods { ctrl: true }
+
+        // Test all 6 pane layout shortcuts (Cmd+Opt+1..6)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: '2' }, mods: cmd_opt }, draw_app, tabs_ext_test_on)
+        assert s.layout_kind == .SideBySide
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: '3' }, mods: cmd_opt }, draw_app, tabs_ext_test_on)
+        assert s.layout_kind == .Stacked
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: '4' }, mods: cmd_opt }, draw_app, tabs_ext_test_on)
+        assert s.layout_kind == .ThreeColumns
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: '5' }, mods: cmd_opt }, draw_app, tabs_ext_test_on)
+        assert s.layout_kind == .OneBigTwoSmall
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: '6' }, mods: cmd_opt }, draw_app, tabs_ext_test_on)
+        assert s.layout_kind == .FourPanes
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: '1' }, mods: cmd_opt }, draw_app, tabs_ext_test_on)
+        assert s.layout_kind == .OnePane
+
+        // Swap Panes in OnePane is a safe no-op with helpful toast
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 'x' }, mods: cmd_opt }, draw_app, tabs_ext_test_on)
+        assert s.layout_kind == .OnePane
+
+        // Switch to SideBySide, set distinct paths/view modes, and press Cmd+Opt+X to swap panes!
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: '2' }, mods: cmd_opt }, draw_app, tabs_ext_test_on)
+        update(mut s, .FocusPane(0u64), mut cmds)
+        update(mut s, .OpenFolderInActivePane(d1.clone()), mut cmds)
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+        update(mut s, .FocusPane(1u64), mut cmds)
+        update(mut s, .OpenFolderInActivePane(d2.clone()), mut cmds)
+        update(mut s, .SetPaneViewMode { pane: 1u64, mode: .Grid }, mut cmds)
+        update(mut s, .FocusPane(0u64), mut cmds)
+
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 'x' }, mods: cmd_opt }, draw_app, tabs_ext_test_on)
+        assert s.panes[0u64].path == d2
+        assert s.panes[0u64].view_mode == .Grid
+        assert s.panes[1u64].path == d1
+        assert s.panes[1u64].view_mode == .List
+
+        // Swap again restores original order
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 'x' }, mods: cmd_opt }, draw_app, tabs_ext_test_on)
+        assert s.panes[0u64].path == d1
+        assert s.panes[1u64].path == d2
+
+        // Audit redesigned More menu & Pane Layout cascading submenu (with Swap Panes & saved layout) in Light & Dark modes
+        s.saved_layouts.push(cp.core.SavedLayout {
+            id: 99u64,
+            name: "Two Panes",
+            summary: "LeftDir + RightDir",
+            arrangement: .SideBySide,
+            pane_paths: [d1.clone(), d2.clone()],
+        })
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        update(mut s, .SetLayoutSubmenu(2u8), mut cmds)
+        assert s.layout_submenu == 2u8
+        step_tabs_ext_audit(s)
+        update(mut s, .ToggleTheme, mut cmds)
+        step_tabs_ext_audit(s)
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        assert !s.layout_popover_open
+        assert s.layout_submenu == 0u8
+
+        // Per-window layout_submenu isolation across swap_window_chrome_fields
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        update(mut s, .SetLayoutSubmenu(2u8), mut cmds)
+        update(mut s, .Tab(.NewWindowAt(d2.clone())), mut cmds)
+        assert !s.layout_popover_open
+        assert s.layout_submenu == 0u8
+        update(mut s, .Tab(.FocusWindow(.Main)), mut cmds)
+        assert s.layout_popover_open
+        assert s.layout_submenu == 2u8
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        assert s.layout_submenu == 0u8
+        let extra_win = s.win_mgr.windows[1u64].id
+        update(mut s, .Tab(.FocusWindow(extra_win)), mut cmds)
+        update(mut s, .Tab(.CloseActiveWindow), mut cmds)
+        update(mut s, .Tab(.FocusWindow(.Main)), mut cmds)
+
+        // Control+1 and Control+2 open 1st and 2nd workspace; Control+9 bounds-checks cleanly
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: '1' }, mods: ctrl }, draw_app, tabs_ext_test_on)
+        assert s.active_tab == .Workspace(ws1_id)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: '2' }, mods: ctrl }, draw_app, tabs_ext_test_on)
+        assert s.active_tab == .Workspace(ws2_id)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: '9' }, mods: ctrl }, draw_app, tabs_ext_test_on)
+        assert s.active_tab == .Workspace(ws2_id)
+
+        // Pinned tab cannot be closed by Cmd+W until explicitly unpinned
+        update(mut s, .SelectTab(.Folder), mut cmds)
+        update(mut s, .Tab(.NewTab), mut cmds)
+        let pinned_id = active_tab_uid(s)
+        update(mut s, .TabExt(.PinTab(pinned_id)), mut cmds)
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 'w' }, mods: ui.Mods { cmd: true } }, draw_app, tabs_ext_test_on)
+        assert active_window_tab_count(s) == 2u64
+        assert active_tab_uid(s) == pinned_id
+        update(mut s, .TabExt(.UnpinTab(pinned_id)), mut cmds)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 'w' }, mods: ui.Mods { cmd: true } }, draw_app, tabs_ext_test_on)
+        assert active_window_tab_count(s) == 1u64
+    }
+}
+
+test "per-window Storage Overview independence across windows, session round-trip, and legacy JSON compatibility" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("cp-dl-space-win-") else { assert false; return }
+        defer { tmp.close_quiet() }
+        let base = tmp.path()
+        let prof = cp.core.join_path(base, "prof")
+        let dl = cp.core.join_path(base, "Downloads")
+        let other = cp.core.join_path(base, "Other")
+        let _ = try std.sys.Fs.make_dir_all(prof)
+        let _ = try std.sys.Fs.make_dir_all(dl)
+        let _ = try std.sys.Fs.make_dir_all(other)
+        let db = cp.core.join_path(prof, "crimsonpath.db")
+
+        // Verify ToggleDownloadsSpacePanel is classified as session-affecting
+        assert msg_affects_session(.Pages(.ToggleDownloadsSpacePanel))
+        assert !msg_affects_session(.Pages(.ToggleDownloadsFilterStrip))
+
+        let s = open_app_state(db, base, 1_766_900_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SetDownloadsDir(dl.clone()), mut cmds)
+        update(mut s, .OpenLocation(dl.clone()), mut cmds)
+        assert s.dl_space_panel_open
+        assert pages_show_downloads_space_panel(s)
+        assert s.inspector_open
+
+        // Close Storage Overview in Window 1 only (leaving inspector_open independent)
+        update(mut s, .Pages(.ToggleDownloadsSpacePanel), mut cmds)
+        assert !s.dl_space_panel_open
+        assert !pages_show_downloads_space_panel(s)
+        assert s.inspector_open
+
+        // Open Window 2 in Downloads -> new window MUST initialize dl_space_panel_open = true
+        update(mut s, .Tab(.NewWindowAt(dl.clone())), mut cmds)
+        assert s.win_mgr.windows.len() == 2u64
+        let win2_id = s.win_mgr.active_win
+        assert win2_id != .Main
+        assert s.dl_space_panel_open
+        assert pages_show_downloads_space_panel(s)
+
+        // Toggle inspector in Window 2 -> Storage Overview stays open
+        update(mut s, .ToggleInspector, mut cmds)
+        assert !s.inspector_open
+        assert s.dl_space_panel_open
+
+        // Switching back to Window 1 restores its closed Storage Overview & open inspector
+        update(mut s, .Tab(.FocusWindow(.Main)), mut cmds)
+        assert !s.dl_space_panel_open
+        assert !pages_show_downloads_space_panel(s)
+        assert s.inspector_open
+
+        // Detaching a tab from Window 1 into Window 3 initializes dl_space_panel_open = true on Window 3
+        update(mut s, .Tab(.OpenPathInNewTab(other.clone())), mut cmds)
+        update(mut s, .Tab(.MoveActiveTabToNewWindow), mut cmds)
+        assert s.win_mgr.windows.len() == 3u64
+        assert s.dl_space_panel_open
+        // Close Window 3, returning focus to Window 2 or Window 1 cleanly
+        update(mut s, .Tab(.CloseActiveWindow), mut cmds)
+        assert s.win_mgr.windows.len() == 2u64
+
+        // Ensure Window 1 is false and Window 2 is true, with Window 2 active, then relaunch
+        update(mut s, .Tab(.FocusWindow(.Main)), mut cmds)
+        assert !s.dl_space_panel_open
+        update(mut s, .Tab(.FocusWindow(win2_id)), mut cmds)
+        assert s.dl_space_panel_open
+
+        let r = open_app_state(db, base, 1_766_900_000_000_000_000i64, true)
+        assert r.win_mgr.windows.len() == 2u64
+        // Active restored window is Window 2 (dl_space_panel_open == true, inspector_open == false)
+        assert r.dl_space_panel_open
+        assert !r.inspector_open
+        assert pages_show_downloads_space_panel(r)
+
+        // Focus Window 1 -> restored with dl_space_panel_open == false, inspector_open == true
+        update(mut r, .Tab(.FocusWindow(.Main)), mut cmds)
+        assert !r.dl_space_panel_open
+        assert r.inspector_open
+        assert !pages_show_downloads_space_panel(r)
+
+        // Also test opposite polarity persistence (Window 1 true, Window 2 false active)
+        update(mut r, .Pages(.ToggleDownloadsSpacePanel), mut cmds)
+        assert r.dl_space_panel_open
+        let r_w2 = r.win_mgr.windows[1u64].id
+        update(mut r, .Tab(.FocusWindow(r_w2)), mut cmds)
+        update(mut r, .Pages(.ToggleDownloadsSpacePanel), mut cmds)
+        assert !r.dl_space_panel_open
+
+        let r2 = open_app_state(db, base, 1_766_900_000_000_000_000i64, true)
+        assert r2.win_mgr.windows.len() == 2u64
+        assert !r2.dl_space_panel_open
+        update(mut r2, .Tab(.FocusWindow(.Main)), mut cmds)
+        assert r2.dl_space_panel_open
+
+        // Legacy session.json missing dl_space_panel_open must decode cleanly and default to true
+        let legacy_json = "{\"version\":1,\"always_show_tab_bar\":false,\"active_win_idx\":0,\"windows\":[{\"win_w\":1280.0,\"win_h\":800.0,\"sidebar_w\":232.0,\"active_tab_idx\":0,\"tabs\":[{\"active_tab_kind\":\"folder\",\"layout_kind\":\"OnePane\",\"active_pane_idx\":0,\"splitter_ratio\":0.5,\"inspector_open\":false,\"pinned\":false,\"custom_title\":\"\",\"color\":\"\",\"panes\":[{\"path\":\"${dl}\",\"view_mode\":\"List\",\"sort_key\":\"Name\",\"sort_asc\":true}]}]}]}"
+        let decoded = std.json.decode<SavedSession>(legacy_json)?
+        assert decoded.windows.len() == 1u64
+        assert decoded.windows[0u64].dl_space_panel_open
+
+        let sess_path = session_file_path(db)
+        let _ = try std.sys.write_text(sess_path, legacy_json)
+        let r_legacy = open_app_state(db, base, 1_766_900_000_000_000_000i64, true)
+        assert r_legacy.win_mgr.windows.len() == 1u64
+        assert r_legacy.dl_space_panel_open
+        assert !r_legacy.inspector_open
+        assert pages_show_downloads_space_panel(r_legacy)
+    }
+}

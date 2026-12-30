@@ -1,0 +1,153 @@
+namespace cp.tools
+
+test "parse_docker_size_bytes handles SI, IEC, decimals, and ps virtual suffix" {
+    assert parse_docker_size_bytes("0B") == 0u64
+    assert parse_docker_size_bytes("412MB") == 412_000_000u64
+    assert parse_docker_size_bytes("412.5MB") == 412_500_000u64
+    assert parse_docker_size_bytes("5.2GB") == 5_200_000_000u64
+    assert parse_docker_size_bytes("3.2 GB") == 3_200_000_000u64
+    assert parse_docker_size_bytes("128KiB") == 131_072u64
+    assert parse_docker_size_bytes("24.5MB (virtual 436MB)") == 24_500_000u64
+}
+
+test "parse_docker_clean_report maps stopped containers to held images, excludes running, protects volumes, all unchecked" {
+    let ps_out = std.text.join([
+        "c10000000001\tfoo\tbar:tag\texited\tExited (0) 2 weeks ago\t10MB (virtual 422MB)",
+        "c20000000002\tshared-a\tshared/img:1\texited\tExited (0) 5 days ago\t2MB",
+        "c30000000003\tshared-b\tshared/img:1\tcreated\tCreated 4 days ago\t0B",
+        "c40000000004\tlive-web\tnginx:alpine\trunning\tUp 3 hours\t1MB",
+        "c50000000005\tstopped-web\tnginx:alpine\texited\tExited (0) 1 day ago\t3MB",
+    ], "\n")
+    let images_out = std.text.join([
+        "sha256:aaaa1111bbbb2222\tbar\ttag\t412MB\t3 weeks ago",
+        "sha256:cccc3333dddd4444\tshared/img\t1\t500MB\t2 weeks ago",
+        "sha256:eeee5555ffff6666\tnginx\talpine\t45MB\t1 month ago",
+        "sha256:7777888899990000\t<none>\t<none>\t180MB\t6 days ago",
+        "sha256:1234567890abcdef\told/unused\tv1\t320MB\t2 months ago",
+    ], "\n")
+    let builder_out = std.text.join([
+        "ID:             bc0011223344",
+        "Reclaimable:    true",
+        "Size:           250MB",
+        "Description:    RUN pip install -r reqs.txt",
+        "Last used:      9 days ago",
+        "Type:           regular",
+        "",
+        "ID:             bc_inuse_99",
+        "Reclaimable:    false",
+        "Size:           900MB",
+        "Description:    active layer",
+        "Last used:      1 minute ago",
+        "Type:           regular",
+    ], "\n")
+    let df_out = std.text.join([
+        "Images\t5\t3\t1.46GB\t500MB",
+        "Containers\t5\t1\t16MB\t15MB",
+        "Local Volumes\t8\t3\t3.2GB\t800MB (25%)",
+        "Build Cache\t2\t1\t1.15GB\t250MB",
+    ], "\n")
+
+    let rep = parse_docker_clean_report("OrbStack", "27.3.1", "~/.orbstack/run/docker.sock", ps_out, images_out, builder_out, df_out)
+    assert rep.status == .Ready
+    assert rep.provider == "OrbStack"
+
+    // Volumes are informational ONLY: 3.2 GB present in volumes summary, never in items.
+    assert rep.volumes.count == 8u64
+    assert rep.volumes.active_count == 3u64
+    assert rep.volumes.total_bytes == 3_200_000_000u64
+
+    // Every item must start unchecked (`selected: false`).
+    let found_foo = false
+    let found_shared = 0u64
+    let found_stopped_web = false
+    let found_dangling = false
+    let found_unused = false
+    let found_cache = false
+    for item in rep.items {
+        assert !item.selected
+        assert item.id != "c40000000004" // running container must never be listed
+        assert item.id != "bc_inuse_99"  // non-reclaimable cache must never be listed
+        if item.id == "c10000000001" {
+            found_foo = true
+            assert item.kind == .StoppedContainer
+            assert item.title.contains("container foo (stopped)")
+            assert item.title.contains("would free image bar:tag")
+            assert item.title.contains("412")
+            assert item.held_image_bytes == 412_000_000u64
+        }
+        if item.id == "c20000000002" || item.id == "c30000000003" {
+            found_shared += 1u64
+            assert item.held_image_shared == 2u64
+            assert item.title.contains("shared by 2 stopped containers")
+        }
+        if item.id == "c50000000005" {
+            found_stopped_web = true
+            assert item.held_image_bytes == 0u64
+            assert item.title.contains("in use by running container")
+        }
+        if item.id == "sha256:7777888899990000" {
+            found_dangling = true
+            assert item.kind == .DanglingImage
+        }
+        if item.id == "sha256:1234567890abcdef" {
+            found_unused = true
+            assert item.kind == .UnusedImage
+        }
+        if item.id == "bc0011223344" {
+            found_cache = true
+            assert item.kind == .BuildCache
+            assert item.size_bytes == 250_000_000u64
+        }
+    }
+    assert found_foo && found_shared == 2u64 && found_stopped_web && found_dangling && found_unused && found_cache
+
+    // Reclaimable total must NOT double-count shared/img:1 (500MB) and must NOT include volumes (3.2GB):
+    // writable (10 + 2 + 0 + 3 = 15MB) + held images (412 + 500 = 912MB) + unused/dangling (180 + 320 = 500MB) + cache (250MB) = 1677MB
+    assert rep.reclaimable_bytes == 1_677_000_000u64
+}
+
+test "parse_docker_builder_du supports compact table format and strips trailing star" {
+    let tbl = "ID                        RECLAIMABLE   SIZE      LAST ACCESSED\nabc123def456*             true          128MB     3 days ago\nxyz987654321              false         400MB     1 minute ago\n"
+    let items = parse_docker_builder_du(tbl)
+    assert items.len() == 1u64
+    assert items[0].id == "abc123def456"
+    assert items[0].size_bytes == 128_000_000u64
+    assert !items[0].selected
+}
+
+test "build_docker_delete_commands runs only ticked exact IDs without -f or blanket prune" {
+    let rep = docker_mock_orbstack_report()
+    // Initially nothing is ticked -> zero commands.
+    assert build_docker_delete_commands(rep.items).is_empty()
+
+    // Tick one container, one dangling image, and one build cache entry.
+    for i in 0u64..rep.items.len() {
+        let id = rep.items[i].id
+        if id == "a1b2c3d4e5f60001" || id == "sha256:555555555555eeeeeeee" || id == "cache7x8y9z0a1b2c" {
+            rep.items[i].selected = true
+        }
+    }
+    let cmds = build_docker_delete_commands(rep.items)
+    assert cmds.len() == 3u64
+
+    // Ordered: container rm -> image rmi -> builder prune --filter id=<exact>
+    assert cmds[0].argv == ["rm", "a1b2c3d4e5f60001"]
+    assert cmds[1].argv == ["rmi", "sha256:555555555555eeeeeeee"]
+    assert cmds[2].argv == ["builder", "prune", "--filter", "id=cache7x8y9z0a1b2c"]
+    assert cmds[2].stdin_data == "y\n"
+
+    for cmd in cmds {
+        assert validate_docker_delete_command(cmd)
+        for arg in cmd.argv {
+            assert arg != "-f" && arg != "--force" && arg != "system" && arg != "volume"
+        }
+    }
+
+    // Validator must reject --force, -f, system prune, image prune, volume rm, and flag-like IDs.
+    assert !validate_docker_delete_command(DockerDeleteCommand { kind: .StoppedContainer, id: "abc", argv: ["rm", "-f", "abc"] })
+    assert !validate_docker_delete_command(DockerDeleteCommand { kind: .UnusedImage, id: "abc", argv: ["rmi", "--force", "abc"] })
+    assert !validate_docker_delete_command(DockerDeleteCommand { kind: .UnusedImage, id: "abc", argv: ["system", "prune"] })
+    assert !validate_docker_delete_command(DockerDeleteCommand { kind: .UnusedImage, id: "abc", argv: ["image", "prune"] })
+    assert !validate_docker_delete_command(DockerDeleteCommand { kind: .BuildCache, id: "abc", argv: ["builder", "prune"] })
+    assert !validate_docker_delete_command(DockerDeleteCommand { kind: .StoppedContainer, id: "--force", argv: ["rm", "--force"] })
+}

@@ -1,0 +1,1601 @@
+namespace crimsonpath
+
+@derive(Eq, Show, std.Json)
+pub struct InspectNode {
+    pub id: str
+    pub kind: str
+    pub label: str
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub clipped: bool = false
+    pub group: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AuditViolation {
+    pub rule: str
+    pub node_id: str
+    pub other_id: str = ""
+    pub detail: str
+}
+
+priv fn make_node(
+    id: str,
+    kind: str,
+    label: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    win_w: f32,
+    win_h: f32,
+    group: str,
+) -> InspectNode {
+    let clipped = w <= 0.0 || h <= 0.0 || x < 0.0 || y < 0.0 || (x + w) > (win_w + 0.5) || (y + h) > (win_h + 0.5)
+    InspectNode {
+        id: id.clone(),
+        kind: kind.clone(),
+        label: label.clone(),
+        x,
+        y,
+        w,
+        h,
+        clipped,
+        group: group.clone(),
+    }
+}
+
+pub fn build_inspect_tree(s: AppState) -> Vec<InspectNode> {
+    let win_w = if s.win_w > 200.0 { s.win_w } else { 1360.0 }
+    let win_h = if s.win_h > 200.0 { s.win_h } else { 860.0 }
+    let sb_w = clamp_sidebar_w(s.sidebar_w)
+    let nodes: Vec<InspectNode> = []
+
+    let sy: f32 = 80.0
+    if sy + 56.0 <= win_h - 68.0 {
+        nodes.push(make_node("nav_recents", "nav_row", "Recents", 10.0, sy, sb_w - 20.0, 25.0, win_w, win_h, "sb_nav"))
+        nodes.push(make_node("nav_shared", "nav_row", "Shared", 10.0, sy + 26.0, sb_w - 20.0, 25.0, win_w, win_h, "sb_nav"))
+        sy += 56.0
+    }
+    if sy + 110.0 <= win_h - 68.0 {
+        nodes.push(make_node("nav_fav_0", "nav_row", "Favorites", 10.0, sy + 20.0, sb_w - 20.0, 25.0, win_w, win_h, "sb_nav"))
+        nodes.push(make_node("nav_icloud", "nav_row", "iCloud Drive", 10.0, sy + 50.0, sb_w - 20.0, 25.0, win_w, win_h, "sb_nav"))
+        nodes.push(make_node("nav_trash", "nav_row", "Trash", 10.0, sy + 76.0, sb_w - 20.0, 25.0, win_w, win_h, "sb_nav"))
+        sy += 108.0
+    }
+    for wi in 0u64..s.workspaces.len() {
+        if sy + 28.0 > win_h - 68.0 { break }
+        nodes.push(make_node("ws_${s.workspaces[wi].id}", "nav_row", s.workspaces[wi].name, 10.0, sy, sb_w - 20.0, 25.0, win_w, win_h, "sb_nav"))
+        sy += 26.0
+    }
+    if sy + 88.0 <= win_h - 68.0 {
+        nodes.push(make_node("nav_free_up_space", "nav_row", "Free Up Space", 10.0, sy, sb_w - 20.0, 25.0, win_w, win_h, "sb_nav"))
+        nodes.push(make_node("nav_installed", "nav_row", "Installed", 10.0, sy + 26.0, sb_w - 20.0, 25.0, win_w, win_h, "sb_nav"))
+        nodes.push(make_node("nav_ai_agents", "nav_row", "AI Agents", 10.0, sy + 52.0, sb_w - 20.0, 25.0, win_w, win_h, "sb_nav"))
+    }
+    nodes.push(make_node("sb_mac_footer", "button", s.mac_info.model_name, 10.0, win_h - 56.0, sb_w - 20.0, 44.0, win_w, win_h, "sb_footer"))
+
+    // Top unified toolbar right of sidebar
+    let cx = sb_w + SPLITTER_W
+    let cw = win_w - cx
+    nodes.push(make_node("tb_back", "button", "Back", cx + 14.0, 12.0, 28.0, 28.0, win_w, win_h, "toolbar"))
+    nodes.push(make_node("tb_fwd", "button", "Forward", cx + 46.0, 12.0, 28.0, 28.0, win_w, win_h, "toolbar"))
+    nodes.push(make_node("tb_title", "label", current_toolbar_title(s), cx + 84.0, 14.0, 170.0, 24.0, win_w, win_h, "toolbar"))
+    nodes.push(make_node("tb_inspector", "button", "Info", win_w - 38.0, 12.0, 28.0, 28.0, win_w, win_h, "toolbar"))
+    nodes.push(make_node("tb_search", "button", "Search", win_w - 138.0, 12.0, 94.0, 28.0, win_w, win_h, "toolbar"))
+    nodes.push(make_node("tb_theme", "button", if s.theme.dark { "Light" } else { "Dark" }, win_w - 172.0, 12.0, 28.0, 28.0, win_w, win_h, "toolbar"))
+    nodes.push(make_node("tb_layout", "button", cp.core.LayoutKind.label(s.layout_kind), win_w - 290.0, 12.0, 110.0, 28.0, win_w, win_h, "toolbar"))
+
+    // Main canvas summary
+    let tb_extra = if is_tab_bar_visible(s) { TAB_BAR_H } else { 0.0 }
+    if is_tab_bar_visible(s) {
+        nodes.push(make_node("tab_bar", "tab_bar", "Tabs", cx, TOOLBAR_HEIGHT, cw, TAB_BAR_H, win_w, win_h, "tab_bar"))
+    }
+    let body_y = TOOLBAR_HEIGHT + tb_extra + 12.0
+    let body_h = std.num.max(80.0, win_h - TOOLBAR_HEIGHT - tb_extra - STATUS_BAR_H - 24.0)
+    nodes.push(make_node("main_canvas", "canvas", current_toolbar_title(s), cx + 10.0, body_y, std.num.max(100.0, cw - 20.0), body_h, win_w, win_h, "canvas"))
+    nodes.push(make_node("status_bar", "status", s.status_toast, cx, win_h - STATUS_BAR_H, cw, STATUS_BAR_H, win_w, win_h, "status"))
+
+    nodes
+}
+
+priv fn rects_intersect(ax: f32, ay: f32, aw: f32, ah: f32, bx: f32, by: f32, bw: f32, bh: f32) -> bool {
+    ax < (bx + bw) && (ax + aw) > bx && ay < (by + bh) && (ay + ah) > by
+}
+
+pub fn run_layout_audit(s: AppState) -> Vec<AuditViolation> {
+    let nodes = build_inspect_tree(s)
+    let violations: Vec<AuditViolation> = []
+
+    for i in 0u64..nodes.len() {
+        let n = nodes[i]
+        if rects_intersect(n.x, n.y, n.w, n.h, 0.0, 0.0, TRAFFIC_LIGHT_SAFE_W, TRAFFIC_LIGHT_SAFE_H) {
+            violations.push(AuditViolation {
+                rule: "traffic_light_overlap",
+                node_id: n.id.clone(),
+                detail: "Node '${n.id}' (${n.x},${n.y} ${n.w}x${n.h}) overlaps macOS traffic-light safe zone (0,0 84x38)",
+            })
+        }
+        if n.clipped {
+            violations.push(AuditViolation {
+                rule: "clipped",
+                node_id: n.id.clone(),
+                detail: "Node '${n.id}' (${n.x},${n.y} ${n.w}x${n.h}) is clipped or non-positive",
+            })
+        }
+        if n.label.contains("FileCategory.") || n.label.contains("AppTab.") || n.label.contains("LayoutKind.") {
+            violations.push(AuditViolation {
+                rule: "debug_leak",
+                node_id: n.id.clone(),
+                detail: "Node '${n.id}' leaked enum debug text: '${n.label}'",
+            })
+        }
+        for j in (i + 1u64)..nodes.len() {
+            let m = nodes[j]
+            if !n.group.is_empty() && n.group == m.group {
+                if rects_intersect(n.x, n.y, n.w, n.h, m.x, m.y, m.w, m.h) {
+                    violations.push(AuditViolation {
+                        rule: "overlap",
+                        node_id: n.id.clone(),
+                        other_id: m.id.clone(),
+                        detail: "Sibling nodes '${n.id}' and '${m.id}' overlap in group '${n.group}'",
+                    })
+                }
+            }
+        }
+    }
+    violations
+}
+
+priv fn json_get_str(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn json_get_u64(obj: std.json.Value, key: str, fallback: u64) -> u64 {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64() ?? fallback
+        .None => fallback
+    }
+}
+
+priv fn json_get_bool(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool() ?? fallback
+        .None => fallback
+    }
+}
+
+priv fn active_tab_name(tab: AppTab) -> str {
+    match tab {
+        .Folder => "folder"
+        .Workspace(id) => "workspace:${id}"
+        .BookmarksAll => "bookmarks_all"
+        .BookmarksFavourites => "bookmarks_favourites"
+        .BookmarkCollection(i) => "bookmark_collection:${i}"
+        .FreeUpSpace => "free_up_space"
+        .Installed => "installed"
+        .AiAgents => "ai_agents"
+        .MarkdownDoc => "markdown"
+    }
+}
+
+pub fn format_state_json(s: AppState) -> str {
+    let w = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("app", "crimsonpath")
+    w.field_bool("dark_theme", s.theme.dark)
+    w.field_str("active_tab", active_tab_name(s.active_tab))
+    w.field_str("toolbar_title", current_toolbar_title(s))
+    w.field_str("layout", cp.core.LayoutKind.label(s.layout_kind))
+    w.field_u64("pane_count", cp.core.LayoutKind.pane_count(s.layout_kind))
+    w.field_u64("active_pane_idx", s.active_pane_idx)
+    w.field_str("active_path", active_pane_path(s))
+    if s.active_pane_idx < s.panes.len() {
+        let p = s.panes[s.active_pane_idx]
+        w.field_u64("entry_count", p.entries.len())
+        w.field_u64("selected_count", p.selected_paths.len())
+        w.field_str("selected", std.text.join(p.selected_paths.clone(), "\n"))
+        w.field_str("ctx_menu", if !s.ctx_menu_open { "" } else if s.ctx_menu_path is .Some(m) { m.clone() } else { "" })
+        w.field_bool("ctx_menu_sidebar", s.ctx_menu_open && s.ctx_menu_sidebar)
+        w.field_u64("ctx_hit_rects_count", s.ctx_hit_rects.len())
+        w.field_u64("workspace_count", s.workspaces.len())
+        w.field_str("view_mode", cp.core.ViewMode.label(p.view_mode))
+        w.field_str("sort_key", cp.core.SortKey.label(p.sort_key))
+        w.field_bool("sort_asc", p.sort_asc)
+        w.field_f32("scroll_y", p.scroll_y)
+        w.field_u64("expanded_count", p.expanded_dirs.len())
+        w.field_u64("dir_bytes_count", p.dir_bytes.len())
+        w.field_bool("has_git", p.git_info.is_some())
+    } else {
+        w.field_u64("entry_count", 0u64)
+        w.field_u64("selected_count", 0u64)
+    }
+    let vis_col_keys: Vec<str> = []
+    let vis_col_ws: Vec<str> = []
+    for vc in list_cols_visible(s) {
+        vis_col_keys.push(ListColId.to_key(vc))
+        vis_col_ws.push("${ListColId.to_key(vc)}=${list_cols_width(s, vc).to_i64()}")
+    }
+    w.field_str("list_columns", std.text.join(vis_col_keys, ","))
+    w.field_str("list_column_widths", std.text.join(vis_col_ws, ","))
+    w.field_u64("expand_disk_reads", s.list_cols.expand_disk_reads)
+    w.field_u64("collapse_disk_reads", s.list_cols.collapse_disk_reads)
+    w.field_u64("lazy_meta_batches", s.list_cols.lazy_meta_batches_started)
+    w.field_u64("lazy_meta_cached", s.list_cols.meta_cache.len())
+    w.field_bool("reduce_motion", s.list_cols.reduce_motion)
+    w.field_bool("peek_open", s.peek_open)
+    w.field_str("peek_path", s.peek_path)
+    w.field_u64("peek_pdf_pages", s.peek_pdf_pages)
+    w.field_u64("peek_archive_count", s.peek_archive_entries.len())
+    w.field_bool("search_open", s.search_open)
+    w.field_u64("search_hits", s.search_hits.len())
+    w.field_bool("search_gathering", s.search.gathering)
+    w.field_bool("search_used_fallback", s.search.used_fallback)
+    w.field_bool("search_truncated", s.search.truncated)
+    w.field_bool("search_unindexed", s.search.unindexed_location)
+    w.field_str("search_mode", search_mode_label(s.search.match_mode))
+    w.field_str("search_kind", search_kind_label(s.search.kind_filter))
+    w.field_str("search_date", search_date_label(s.search.date_filter))
+    w.field_str("search_size", search_size_label(s.search.size_filter))
+    w.field_str("search_scope", search_scope_label(s.search.scope_filter))
+    w.field_bool("tag_gathering", s.search.tag_gathering)
+    w.field_u64("search_cursor", s.search_cursor)
+    w.field_bool("tidy_open", s.tidy_open)
+    w.field_bool("md_open", s.md_open_path.is_some())
+    w.field_str("md_title", s.md_title)
+    w.field_bool("md_dirty", s.md_dirty)
+    w.field_u64("md_headings", s.md_headings.len())
+    w.field_bool("editor_is_markdown", s.editor.is_markdown)
+    w.field_str("editor_lang", s.editor.syntax_lang)
+    w.field_bool("editor_tree_open", s.editor.tree_open)
+    w.field_bool("editor_is_draft", s.editor.is_draft)
+    w.field_bool("editor_read_only", s.editor.read_only)
+    w.field_u64("editor_undo_bytes", s.editor.undo_bytes)
+    w.field_bool("editor_prompt_open", s.editor.prompt != .None)
+    w.field_u64("workspaces_count", s.workspaces.len())
+    w.field_u64("bookmarks_count", s.bookmarks.len())
+    w.field_u64("saved_layouts_count", s.saved_layouts.len())
+    w.field_bool("clean_scanned", s.clean_scanned)
+    w.field_u64("clean_candidates", s.clean_candidates.len())
+    w.field_bool("pkg_scanned", s.pkg_scanned)
+    w.field_u64("pkg_count", s.pkg_list.len())
+    w.field_bool("ai_scanned", s.ai_scanned)
+    w.field_u64("ai_tokens", s.ai_snapshot.total_tokens)
+    w.field_u64("ai_other_tokens", s.ai_snapshot.other_tokens)
+    w.field_u64("ai_agent_cards", s.ai_dashboard.agent_cards.len())
+    w.field_str("ai_detail_target", s.ai_detail_target)
+    w.field_str("ai_detail_kind", s.ai_detail_kind)
+    w.field_u64("ai_servers", s.ai_snapshot.servers.len())
+    w.field_u64("ai_projects", s.ai_snapshot.projects.len())
+    w.field_u64("undo_depth", s.undo_stack.len())
+    w.field_u64("redo_depth", s.redo_stack.len())
+    w.field_str("undo_action", top_undo_action_name(s))
+    w.field_str("redo_action", top_redo_action_name(s))
+    w.field_str("undo_menu_title", s.undo.last_menu_undo_title)
+    w.field_bool("undo_menu_enabled", s.undo.last_menu_undo_enabled)
+    w.field_str("redo_menu_title", s.undo.last_menu_redo_title)
+    w.field_bool("redo_menu_enabled", s.undo.last_menu_redo_enabled)
+    w.field_str("ns_undo_title", s.undo.last_ns_undo_title)
+    w.field_str("ns_redo_title", s.undo.last_ns_redo_title)
+    w.field_bool("batch_rename_open", s.undo.batch_rename_open)
+    w.field_str("toast", s.status_toast)
+    w.field_bool("about_mac_open", s.about_mac_open)
+    w.field_bool("settings_open", s.settings_open)
+    w.field_bool("quit_requested", s.quit_requested)
+    w.field_bool("inspector_open", s.inspector_open)
+    w.field_u64("favorites_count", s.settings.favorites.len())
+    w.field_bool("clean_confirm_open", s.clean_confirm_open)
+    w.field_bool("ai_confirm_stop_open", s.ai_confirm_stop_pid.is_some())
+    w.field_i64("cg_wid", s.mac_cg_wid.to_i64())
+    w.field_bool("traffic_lights_ok", s.mac_traffic_lights_ok)
+    w.field_f32("traffic_zoom_right", s.mac_traffic_zoom_right)
+    w.field_f32("traffic_max_y", s.mac_traffic_max_y)
+    w.field_u64("screenshot_seq", s.screenshot_seq)
+    w.field_bool("last_screenshot_ok", s.last_screenshot_ok)
+    w.field_u64("window_count", if s.win_mgr.initialized { s.win_mgr.windows.len() } else { 1u64 })
+    w.field_u64("tab_count", active_window_tab_count(s))
+    w.field_u64("active_tab_id", active_tab_uid(s))
+    w.field_bool("tab_bar_visible", is_tab_bar_visible(s))
+    w.field_u64("closed_tabs_count", s.win_mgr.closed_tabs.len())
+    let show_all = if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) { s.win_mgr.windows[wi].show_all_tabs } else { false }
+    w.field_bool("show_all_tabs", show_all)
+    let tab_ctx = if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) { s.win_mgr.windows[wi].tab_ctx_open } else { false }
+    w.field_bool("tab_ctx_open", tab_ctx)
+    w.field_u64("cloud_cache_hits", s.cloud.dir_cache_hits)
+    w.field_u64("cloud_cache_misses", s.cloud.dir_cache_misses)
+    w.field_u64("cloud_cache_len", s.cloud.dir_cache.len())
+    w.field_u64("cloud_status_count", s.cloud.status_map.len())
+    w.field_u64("gpu_image_count", s.image_ids.len())
+    w.field_f32("inspector_w", cloud_inspector_width(s))
+    w.field_bool("inspector_cloud_only", s.cloud.inspector_cloud_only)
+    w.field_bool("inspector_has_preview", !s.cloud.inspector_preview_key.is_empty() || !s.inspector_text.is_empty())
+    w.field_bool("show_cloud_column", s.cloud.show_cloud_column)
+    w.field_f32("last_list_ms", s.cloud.last_list_ms)
+    w.field_bool("list_inflight", s.cloud.list_inflight_gen != 0u64)
+    w.field_bool("meta_inflight", s.cloud.meta_inflight_gen != 0u64)
+    w.field_u64("agg_transfers", s.cloud.agg_active_transfers.to_u64())
+    w.field_str("default_view", cp.core.ViewMode.label(s.settings.default_view))
+    w.field_u64("disk_system_bytes", s.disk_breakdown.system_bytes)
+    w.field_u64("disk_other_bytes", s.disk_breakdown.other_bytes)
+    w.field_bool("network_browsing", s.network.browsing_active)
+    w.field_u64("network_services_count", s.network.services.len())
+    w.field_u64("network_mounts_count", s.network.mounts.len())
+    w.field_bool("connect_server_open", s.network.connect_open)
+    w.field_u64("recent_servers_count", s.settings.recent_servers.len())
+    w.field_u64("favorite_servers_count", s.settings.favorite_servers.len())
+    w.field_u64("disk_snapshots_bytes", s.disk_breakdown.snapshots_bytes)
+    w.field_bool("import_can_offer", device_import_can_offer(s))
+    w.field_bool("folder_menu_open", s.import_state.folder_menu_open)
+    w.field_str("import_menu_info", s.import_state.last_menu_info)
+    w.field_bool("import_test_ok", s.import_state.last_test_pasteboard_ok)
+    w.field_u64("import_test_seq", s.import_state.last_test_pasteboard_seq)
+    w.field_str("import_last_files", std.text.join(s.import_state.last_imported_paths, "\n"))
+    devtools_append_qa_state(s, mut w)
+    pages_append_qa_state(s, mut w)
+    places_append_qa_state(s, mut w)
+    settings_window_append_qa_state(s, mut w)
+    get_info_append_qa_state(s, mut w)
+    tags_append_qa_state(s, mut w)
+    w.field_bool("copy_active", s.copy_jobs.active)
+    w.field_bool("copy_visible", s.copy_jobs.panel_visible)
+    w.field_bool("copy_panel_ever_shown", s.copy_jobs.panel_ever_shown)
+    w.field_u64("copy_queued", s.copy_jobs.queued_count.to_u64())
+    w.field_u64("copy_bytes_done", s.copy_jobs.bytes_done)
+    w.field_u64("copy_bytes_total", s.copy_jobs.bytes_total)
+    w.field_str("copy_current_file", s.copy_jobs.current_file)
+    w.field_str("copy_last_status", s.copy_jobs.last_status)
+    w.field_u64("copy_jobs_completed", s.copy_jobs.jobs_completed)
+    w.field_bool("copy_close_warn_open", s.copy_jobs.close_warn_open)
+    w.field_bool("clipboard_is_cut", s.clipboard_is_cut)
+    w.field_i64("clipboard_cut_cc", s.clipboard.cut_change_count)
+    w.field_i64("clipboard_last_cc", s.clipboard.last_change_count)
+    w.end_object()
+    w.finish()
+}
+
+priv fn find_entry_path_by_name_or_path(p: PaneState, needle: str) -> Option<str> {
+    let n = needle.trim()
+    if n.is_empty() { return .None }
+    for ent in p.entries {
+        if ent.path == n || ent.name == n || cp.core.FsEntry.shown_name(ent) == n {
+            return .Some(ent.path.clone())
+        }
+    }
+    .None
+}
+
+priv fn qa_number(text: str, fallback: u64) -> u64 {
+    let parsed: Option<u64> = try std.text.parse_u64(text.trim())
+    parsed ?? fallback
+}
+
+priv fn dispatch_qa_action(
+    mut s: AppState,
+    mut cmds: ui.Cmds<AppMsg>,
+    name: str,
+    arg: str,
+    arg2: str,
+    idx_u64: u64,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let a = cp.core.ascii_lower(name.trim())
+
+    if a == "select_tab" {
+        let low = cp.core.ascii_lower(arg.trim())
+        if low == "folder" { update(mut s, .SelectTab(.Folder), mut cmds) }
+        else if low == "bookmarks" || low == "bookmarks_all" { update(mut s, .SelectTab(.BookmarksAll), mut cmds) }
+        else if low == "bookmarks_fav" || low == "favourites" { update(mut s, .SelectTab(.BookmarksFavourites), mut cmds) }
+        else if low == "free_up_space" || low == "smart_clean" { update(mut s, .SelectTab(.FreeUpSpace), mut cmds) }
+        else if low == "installed" { update(mut s, .SelectTab(.Installed), mut cmds) }
+        else if low == "ai_agents" || low == "agents" { update(mut s, .SelectTab(.AiAgents), mut cmds) }
+        else if low == "markdown" { update(mut s, .SelectTab(.MarkdownDoc), mut cmds) }
+        else if low == "workspace" {
+            let wid = if idx_u64 > 0u64 { idx_u64 } else if !s.workspaces.is_empty() { s.workspaces[0].id } else { 0u64 }
+            if wid == 0u64 { return (false, "no workspace") }
+            update(mut s, .SelectTab(.Workspace(wid)), mut cmds)
+        } else {
+            return (false, "unknown tab: ${arg}")
+        }
+        return (true, "tab updated")
+    }
+
+    if a == "new_workspace" {
+        update(mut s, .OpenNewWorkspaceModal, mut cmds)
+        update(mut s, .SetWsModalName(arg.trim()), mut cmds)
+        update(mut s, .ConfirmNewWorkspace, mut cmds)
+        return (true, "workspace created")
+    }
+
+    if a == "open_workspace" {
+        let low = cp.core.ascii_lower(arg.trim())
+        let found: Option<(u64, str)> = .None
+        for w in s.workspaces {
+            if (idx_u64 > 0u64 && w.id == idx_u64) || cp.core.ascii_lower(w.name) == low {
+                found = .Some((w.id, w.name.clone()))
+                break
+            }
+        }
+        if found is .Some((wid, wname)) {
+            update(mut s, .SelectTab(.Workspace(wid)), mut cmds)
+            return (true, "opened workspace ${wname}")
+        }
+        return (false, "workspace not found")
+    }
+
+    if a == "open_folder" {
+        update(mut s, .OpenFolderInActivePane(arg.trim()), mut cmds)
+        return (true, "opened folder")
+    }
+    if a == "open_recents" {
+        update(mut s, .OpenLocation(finder_recents_uri()), mut cmds)
+        return (true, "opened recents")
+    }
+    if a == "open_shared" {
+        update(mut s, .OpenLocation(finder_shared_uri()), mut cmds)
+        return (true, "opened shared")
+    }
+    if a == "open_icloud" {
+        update(mut s, .OpenLocation(icloud_drive_path(s.home_dir)), mut cmds)
+        return (true, "opened icloud")
+    }
+    if a == "open_trash" {
+        update(mut s, .OpenLocation(finder_trash_uri()), mut cmds)
+        return (true, "opened trash")
+    }
+    if a == "open_airdrop" {
+        update(mut s, .OpenLocation(finder_airdrop_uri()), mut cmds)
+        return (true, "opened airdrop")
+    }
+    if a == "open_network" {
+        update(mut s, .OpenLocation(finder_network_uri()), mut cmds)
+        return (true, "opened network")
+    }
+    if a == "open_connect_server" {
+        update(mut s, .Network(.OpenConnectDialog), mut cmds)
+        return (true, "opened connect server")
+    }
+    if a == "close_connect_server" {
+        update(mut s, .Network(.CloseConnectDialog), mut cmds)
+        return (true, "closed connect server")
+    }
+    if a == "network_seed_demo" {
+        s.network.mounts = [
+            NetworkMount {
+                name: "Studio Media",
+                mount_path: "/Volumes/Studio Media",
+                remote_url: "smb://synology-nas.local/Studio%20Media",
+                fs_type: "smbfs",
+                host: "synology-nas.local",
+                ejectable: true,
+            },
+        ]
+        s.network.services = [
+            NetworkService {
+                name: "Synology NAS",
+                service_type: "_smb._tcp",
+                domain: "local.",
+                scheme: "smb",
+                connect_url: "smb://Synology%20NAS._smb._tcp.local",
+            },
+            NetworkService {
+                name: "Mac Studio",
+                service_type: "_smb._tcp",
+                domain: "local.",
+                scheme: "smb",
+                connect_url: "smb://Mac%20Studio._smb._tcp.local",
+            },
+            NetworkService {
+                name: "Mac Studio",
+                service_type: "_rfb._tcp",
+                domain: "local.",
+                scheme: "vnc",
+                connect_url: "vnc://Mac%20Studio._rfb._tcp.local",
+            },
+            NetworkService {
+                name: "Time Capsule",
+                service_type: "_afpovertcp._tcp",
+                domain: "local.",
+                scheme: "afp",
+                connect_url: "afp://Time%20Capsule._afpovertcp._tcp.local",
+            },
+            NetworkService {
+                name: "Living Room Mac",
+                service_type: "_rfb._tcp",
+                domain: "local.",
+                scheme: "vnc",
+                connect_url: "vnc://Living%20Room%20Mac._rfb._tcp.local",
+            },
+        ]
+        s.settings.favorite_servers = [
+            "smb://synology-nas.local/Studio%20Media",
+            "smb://mac-studio.local/Projects",
+        ]
+        s.settings.recent_servers = [
+            "smb://synology-nas.local/Studio%20Media",
+            "afp://time-capsule.local/Backups",
+            "nfs://build-box.local/srv/cache",
+            "vnc://living-room-mac.local",
+        ]
+        s.network.connect_input = "smb://synology-nas.local/Studio%20Media"
+        return (true, "seeded network demo")
+    }
+    if a == "open_tag" {
+        update(mut s, .OpenLocation("${finder_tag_prefix()}${arg.trim()}"), mut cmds)
+        return (true, "opened tag")
+    }
+    if a == "toggle_favorite" {
+        update(mut s, .ToggleFavoritePath(arg.trim()), mut cmds)
+        return (true, "favorite toggled")
+    }
+    if a == "toggle_tag" {
+        update(mut s, .ToggleFileColorTag { path: arg.trim(), tag: arg2.trim() }, mut cmds)
+        return (true, "tag toggled")
+    }
+    if a == "toggle_inspector" {
+        update(mut s, .ToggleInspector, mut cmds)
+        return (true, "inspector toggled")
+    }
+
+    if a == "focus_pane" {
+        update(mut s, .FocusPane(idx_u64), mut cmds)
+        return (true, "focused pane")
+    }
+
+    if a == "set_layout" {
+        let low = cp.core.ascii_lower(arg.trim())
+        let k: cp.core.LayoutKind = if low == "side_by_side" || low == "dual" { .SideBySide }
+            else if low == "stacked" { .Stacked }
+            else if low == "three_columns" || low == "3" { .ThreeColumns }
+            else if low == "one_big_two_small" { .OneBigTwoSmall }
+            else if low == "four" || low == "4" { .FourPanes }
+            else { .OnePane }
+        update(mut s, .SetLayoutKind(k), mut cmds)
+        return (true, "layout updated")
+    }
+
+    if a == "set_default_view" {
+        let low = cp.core.ascii_lower(arg.trim())
+        let vm: cp.core.ViewMode = if low == "list" { .List }
+            else if low == "kind" || low == "group_by_kind" { .GroupByKind }
+            else if low == "date" || low == "group_by_date" { .GroupByDate }
+            else { .Grid }
+        update(mut s, .SettingsTidy(.SetDefaultView(vm)), mut cmds)
+        return (true, "default view updated")
+    }
+
+    if a == "workspace_add_path" {
+        let wid = if idx_u64 > 0u64 { idx_u64 } else if !s.workspaces.is_empty() { s.workspaces[0].id } else { 0u64 }
+        if wid == 0u64 { return (false, "no workspace") }
+        update(mut s, .Basics(.AddPathToWorkspace { ws_id: wid, path: arg.trim() }), mut cmds)
+        return (true, "workspace path added")
+    }
+
+    if a == "set_view_mode" {
+        let low = cp.core.ascii_lower(arg.trim())
+        let vm: cp.core.ViewMode = if low == "list" { .List }
+            else if low == "kind" || low == "group_by_kind" { .GroupByKind }
+            else if low == "date" || low == "group_by_date" { .GroupByDate }
+            else { .Grid }
+        update(mut s, .SetPaneViewMode { pane: s.active_pane_idx, mode: vm }, mut cmds)
+        return (true, "view mode updated")
+    }
+
+    if a == "sidebar_menu" {
+        update(mut s, .OpenSidebarMenu { path: arg.trim(), x: 90.0, y: 180.0 }, mut cmds)
+        return (true, "sidebar menu open")
+    }
+    if a == "toggle_sidebar" {
+        update(mut s, .ToggleSidebar, mut cmds)
+        return (true, "sidebar toggled")
+    }
+    if a == "toggle_section" {
+        update(mut s, .ToggleSection(arg.trim()), mut cmds)
+        return (true, "section toggled")
+    }
+    if a == "expand_dir" {
+        update(mut s, .ToggleDirExpanded { pane: s.active_pane_idx, path: arg.trim() }, mut cmds)
+        return (true, "folder expanded")
+    }
+    if a == "show_package_contents" {
+        update(mut s, .ShowPackageContents(arg.trim()), mut cmds)
+        return (true, "opened package contents")
+    }
+    if a == "navigate_back" {
+        update(mut s, .NavigateBack, mut cmds)
+        return (true, "navigated back")
+    }
+    if a == "navigate_fwd" {
+        update(mut s, .NavigateFwd, mut cmds)
+        return (true, "navigated forward")
+    }
+    if a == "navigate_up" {
+        update(mut s, .NavigateUp, mut cmds)
+        return (true, "navigated up")
+    }
+    if a == "set_sort" {
+        let low = cp.core.ascii_lower(arg.trim())
+        let sk: cp.core.SortKey = if low == "date" || low == "date_modified" { .DateModified }
+            else if low == "date_created" { .DateCreated }
+            else if low == "date_added" { .DateAdded }
+            else if low == "date_last_opened" { .DateLastOpened }
+            else if low == "size" { .Size }
+            else if low == "kind" { .Kind }
+            else if low == "version" { .Version }
+            else if low == "comments" { .Comments }
+            else if low == "tags" { .Tags }
+            else if low == "cloud_status" || low == "icloud" { .CloudStatus }
+            else { .Name }
+        update(mut s, .SetPaneSort { pane: s.active_pane_idx, key: sk }, mut cmds)
+        return (true, "sort updated")
+    }
+    if a == "toggle_column" {
+        if ListColId.from_key(cp.core.ascii_lower(arg.trim())) is .Some(col) {
+            update(mut s, .ListCols(.ToggleColumn(col)), mut cmds)
+            return (true, "column toggled")
+        }
+        return (false, "unknown column: ${arg}")
+    }
+    if a == "toggle_dir_expanded" {
+        if s.active_pane_idx < s.panes.len() {
+            if find_entry_path_by_name_or_path(s.panes[s.active_pane_idx], arg) is .Some(p) {
+                update(mut s, .ToggleDirExpanded { pane: s.active_pane_idx, path: p }, mut cmds)
+                return (true, "toggled expand")
+            }
+        }
+        return (false, "dir not found: ${arg}")
+    }
+    if a == "set_theme" {
+        let low = cp.core.ascii_lower(arg.trim())
+        if low == "system" || low == "auto" { update(mut s, .SettingsWin(.SetAppearanceMode(.System)), mut cmds) }
+        else if low == "dark" { update(mut s, .SettingsWin(.SetAppearanceMode(.Dark)), mut cmds) }
+        else if low == "light" { update(mut s, .SettingsWin(.SetAppearanceMode(.Light)), mut cmds) }
+        else if low == "toggle" || low.is_empty() { update(mut s, .ToggleTheme, mut cmds) }
+        return (true, "theme updated")
+    }
+
+    if a == "set_text_scale" {
+        let f: f32 = if arg == "1.2" { 1.2 } else if arg == "1.15" { 1.15 } else if arg == "0.9" { 0.9 } else { 1.0 }
+        update(mut s, .SetTextScale(f), mut cmds)
+        return (true, "text scale updated")
+    }
+
+    // Real AppKit events posted to our own window, so clicks, keys and drops are tested end to end.
+    if a == "mouse" || a == "key" || a == "drop" {
+        let xy = arg2.split(",")
+        let x = if xy.len() > 0u64 { qa_number(xy[0], 0u64).to_f32() } else { 0.0 }
+        let y = if xy.len() > 1u64 { qa_number(xy[1], 0u64).to_f32() } else { 0.0 }
+        let kind = if a == "drop" { 7i32 } else if a == "key" { 6i32 } else {
+            match arg { "down" => 1i32, "up" => 2i32, "drag" => 3i32, "rdown" => 4i32, "rup" => 5i32, _ => 0i32 }
+        }
+        let text = if a == "mouse" { "" } else { arg.clone() }
+        let clicks = if xy.len() > 2u64 { qa_number(xy[2], 1u64).to_i32() } else { 1i32 }
+        s.pending_synth.push(SynthInput { kind, x, y, clicks, mods: std.num.min(idx_u64, 0xffffu64).to_i32(), text })
+        return (true, "queued")
+    }
+
+    if a == "select_entry" {
+        if s.active_pane_idx < s.panes.len() {
+            if find_entry_path_by_name_or_path(s.panes[s.active_pane_idx], arg) is .Some(p) {
+                update(mut s, .SelectEntry { pane: s.active_pane_idx, path: p, multi: false, range: false }, mut cmds)
+                return (true, "selected")
+            }
+        }
+        return (false, "entry not found: ${arg}")
+    }
+    if a == "select_multi" {
+        if s.active_pane_idx < s.panes.len() {
+            let names = arg.split(",")
+            let picked: Vec<str> = []
+            for raw_nm in names {
+                if find_entry_path_by_name_or_path(s.panes[s.active_pane_idx], raw_nm.trim()) is .Some(p) {
+                    if !picked.contains(p) { picked.push(p) }
+                }
+            }
+            if !picked.is_empty() {
+                s.panes[s.active_pane_idx].selected_paths = picked
+                return (true, "multi-selected")
+            }
+        }
+        return (false, "entries not found: ${arg}")
+    }
+
+    if a == "activate_entry" {
+        if s.active_pane_idx < s.panes.len() {
+            if find_entry_path_by_name_or_path(s.panes[s.active_pane_idx], arg) is .Some(p) {
+                update(mut s, .ActivateEntry { pane: s.active_pane_idx, path: p }, mut cmds)
+                return (true, "activated")
+            }
+        }
+        return (false, "entry not found: ${arg}")
+    }
+
+    if a == "new_folder" {
+        update(mut s, .OpenNewFolderModal, mut cmds)
+        update(mut s, .SetNewFolderName(arg.trim()), mut cmds)
+        update(mut s, .ConfirmNewFolder, mut cmds)
+        return (true, "created folder")
+    }
+
+    if a == "rename_selected" {
+        if s.active_pane_idx < s.panes.len() && !s.panes[s.active_pane_idx].selected_paths.is_empty() {
+            let p = s.panes[s.active_pane_idx].selected_paths[0].clone()
+            update(mut s, .BeginRename(p), mut cmds)
+            update(mut s, .SetRenameInput(arg.trim()), mut cmds)
+            update(mut s, .ConfirmRename, mut cmds)
+            return (true, "renamed")
+        }
+        return (false, "no selection")
+    }
+    if a == "begin_rename_selected" {
+        if s.active_pane_idx < s.panes.len() && !s.panes[s.active_pane_idx].selected_paths.is_empty() {
+            let p = s.panes[s.active_pane_idx].selected_paths[0].clone()
+            update(mut s, .BeginRename(p), mut cmds)
+            return (true, "rename started")
+        }
+        return (false, "no selection")
+    }
+    if a == "cancel_rename" {
+        update(mut s, .CancelRename, mut cmds)
+        return (true, "rename cancelled")
+    }
+    if a == "scroll_pane" {
+        let dy: f32 = (try std.num.parse_f64(arg.trim())).unwrap_or(0.0).to_f32()
+        update(mut s, .ScrollPane { pane: s.active_pane_idx, dy }, mut cmds)
+        return (true, "scrolled")
+    }
+
+    if a == "copy_to_other_pane" {
+        update(mut s, .CopySelectedToOtherPane, mut cmds)
+        return (true, "copied")
+    }
+    if a == "move_to_other_pane" {
+        update(mut s, .MoveSelectedToOtherPane, mut cmds)
+        return (true, "moved")
+    }
+    if a == "copy_selected" {
+        update(mut s, .CopySelected, mut cmds)
+        return (true, "copied selection")
+    }
+    if a == "cut_selected" {
+        update(mut s, .CutSelected, mut cmds)
+        return (true, "cut selection")
+    }
+    if a == "paste" {
+        update(mut s, .PasteIntoActive, mut cmds)
+        return (true, "pasted")
+    }
+    if a == "paste_move" {
+        update(mut s, .Undo(.PasteMoveIntoActive), mut cmds)
+        return (true, "moved clipboard")
+    }
+    if a == "duplicate_selected" {
+        update(mut s, .DuplicateSelected, mut cmds)
+        return (true, "duplicated")
+    }
+    if a == "make_alias" {
+        update(mut s, .MakeAliasSelected, mut cmds)
+        return (true, "aliased")
+    }
+    if a == "batch_rename" {
+        // arg: mode ("replace"|"before"|"after"|"format"), arg2: "a|b"
+        let low = cp.core.ascii_lower(arg.trim())
+        let parts = arg2.split("|")
+        let p0 = if parts.len() > 0u64 { parts[0].clone() } else { "" }
+        let p1 = if parts.len() > 1u64 { parts[1].clone() } else { "" }
+        update(mut s, .Undo(.OpenBatchRename), mut cmds)
+        if low == "before" {
+            update(mut s, .Undo(.SetBatchMode(.AddBefore)), mut cmds)
+            update(mut s, .Undo(.SetBatchAdd(p0)), mut cmds)
+        } else if low == "after" {
+            update(mut s, .Undo(.SetBatchMode(.AddAfter)), mut cmds)
+            update(mut s, .Undo(.SetBatchAdd(p0)), mut cmds)
+        } else if low == "format" {
+            update(mut s, .Undo(.SetBatchMode(.Format)), mut cmds)
+            update(mut s, .Undo(.SetBatchFormatBase(p0)), mut cmds)
+            if !p1.is_empty() { update(mut s, .Undo(.SetBatchFormatStart(p1)), mut cmds) }
+        } else {
+            update(mut s, .Undo(.SetBatchMode(.Replace)), mut cmds)
+            update(mut s, .Undo(.SetBatchFind(p0)), mut cmds)
+            update(mut s, .Undo(.SetBatchReplace(p1)), mut cmds)
+        }
+        update(mut s, .Undo(.ConfirmBatchRename), mut cmds)
+        return (true, "batch renamed")
+    }
+    if a == "trash_selected" {
+        update(mut s, .TrashSelected, mut cmds)
+        return (true, "trashed")
+    }
+    if a == "undo" {
+        update(mut s, .UndoLastOp, mut cmds)
+        return (true, "undone")
+    }
+    if a == "redo" {
+        update(mut s, .RedoLastOp, mut cmds)
+        return (true, "redone")
+    }
+
+    if a == "open_peek" {
+        if arg.trim().is_empty() {
+            update(mut s, .TogglePeekSelected, mut cmds)
+        } else if s.active_pane_idx < s.panes.len() {
+            let target = find_entry_path_by_name_or_path(s.panes[s.active_pane_idx], arg) ?? arg.trim()
+            update(mut s, .OpenPeek(target), mut cmds)
+        }
+        return (true, "peek opened")
+    }
+    if a == "peek_step" {
+        update(mut s, .PeekStep(if arg == "-1" { -1i8 } else { 1i8 }), mut cmds)
+        return (true, "peek stepped")
+    }
+    if a == "close_peek" {
+        update(mut s, .ClosePeek, mut cmds)
+        return (true, "peek closed")
+    }
+
+    if a == "open_markdown" {
+        update(mut s, .OpenMarkdownFile(arg.trim()), mut cmds)
+        return (true, "markdown opened")
+    }
+    if a == "markdown_mode" {
+        let low = cp.core.ascii_lower(arg.trim())
+        let m: cp.core.MarkdownMode = if low == "preview" { .Preview } else if low == "edit" { .Edit } else { .Split }
+        update(mut s, .SetMarkdownMode(m), mut cmds)
+        return (true, "markdown mode set")
+    }
+    if a == "markdown_toggle_task" {
+        update(mut s, .MdToggleTask(idx_u64), mut cmds)
+        return (true, "task toggled")
+    }
+    if a == "markdown_insert" {
+        update(mut s, .MdInsert(arg.clone()), mut cmds)
+        return (true, "inserted")
+    }
+    if a == "markdown_save" {
+        update(mut s, .MdSave, mut cmds)
+        return (true, "saved")
+    }
+    if a == "markdown_revert" {
+        update(mut s, .MdRevert, mut cmds)
+        return (true, "reverted")
+    }
+    if a == "markdown_toggle_props" {
+        update(mut s, .MdToggleProps, mut cmds)
+        return (true, "props toggled")
+    }
+    if a == "editor_new_draft" {
+        update(mut s, .Editor(.RequestNewDraft), mut cmds)
+        return (true, "draft created")
+    }
+    if a == "editor_discard_draft" {
+        update(mut s, .Editor(.RequestDiscardDraft), mut cmds)
+        return (true, "draft discarded")
+    }
+    if a == "editor_save_as" {
+        update(mut s, .Editor(.SaveAsTo(arg.trim())), mut cmds)
+        return (true, "saved as")
+    }
+    if a == "editor_toggle_tree" {
+        update(mut s, .Editor(.ToggleTree), mut cmds)
+        return (true, "tree toggled")
+    }
+    if a == "editor_tree_toggle_dir" {
+        update(mut s, .Editor(.TreeToggleDir(arg.trim())), mut cmds)
+        return (true, "tree dir toggled")
+    }
+    if a == "editor_drop_file" {
+        update(mut s, .Editor(.DropFile(arg.trim())), mut cmds)
+        return (true, "file dropped")
+    }
+    if a == "editor_unsaved" {
+        let low = cp.core.ascii_lower(arg.trim())
+        if low == "save" { update(mut s, .Editor(.UnsavedSave), mut cmds) }
+        else if low == "dont_save" { update(mut s, .Editor(.UnsavedDontSave), mut cmds) }
+        else { update(mut s, .Editor(.UnsavedCancel), mut cmds) }
+        return (true, "unsaved prompt resolved")
+    }
+    if a == "editor_conflict" {
+        let low = cp.core.ascii_lower(arg.trim())
+        if low == "overwrite" { update(mut s, .Editor(.ConflictOverwrite), mut cmds) }
+        else if low == "reload" { update(mut s, .Editor(.ConflictReload), mut cmds) }
+        else { update(mut s, .Editor(.ConflictCancel), mut cmds) }
+        return (true, "conflict prompt resolved")
+    }
+
+    if a == "global_search" {
+        let mode = if !arg2.is_empty() { search_mode_from_name(arg2) } else { SearchMatchMode.Name }
+        if !arg.is_empty() {
+            update(mut s, .Search(.SubmitToolbarSearch { query: arg.clone(), mode }), mut cmds)
+        } else {
+            update(mut s, .OpenGlobalSearch, mut cmds)
+        }
+        return (true, "search updated")
+    }
+    if a == "activate_search_hit" {
+        update(mut s, .ActivateSearchHit(idx_u64), mut cmds)
+        return (true, "activated search hit")
+    }
+    if a == "search_reveal" {
+        update(mut s, .RevealSearchHit(idx_u64), mut cmds)
+        return (true, "revealed search hit")
+    }
+    if a == "search_peek" {
+        update(mut s, .PeekSearchHit(idx_u64), mut cmds)
+        return (true, "peeked search hit")
+    }
+    if a == "search_filter" {
+        let which = cp.core.ascii_lower(arg.trim())
+        if which == "kind" { update(mut s, .Search(.SetKind(search_kind_from_name(arg2))), mut cmds) }
+        else if which == "date" { update(mut s, .Search(.SetDate(search_date_from_name(arg2))), mut cmds) }
+        else if which == "size" { update(mut s, .Search(.SetSize(search_size_from_name(arg2))), mut cmds) }
+        else if which == "scope" { update(mut s, .Search(.SetScope(search_scope_from_name(arg2))), mut cmds) }
+        else if which == "mode" { update(mut s, .Search(.SetMode(search_mode_from_name(arg2))), mut cmds) }
+        else if which == "menu" { update(mut s, .Search(.ToggleMenu(idx_u64.to_u8())), mut cmds) }
+        else if which == "clear" { update(mut s, .Search(.ClearFilters), mut cmds) }
+        else if which == "clear_query" { update(mut s, .Search(.ClearQuery), mut cmds) }
+        else if which == "exit" { update(mut s, .Search(.ExitSearch), mut cmds) }
+        return (true, "search filter updated")
+    }
+    if a == "search_hover" {
+        let hov: Option<u64> = if arg == "none" { .None } else { .Some(idx_u64) }
+        update(mut s, .Search(.SetHovered(hov)), mut cmds)
+        return (true, "search hover updated")
+    }
+    if a == "search_move" {
+        let delta: i8 = if arg == "up" { -1i8 } else { 1i8 }
+        update(mut s, .MoveSearchCursor(delta), mut cmds)
+        return (true, "search cursor moved")
+    }
+    if a == "close_overlays" {
+        update(mut s, .CloseAllOverlays, mut cmds)
+        return (true, "overlays closed")
+    }
+
+    if a == "open_tidy" {
+        update(mut s, .OpenTidyDownloads, mut cmds)
+        return (true, "tidy opened")
+    }
+    if a == "apply_tidy" {
+        update(mut s, .ApplyTidyDownloads, mut cmds)
+        return (true, "tidy applied")
+    }
+
+    if a == "add_bookmark" {
+        update(mut s, .OpenNewBookmarkModal, mut cmds)
+        update(mut s, .SetBmModalTitle(arg.clone()), mut cmds)
+        update(mut s, .SetBmModalUrl(arg2.clone()), mut cmds)
+        update(mut s, .ConfirmNewBookmark, mut cmds)
+        return (true, "bookmark added")
+    }
+    if a == "bookmark_view" {
+        let low = cp.core.ascii_lower(arg.trim())
+        let m: cp.core.BookmarkViewMode = if low == "headlines" { .Headlines } else if low == "list" { .List } else { .Cards }
+        update(mut s, .SetBookmarkView(m), mut cmds)
+        return (true, "bookmark view updated")
+    }
+
+    if a == "rescan_clean" { update(mut s, .RescanSmartClean, mut cmds); return (true, "rescanned") }
+    if a == "request_clean_confirm" {
+        let safety: cp.core.CleanSafety = if cp.core.ascii_lower(arg.trim()) == "your_call" { .YourCall } else { .SafeToClear }
+        update(mut s, .RequestCleanRun(safety), mut cmds)
+        return (true, "clean confirm opened")
+    }
+    if a == "toggle_clean_candidate" {
+        update(mut s, .ToggleCleanCandidate(idx_u64), mut cmds)
+        return (true, "clean candidate toggled")
+    }
+    if a == "toggle_clean_expand" {
+        update(mut s, .ToggleCleanExpand(idx_u64), mut cmds)
+        return (true, "clean expand toggled")
+    }
+    if a == "toggle_clean_item" {
+        let item_idx = std.num.parse_u64(arg.trim()) ?? 0u64
+        update(mut s, .Pages(.ToggleCleanItem { cand_id: idx_u64, idx: item_idx }), mut cmds)
+        return (true, "clean item toggled")
+    }
+    if a == "mock_docker_report" {
+        cleanup_apply_docker_report(mut s, cp.tools.docker_mock_orbstack_report(), "")
+        return (true, "mock docker report applied")
+    }
+    if a == "toggle_docker_item" {
+        update(mut s, .Pages(.ToggleDockerItem(arg.trim())), mut cmds)
+        return (true, "docker item toggled")
+    }
+    if a == "toggle_docker_group" {
+        update(mut s, .Pages(.ToggleDockerGroup(idx_u64.to_u8())), mut cmds)
+        return (true, "docker group toggled")
+    }
+    if a == "request_docker_confirm" {
+        update(mut s, .Pages(.RequestDockerCleanConfirm), mut cmds)
+        return (true, "docker confirm opened")
+    }
+    if a == "cancel_docker_confirm" {
+        update(mut s, .Pages(.CancelDockerCleanConfirm), mut cmds)
+        return (true, "docker confirm closed")
+    }
+    if a == "confirm_clean_run" {
+        update(mut s, .ConfirmCleanRun, mut cmds)
+        return (true, "clean run confirmed")
+    }
+    if a == "rescan_packages" { update(mut s, .RescanPackages, mut cmds); return (true, "rescanned") }
+    if a == "pkg_filter" {
+        let low = cp.core.ascii_lower(arg.trim())
+        let f: cp.core.PackageFilter = if low == "apps" { .Apps }
+            else if low == "you_installed" { .YouInstalled }
+            else if low == "caches" { .Caches }
+            else if low == "duplicates" { .Duplicates }
+            else { .All }
+        update(mut s, .SetPkgFilter(f), mut cmds)
+        return (true, "pkg filter set")
+    }
+    if a == "rescan_ai" { update(mut s, .RescanAiAgents, mut cmds); return (true, "rescanned") }
+    if a == "request_stop_pid" {
+        update(mut s, .RequestStopAiServer(idx_u64), mut cmds)
+        return (true, "stop pid confirm opened")
+    }
+    if a == "confirm_stop_pid" {
+        update(mut s, .ConfirmStopAiServer, mut cmds)
+        return (true, "stop pid confirmed")
+    }
+    if a == "ai_period" {
+        let low = cp.core.ascii_lower(arg.trim())
+        let p: cp.core.UsagePeriod = if low == "today" { .Today } else if low == "month" { .Month } else { .Week }
+        update(mut s, .SetAiPeriod(p), mut cmds)
+        return (true, "ai period set")
+    }
+    if a == "ai_toggle_detail" {
+        update(mut s, .ToggleAiDetail { target: arg.trim(), kind: arg2.trim() }, mut cmds)
+        return (true, "ai detail toggled")
+    }
+
+    if a == "open_about_mac" { update(mut s, .OpenAboutMac, mut cmds); return (true, "about mac opened") }
+    if a == "open_settings" { update(mut s, .OpenSettings, mut cmds); return (true, "settings opened") }
+    if a == "settings_tab" {
+        let low = cp.core.ascii_lower(arg.trim())
+        let tab: SettingsTab = if low == "appearance" { .Appearance }
+            else if low == "tidy" || low == "tidy_downloads" || low == "downloads" { .TidyDownloads }
+            else if low == "apps" { .Apps }
+            else { .General }
+        update(mut s, .SettingsTidy(.SetTab(tab)), mut cmds)
+        update(mut s, .SettingsWin(.SelectNativeTab(settings_tab_index_from_name(arg))), mut cmds)
+        return (true, "settings tab updated")
+    }
+    if a == "settings_edit_rule" {
+        if tidy_category_from_name(arg) is .Some(cat) {
+            update(mut s, .SettingsTidy(.ToggleEditSettingsRule(cat)), mut cmds)
+            return (true, "toggled settings rule editor")
+        }
+        return (false, "unknown category: ${arg}")
+    }
+    if a == "tidy_set_rule" {
+        if tidy_category_from_name(arg) is .Some(cat) {
+            let parts = arg2.split("|")
+            let mode = if parts.len() > 0u64 { cp.core.ascii_lower(parts[0u64].trim()) } else { "default" }
+            let tgt = if parts.len() > 1u64 { parts[1u64].trim() } else { "" }
+            let kind: cp.core.TidyDestKind = if mode == "subfolder" { .CustomSubfolder }
+                else if mode == "folder" { .CustomFolder }
+                else if mode == "leave" { .LeaveInDownloads }
+                else { .DefaultSubfolder }
+            update(mut s, .SettingsTidy(.SetTidyRuleKind { cat, kind }), mut cmds)
+            if !tgt.is_empty() && (kind == .CustomSubfolder || kind == .CustomFolder) {
+                update(mut s, .SettingsTidy(.SetTidyRuleTarget { cat, target: tgt }), mut cmds)
+            }
+            return (true, "tidy rule updated")
+        }
+        return (false, "unknown category: ${arg}")
+    }
+    if a == "tidy_edit_type" {
+        if tidy_category_from_name(arg) is .Some(cat) {
+            update(mut s, .SettingsTidy(.ToggleEditPreviewRule(cat)), mut cmds)
+            return (true, "toggled tidy preview rule editor")
+        }
+        return (false, "unknown category: ${arg}")
+    }
+    if a == "tidy_toggle_type" {
+        if tidy_category_from_name(arg) is .Some(cat) {
+            update(mut s, .SettingsTidy(.ToggleTidyCategory(cat)), mut cmds)
+            return (true, "toggled tidy category")
+        }
+        return (false, "unknown category: ${arg}")
+    }
+    if a == "tidy_toggle_file" {
+        if s.tidy_plan is .Some(plan) {
+            let target = ""
+            for mv in plan.moves {
+                if mv.file_name == arg.trim() || mv.src == arg.trim() {
+                    target = mv.src.clone()
+                    break
+                }
+            }
+            if !target.is_empty() {
+                update(mut s, .SettingsTidy(.ToggleTidyFile(target)), mut cmds)
+                return (true, "toggled tidy file")
+            }
+        }
+        return (false, "tidy file not found: ${arg}")
+    }
+    if a == "tidy_split_preset" {
+        update(mut s, .SettingsTidy(.ApplyTidySplitPreset), mut cmds)
+        return (true, "applied tidy split preset")
+    }
+    if a == "tidy_reset_rules" {
+        update(mut s, .SettingsTidy(.ResetTidyRules), mut cmds)
+        return (true, "reset tidy rules")
+    }
+    if a == "resize_window" {
+        let parts = arg.split("x")
+        if parts.len() == 2u64 {
+            let rw = qa_number(parts[0u64], 920u64).to_u32()
+            let rh = qa_number(parts[1u64], 600u64).to_u32()
+            s.pending_window_ops.push(.Resize { win: s.win_mgr.active_win, w: rw, h: rh })
+            return (true, "queued resize")
+        }
+        return (false, "expected WxH")
+    }
+    if a == "toggle_edit_downloads" { update(mut s, .ToggleEditDownloadsPath, mut cmds); return (true, "toggled edit downloads") }
+    if a == "new_tab" {
+        if arg.trim().is_empty() { update(mut s, .Tab(.NewTab), mut cmds) }
+        else { update(mut s, .Tab(.OpenPathInNewTab(arg.trim())), mut cmds) }
+        return (true, "tab opened")
+    }
+    if a == "close_tab" {
+        if idx_u64 > 0u64 { update(mut s, .Tab(.CloseTab(idx_u64)), mut cmds) }
+        else { update(mut s, .Tab(.CloseActiveTab), mut cmds) }
+        return (true, "tab closed")
+    }
+    if a == "reopen_tab" { update(mut s, .Tab(.ReopenClosedTab), mut cmds); return (true, "tab reopened") }
+    if a == "next_tab" { update(mut s, .Tab(.NextTab), mut cmds); return (true, "next tab") }
+    if a == "prev_tab" { update(mut s, .Tab(.PrevTab), mut cmds); return (true, "prev tab") }
+    if a == "select_tab_index" { update(mut s, .Tab(.SelectTabIndex(idx_u64)), mut cmds); return (true, "selected tab") }
+    if a == "toggle_tab_bar" { update(mut s, .Tab(.ToggleTabBar), mut cmds); return (true, "toggled tab bar") }
+    if a == "show_all_tabs" { update(mut s, .Tab(.ToggleShowAllTabs), mut cmds); return (true, "toggled show all tabs") }
+    if a == "tab_menu" {
+        let tid = if idx_u64 > 0u64 { idx_u64 } else { active_tab_uid(s) }
+        update(mut s, .Tab(.OpenTabContextMenu { tab_id: tid, x: 340.0, y: 84.0 }), mut cmds)
+        return (true, "tab menu opened")
+    }
+    if a == "close_other_tabs" {
+        let tid = if idx_u64 > 0u64 { idx_u64 } else { active_tab_uid(s) }
+        update(mut s, .Tab(.CloseOtherTabs(tid)), mut cmds)
+        return (true, "closed other tabs")
+    }
+    if a == "move_tab_to_new_window" {
+        if idx_u64 > 0u64 { update(mut s, .Tab(.MoveTabToNewWindow(idx_u64)), mut cmds) }
+        else { update(mut s, .Tab(.MoveActiveTabToNewWindow), mut cmds) }
+        return (true, "moved tab to new window")
+    }
+    if a == "merge_all_windows" { update(mut s, .Tab(.MergeAllWindows), mut cmds); return (true, "merged windows") }
+    if a == "new_window" {
+        if arg.trim().is_empty() { update(mut s, .Tab(.NewWindow), mut cmds) }
+        else { update(mut s, .Tab(.NewWindowAt(arg.trim())), mut cmds) }
+        return (true, "opened new window")
+    }
+    if a == "go_desktop" { update(mut s, .Tab(.GoDesktop), mut cmds); return (true, "opened desktop") }
+    if a == "toggle_cloud_column" { update(mut s, .Cloud(.ToggleCloudColumn), mut cmds); return (true, "toggled cloud column") }
+    if a == "set_inspector_width" {
+        let w = qa_number(arg, 248u64).to_f32()
+        s.cloud.inspector_w = clamp_inspector_w(w)
+        return (true, "inspector width updated")
+    }
+    if a == "set_mock_cloud_status" {
+        s.cloud.mock_mode = true
+        let target = if s.active_pane_idx < s.panes.len() {
+            find_entry_path_by_name_or_path(s.panes[s.active_pane_idx], arg) ?? arg.trim()
+        } else { arg.trim() }
+        let st = cloud_status_from_name(arg2)
+        update(mut s, .Cloud(.SetMockStatus { path: target, status: st, progress: std.num.min(100u64, idx_u64).to_u8(), error_msg: "" }), mut cmds)
+        return (true, "mock cloud status set")
+    }
+    if a == "cloud_download" {
+        let target = if s.active_pane_idx < s.panes.len() {
+            find_entry_path_by_name_or_path(s.panes[s.active_pane_idx], arg) ?? arg.trim()
+        } else { arg.trim() }
+        update(mut s, .Cloud(.DownloadItem(target)), mut cmds)
+        return (true, "cloud download triggered")
+    }
+    if a == "cloud_evict" {
+        let target = if s.active_pane_idx < s.panes.len() {
+            find_entry_path_by_name_or_path(s.panes[s.active_pane_idx], arg) ?? arg.trim()
+        } else { arg.trim() }
+        update(mut s, .Cloud(.EvictItem(target)), mut cmds)
+        return (true, "cloud evict triggered")
+    }
+    if a == "select_multi_entries" {
+        if s.active_pane_idx < s.panes.len() {
+            let parts = arg.split(",")
+            let sel: Vec<str> = []
+            for p in parts {
+                if find_entry_path_by_name_or_path(s.panes[s.active_pane_idx], p) is .Some(fp) {
+                    sel.push(fp)
+                }
+            }
+            if !sel.is_empty() {
+                s.panes[s.active_pane_idx].selected_paths = sel
+                return (true, "multi selected")
+            }
+        }
+        return (false, "no matching entries")
+    }
+    if a == "clear_dir_cache" {
+        cloud_dir_cache_clear(mut s)
+        return (true, "dir cache cleared")
+    }
+    if a == "get_cloud_status" {
+        let target = if s.active_pane_idx < s.panes.len() {
+            find_entry_path_by_name_or_path(s.panes[s.active_pane_idx], arg) ?? arg.trim()
+        } else { arg.trim() }
+        let cs = cloud_state_for(s, target)
+        return (true, cloud_status_label(cs.status))
+    }
+    if a == "open_folder_menu" {
+        update(mut s, .Import(.OpenFolderContextMenu { pane: s.active_pane_idx, x: 420.0, y: 240.0 }), mut cmds)
+        return (true, "folder empty context menu opened")
+    }
+    if a == "toggle_layout_popover" {
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        return (true, "toggled layout popover")
+    }
+    if a == "import_menu_info" {
+        s.import_state.pending_menu_info_refresh = true
+        return (true, "queued import menu info refresh")
+    }
+    if a == "import_test_pasteboard" {
+        let kind = if arg.trim().is_empty() { "jpeg" } else { cp.core.ascii_lower(arg.trim()) }
+        s.import_state.pending_test_pasteboard = .Some(kind)
+        return (true, "queued private pasteboard import test")
+    }
+    if a == "quit" { update(mut s, .Quit, mut cmds); return (true, "quitting") }
+    if devtools_handle_qa_action(a, arg, arg2, mut s, mut cmds) is .Some(res) { return res }
+    if pages_handle_qa_action(a, arg, arg2, idx_u64, mut s, mut cmds) is .Some(res) { return res }
+    if tabs_ext_handle_qa_action(a, arg, arg2, idx_u64, mut s, mut cmds) is .Some(res) { return res }
+    if places_dispatch_qa_action(mut s, mut cmds, a, arg) is .Some(res) { return res }
+    if settings_window_handle_qa_action(a, arg, arg2, mut s, mut cmds) is .Some(res) { return res }
+    if get_info_handle_qa_action(a, arg, arg2, mut s, mut cmds) is .Some(res) { return res }
+    if tags_handle_qa_action(a, arg, arg2, mut s, mut cmds) is .Some(res) { return res }
+
+    (false, "unknown action: ${name}")
+}
+
+pub fn handle_qa_line(
+    mut s: AppState,
+    mut cmds: ui.Cmds<AppMsg>,
+    line: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let parsed = try std.json.Value.parse(line.trim())
+    let .Ok(obj) = parsed else {
+        return "{\"ok\":false,\"error\":\"invalid JSON\"}"
+    }
+    let cmd = cp.core.ascii_lower(json_get_str(obj, "cmd").trim())
+
+    if cmd == "ping" {
+        return "{\"ok\":true,\"app\":\"crimsonpath\",\"version\":\"${cp.core.APP_VERSION}\"}"
+    }
+    if cmd == "quit" {
+        update(mut s, .Quit, mut cmds)
+        return "{\"ok\":true,\"message\":\"quitting\"}"
+    }
+    if cmd == "state" {
+        return format_state_json(s)
+    }
+    if cmd == "search_results" {
+        let w = std.json.Writer.with_capacity(1024u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("gathering", s.search.gathering)
+        w.field_bool("used_fallback", s.search.used_fallback)
+        w.field_u64("count", s.search_hits.len())
+        w.key("hits")
+        w.begin_array()
+        for h in s.search_hits {
+            let ex = s.search.extras.lookup(h.path_or_url) ?? SearchHitExtra {}
+            let has_thumb = s.image_ids.contains_str("thumb:${h.path_or_url}")
+            w.begin_object()
+            w.field_str("title", h.title)
+            w.field_str("path", h.path_or_url)
+            w.field_str("date", h.date_str)
+            w.field_u64("size", h.size_bytes)
+            w.field_u64("duration_secs", ex.duration_secs)
+            w.field_bool("is_screenshot", ex.is_screenshot)
+            w.field_bool("is_pdf", ex.is_pdf)
+            w.field_bool("has_thumb", has_thumb)
+            w.field_str("match_line", h.match_line)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return w.finish()
+    }
+    if cmd == "screenshot" {
+        let p = json_get_str(obj, "path").trim()
+        if p.is_empty() {
+            return "{\"ok\":false,\"error\":\"missing path\"}"
+        }
+        s.pending_screenshot_path = .Some(p.clone())
+        let w = std.json.Writer.with_capacity(256u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("queued", p)
+        w.field_u64("seq", s.screenshot_seq)
+        w.end_object()
+        return w.finish()
+    }
+    if cmd == "inspect_tree" {
+        let nodes = build_inspect_tree(s)
+        let w = std.json.Writer.with_capacity(1024u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("window", "main")
+        w.field("nodes", nodes)
+        w.end_object()
+        return w.finish()
+    }
+    if cmd == "layout_audit" {
+        let violations = run_layout_audit(s)
+        let w = std.json.Writer.with_capacity(512u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("window", "main")
+        w.field("violations", violations)
+        w.end_object()
+        return w.finish()
+    }
+    if cmd == "action" {
+        let name = json_get_str(obj, "name")
+        let arg = json_get_str(obj, "arg")
+        let arg2 = json_get_str(obj, "arg2")
+        let idx = json_get_u64(obj, "index", 0u64)
+        let _ = json_get_bool(obj, "flag", false)
+        let (ok, msg) = dispatch_qa_action(mut s, mut cmds, name, arg, arg2, idx)
+        let w = std.json.Writer.with_capacity(256u64)
+        w.begin_object()
+        w.field_bool("ok", ok)
+        w.field_str("action", name)
+        w.field_str("message", msg)
+        w.end_object()
+        return w.finish()
+    }
+
+    "{\"ok\":false,\"error\":\"unknown command: ${cmd}\"}"
+}
+
+pub linear struct QaServer {
+    priv listener: std.os.Fd
+    pub port: u16
+    pub raw_fd: i32
+}
+
+pub fn QaServer.bind(port: u16) -> QaServer needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+    let actual_port = std.sys.Net.local_port(listener) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+    let raw_fd = listener.borrow().raw_fd()
+    QaServer { listener, port: actual_port, raw_fd }
+}
+
+pub fn QaServer.close(move s: QaServer) needs { std.sys.Net } {
+    let QaServer { listener, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn handle_qa_drag_line(
+    mut s: AppState,
+    line: str,
+) -> Option<str> needs { CpDrag } {
+    let parsed = try std.json.Value.parse(line.trim())
+    let .Ok(obj) = parsed else { return .None }
+    let cmd = cp.core.ascii_lower(json_get_str(obj, "cmd").trim())
+
+    if cmd == "drag_targets" {
+        let wid = json_get_u64(obj, "cg_wid", s.mac_cg_wid.to_u64()).to_i32()
+        let buf = std.Vec.zeroed_u8(262144u64)
+        let n = CpDrag.list_targets(wid, mut buf.view_of_mut())
+        let body = if n > 0 { std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()]) } else { "{\"targets\":[]}" }
+        return .Some("{\"ok\":true,\"data\":${body}}")
+    }
+    if cmd == "drag_state" {
+        let wid = json_get_u64(obj, "cg_wid", s.mac_cg_wid.to_u64()).to_i32()
+        let buf = std.Vec.zeroed_u8(16384u64)
+        let n = CpDrag.debug_state(wid, mut buf.view_of_mut())
+        let body = if n > 0 { std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()]) } else { "{}" }
+        return .Some("{\"ok\":true,\"data\":${body}}")
+    }
+    if cmd == "drag_sim" {
+        let wid = json_get_u64(obj, "cg_wid", s.mac_cg_wid.to_u64()).to_i32()
+        let phase_s = cp.core.ascii_lower(json_get_str(obj, "phase").trim())
+        let phase: i32 = match phase_s {
+            "enter" => 1
+            "update" => 2
+            "exit" => 3
+            "perform" => 4
+            "cancel" | "escape" => 5
+            "fav_remove" => 6
+            _ => 0
+        }
+        let x = ((try std.num.parse_f64(json_get_str(obj, "x"))).ok() ?? 0.0).to_f32()
+        let y = ((try std.num.parse_f64(json_get_str(obj, "y"))).ok() ?? 0.0).to_f32()
+        let sim_t = ((try std.num.parse_f64(json_get_str(obj, "sim_time"))).ok() ?? 0.0).to_f32()
+        let mods = json_get_u64(obj, "mods", 0u64).to_i32()
+        let paths = json_get_str(obj, "paths")
+        let pbytes = std.bytes.of_str(paths)
+        let rc = CpDrag.qa_simulate(wid, phase, x, y, mods, sim_t, pbytes.view_of())
+        let w = std.json.Writer.with_capacity(128u64)
+        w.begin_object()
+        w.field_bool("ok", rc >= 0)
+        w.field_i64("op", rc.to_i64())
+        w.end_object()
+        return .Some(w.finish())
+    }
+    if cmd == "drag_preview" {
+        let paths = json_get_str(obj, "paths")
+        let out_png = json_get_str(obj, "out")
+        let dark: i32 = if s.theme.dark { 1 } else { 0 }
+        let pb = std.bytes.of_str(paths)
+        let ob = std.bytes.of_str(out_png)
+        let ok = CpDrag.export_preview_png(pb.view_of(), ob.view_of(), dark) != 0
+        return .Some("{\"ok\":${if ok { "true" } else { "false" }}}")
+    }
+    if cmd == "drag_conflict_policy" {
+        let pol = cp.core.ascii_lower(json_get_str(obj, "policy").trim())
+        s.drag.conflict_override = match pol {
+            "replace" => .Some(.Replace)
+            "keep_both" => .Some(.KeepBoth)
+            "skip" => .Some(.Skip)
+            "cancel" => .Some(.Cancel)
+            _ => .None
+        }
+        return .Some("{\"ok\":true}")
+    }
+    .None
+}
+
+priv fn handle_qa_copy_line(
+    mut s: AppState,
+    line: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, CpCopy, CpDrag } {
+    let parsed = try std.json.Value.parse(line.trim())
+    let .Ok(obj) = parsed else { return .None }
+    let cmd = cp.core.ascii_lower(json_get_str(obj, "cmd").trim())
+
+    if cmd == "copy_conflict_policy" {
+        let pol = cp.core.ascii_lower(json_get_str(obj, "policy").trim())
+        s.copy_jobs.conflict_override = match pol {
+            "replace" => .Some(.Replace)
+            "keep_both" => .Some(.KeepBoth)
+            "skip" => .Some(.Skip)
+            "cancel" => .Some(.Cancel)
+            _ => .None
+        }
+        return .Some("{\"ok\":true}")
+    }
+    if cmd == "copy_cancel" {
+        update_copy_job_msg(mut s, .CancelActive)
+        let _ = copy_jobs_flush_and_drain(mut s)
+        return .Some("{\"ok\":true}")
+    }
+    if cmd == "copy_cancel_all" {
+        update_copy_job_msg(mut s, .CancelAll)
+        let _ = copy_jobs_flush_and_drain(mut s)
+        return .Some("{\"ok\":true}")
+    }
+    if cmd == "copy_dismiss_close" {
+        update_copy_job_msg(mut s, .DismissCloseWarning)
+        return .Some("{\"ok\":true}")
+    }
+    if cmd == "copy_confirm_close" {
+        update_copy_job_msg(mut s, .ConfirmCloseAndCancel)
+        let _ = copy_jobs_flush_and_drain(mut s)
+        return .Some("{\"ok\":true}")
+    }
+    if cmd == "copy_reset_panel_flag" {
+        s.copy_jobs.panel_ever_shown = false
+        return .Some("{\"ok\":true}")
+    }
+    if cmd == "copy_wait_idle" {
+        let ms = json_get_u64(obj, "timeout_ms", 10000u64).to_i32()
+        let ok = CpCopy.wait_idle(ms) != 0
+        let _ = copy_jobs_flush_and_drain(mut s)
+        return .Some("{\"ok\":${if ok { "true" } else { "false" }}}")
+    }
+    if cmd == "copy_cross_vol_move" {
+        let src = json_get_str(obj, "src")
+        let dst = json_get_str(obj, "dst")
+        copy_jobs_enqueue_with_conflicts(mut s, [src], dst, true, false, true)
+        return .Some("{\"ok\":true}")
+    }
+    if cmd == "clipboard_read" {
+        let _ = copy_jobs_flush_and_drain(mut s)
+        let (files, cc) = clipboard_read_native_files()
+        let (txt, _) = clipboard_read_native_text()
+        let w = std.json.Writer.with_capacity(512u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_i64("change_count", cc)
+        w.field_str("text", txt)
+        w.field("files", files)
+        w.end_object()
+        return .Some(w.finish())
+    }
+    if cmd == "clipboard_write_external_urls" {
+        let paths = json_get_str(obj, "paths")
+        let pb = std.bytes.of_str(paths)
+        let cc = CpCopy.pb_write_urls_only(pb.view_of())
+        return .Some("{\"ok\":true,\"change_count\":${cc}}")
+    }
+    if cmd == "clipboard_write_external_text" {
+        let txt = json_get_str(obj, "text")
+        let tb = std.bytes.of_str(txt)
+        let cc = CpCopy.pb_write_text(tb.view_of())
+        return .Some("{\"ok\":true,\"change_count\":${cc}}")
+    }
+    .None
+}
+
+pub fn QaServer.poll(
+    s: QaServer,
+    mut state: AppState,
+    mut cmds: ui.Cmds<AppMsg>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, CpDrag, CpPreview, CpCopy } {
+    let handled_any = false
+    for _ in 0u64..16u64 {
+        let client_res = try std.sys.Net.accept(s.listener)
+        let .Ok(client) = client_res else {
+            break
+        }
+        defer { std.sys.Net.close_quiet(move client) }
+        if (try std.sys.Net.set_nonblocking(client, false)) is .Err(_) {
+            continue
+        }
+        let rx = std.bytes.Bytes.with_capacity(1024u64)
+        let total_reads: u64 = 0u64
+        while total_reads < 64u64 {
+            let n_res = try std.sys.Net.recv_upto(client, mut rx, 4096u64)
+            let .Ok(n) = n_res else { break }
+            if n == 0u64 { break }
+            total_reads += 1u64
+            let text = rx.to_str() ?? ""
+            if text.contains("\n") {
+                let lines = text.split("\n")
+                for li in 0u64..lines.len() {
+                    let ln = lines[li].trim()
+                    if ln.is_empty() { continue }
+                    if !ln.contains("\"ping\"") && !ln.contains("\"state\"") && !ln.contains("\"inspect_tree\"") && !ln.contains("\"layout_audit\"") {
+                        handled_any = true
+                    }
+                    let reply = match handle_qa_drag_line(mut state, ln) {
+                        .Some(r) => r
+                        .None => match handle_qa_copy_line(mut state, ln) {
+                            .Some(r2) => r2
+                            .None => match handle_qa_preview_line(mut state, ln) {
+                                .Some(pr) => pr
+                                .None => handle_qa_line(mut state, mut cmds, ln)
+                            }
+                        }
+                    }
+                    let _ = copy_jobs_flush_and_drain(mut state)
+                    let out = std.bytes.of_str("${reply}\n")
+                    if (try std.sys.Net.send(client, out.view_of())) is .Err(_) {
+                        break
+                    }
+                }
+                rx.clear()
+                break
+            }
+        }
+    }
+    handled_any
+}

@@ -1,0 +1,1078 @@
+namespace crimsonpath
+
+priv fn fv_text(mut v: ui.View<AppMsg>, key: str, text: str, color: ui.Color, pt: f32, strong: bool) {
+    let style = v.style(ui.Style { color: .Some(color), font: ui.Font.sized(pt, if strong { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }) })
+    v.text_box(key, text, ui.Sizing.fill(), ui.Sizing.hug(), style)
+}
+
+priv fn fv_card(mut v: ui.View<AppMsg>, t: Theme, selected: bool) -> ui.Box {
+    let style = v.style(ui.Style {
+        bg: .Some(if selected { t.card_selected } else { t.card_bg }),
+        border: .Some(if selected { t.accent } else { chrome_soft_divider(t) }), border_w: 1.0,
+        hover_bg: .Some(t.card_hover), corners: .Squircle, radius: 11.0,
+    })
+    ui.Box { style, gap: 8.0, pad: ui.Insets.all(14.0) }
+}
+
+priv fn fv_button(mut v: ui.View<AppMsg>, key: str, label: str, t: Theme, primary: bool, move msg: AppMsg) {
+    let style = v.style(ui.Style {
+        bg: .Some(if primary { t.primary_fill } else { t.card_alt_bg }),
+        color: .Some(if primary { t.on_accent } else { t.text }),
+        hover_bg: .Some(if primary { t.accent_bright } else { t.sidebar_hover }),
+        radius: 7.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+    })
+    v.button_styled(key, label, style, move msg)
+}
+
+priv fn fv_pill(mut v: ui.View<AppMsg>, key: str, label: str, ink: ui.Color, bg: ui.Color) {
+    let style = v.style(ui.Style { color: .Some(ink), bg: .Some(bg), corners: .Capsule, pad: ui.Insets.xy(8.0, 3.0), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+    v.text_box(key, label, ui.Sizing.hug(), ui.Sizing.hug(), style)
+}
+
+priv fn fv_rect(mut v: ui.View<AppMsg>, key: str, color: ui.Color, w: ui.Sizing, h: f32) {
+    let style = v.style(ui.Style { bg: .Some(color), radius: 4.0 })
+    v.rect(key, ui.Box { style, w, h: ui.Sizing.fixed(h) })
+}
+
+priv fn fv_scroll(mut v: ui.View<AppMsg>, t: Theme) -> ui.Box {
+    let style = v.style(ui.Style { bg: .Some(t.canvas_bg) })
+    ui.Box { style, h: ui.Sizing.fill(), gap: 16.0, pad: ui.Insets.all(22.0) }
+}
+
+priv fn fv_columns(n: u64) -> Vec<ui.GridTrack> {
+    Vec.filled(n, ui.GridTrack.Fr { n: 1.0 })
+}
+
+priv fn fv_search(mut v: ui.View<AppMsg>, t: Theme, label: str, query: str, bookmarks: bool) {
+    let style = v.style(ui.Style { bg: .Some(t.field_bg), color: .Some(t.text), border: .Some(t.field_border), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 5.0) })
+    v.field("query", label, query, ui.FieldSpec { w: ui.Sizing.fill(), h: ui.Sizing.fixed(32.0), style }, { move text =>
+        if bookmarks { AppMsg.SetBookmarkQuery(text) } else { AppMsg.SetPkgQuery(text) }
+    })
+}
+
+priv fn fv_file_action(path: str) -> AppMsg {
+    let (category, _) = cp.core.classify_file(cp.core.path_basename(path), false)
+    if category == .Markdown { .OpenMarkdownFile(path.clone()) } else { .OpenPeek(path.clone()) }
+}
+
+priv fn fv_workspace_group(item: cp.core.WorkspaceItem) -> cp.core.WorkspaceTab {
+    if item.is_dir { .Folders } else if item.category == .Image { .Images } else { .Documents }
+}
+
+pub fn draw_workspace_view(s: AppState, ws_id: u64, mut v: ui.View<AppMsg>) {
+    let t = s.theme
+    let .Some(ws) = workspace_by_id(s, ws_id) else {
+        fv_text(mut v, "missing", "Workspace not found", t.text_muted, 14.0, false)
+        return
+    }
+    let groups: Vec<(cp.core.WorkspaceTab, str)> = [(.Folders, "Folders"), (.Images, "Images"), (.Documents, "Documents")]
+    let counts: Vec<u64> = [0u64, 0u64, 0u64]
+    let bytes = 0u64
+    for item in ws.items {
+        bytes += item.size_bytes
+        for i in 0u64..groups.len() {
+            if fv_workspace_group(item) == groups[i].0 { counts[i] += 1u64 }
+        }
+    }
+    let page = fv_scroll(mut v, t)
+    v.scroll("workspace_${ws_id}", page) { mut v =>
+        v.row("hero", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            fv_rect(mut v, "color", parse_hex_color(ws.color_hex, t.accent), ui.Sizing.fixed(9.0), 9.0)
+            fv_text(mut v, "title", ws.name, t.text, 22.0, true)
+            fv_button(mut v, "add", "Add…", t, true, .AddSelectedToWorkspace(ws_id))
+        }
+        let desc = if ws.description.is_empty() { "" } else { "${ws.description} · " }
+        let fc_word = if counts[0] == 1u64 { "folder" } else { "folders" }
+        let file_cnt = ws.items.len() - counts[0]
+        let fi_word = if file_cnt == 1u64 { "file" } else { "files" }
+        fv_text(mut v, "subtitle", "${desc}${counts[0]} ${fc_word}, ${file_cnt} ${fi_word} · ${cp.core.format_bytes(bytes)} · updated ${cp.core.format_relative_ns_in_tz(ws.updated_ns, s.now_ns, s.local_tz)}", t.text_muted, 12.5, false)
+        if ws.items.is_empty() {
+            views_draw_empty_workspace(s, ws, mut v)
+            return
+        }
+        v.row("tabs", ui.Box { gap: 5.0 }) { mut v =>
+            fv_button(mut v, "overview", "Overview  ${ws.items.len()}", t, s.ws_tab == .Overview, .SetWorkspaceTab(.Overview))
+            for i in 0u64..groups.len() {
+                let (tab, name) = groups[i]
+                fv_button(mut v, "tab_${i}", "${name}  ${counts[i]}", t, s.ws_tab == tab, .SetWorkspaceTab(tab))
+            }
+        }
+        for i in 0u64..groups.len() {
+            let (tab, name) = groups[i]
+            if s.ws_tab != .Overview && s.ws_tab != tab { continue }
+            if s.ws_tab == .Overview && counts[i] == 0u64 { continue }
+            v.row("heading_${i}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let st = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD) })
+                v.text("name", name, st)
+                fv_pill(mut v, "count", "${counts[i]}", t.text_secondary, t.card_alt_bg)
+            }
+            if counts[i] == 0u64 {
+                fv_text(mut v, "empty_${i}", "Nothing here yet", t.text_muted, 12.0, false)
+                continue
+            }
+            let columns = fv_columns(if s.win_w - s.sidebar_w < 680.0 { 2u64 } else { 3u64 })
+            v.grid("items_${i}", ui.Box { gap: 10.0 }, columns) { mut v =>
+                for item in ws.items {
+                    if fv_workspace_group(item) != tab { continue }
+                    let box = fv_card(mut v, t, false)
+                    v.col(item.path, box) { mut v =>
+                        if item.is_dir {
+                            v.on_click(.OpenFolderInActivePane(item.path.clone()))
+                            v.row("folder", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                draw_glass_folder_art(mut v, 54.0, 42.0)
+                                v.spacer("space", ui.Sizing.fill(), ui.Sizing.fixed(1.0))
+                                fv_button(mut v, "remove", "×", t, false, .RemoveFromWorkspace { ws_id, path: item.path.clone() })
+                            }
+                        } else if tab == .Images {
+                            v.on_click(.OpenPeek(item.path.clone()))
+                            let thumb_key = "thumb:${item.path}"
+                            let cache_key = if s.image_ids.contains_str(thumb_key) { thumb_key } else { "peek:${item.path}" }
+                            let slot_st = v.style(ui.Style { bg: .Some(t.card_alt_bg), border: .Some(t.hairline), border_w: 1.0, radius: 9.0, clip_children: true })
+                            v.col("preview_slot", ui.Box { style: slot_st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(108.0), align: .Center, justify: .Center }) { mut v =>
+                                if s.image_ids.lookup(cache_key) is .Some(image) {
+                                    let style = v.style(ui.Style { radius: 7.0 })
+                                    let (w, h) = s.image_dims.lookup(cache_key) ?? (160u32, 100u32)
+                                    let scale = std.num.min(180.0 / std.num.max(w, 1u32).to_f32(), 92.0 / std.num.max(h, 1u32).to_f32())
+                                    v.image_styled("thumb", ui.Size { w: w.to_f32() * scale, h: h.to_f32() * scale }, image, style)
+                                } else {
+                                    fv_pill(mut v, "badge", "IMAGE", t.blue, t.card_bg)
+                                }
+                            }
+                        } else {
+                            v.on_click(fv_file_action(item.path))
+                            let ext = cp.core.file_extension(item.path)
+                            let badge = cp.core.FileCategory.badge(item.category, ext)
+                            let badge_ink = parse_hex_color(cp.core.FileCategory.color_hex(item.category), t.accent)
+                            fv_pill(mut v, "format", badge, badge_ink, t.card_alt_bg)
+                        }
+                        fv_text(mut v, "name", item.label, t.text, 13.0, true)
+                        let size = cp.core.format_bytes(item.size_bytes)
+                        let item_word = if item.item_count == 1u64 { "item" } else { "items" }
+                        let detail = if item.is_dir { "${cp.core.format_count(item.item_count)} ${item_word} · ${size}" } else { size }
+                        fv_text(mut v, "size", detail, t.text_secondary, 12.0, false)
+                        let loc = if item.location_label == "~" { "Home" } else if item.location_label.starts_with("~/") { "Home › ${item.location_label[2u64..]}" } else { item.location_label.clone() }
+                        fv_text(mut v, "location", loc, t.text_muted, 11.5, false)
+                        if tab != .Images { fv_text(mut v, "modified", cp.core.format_relative_ns_in_tz(item.modified_ns, s.now_ns, s.local_tz), t.text_muted, 11.0, false) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn fv_bookmark(mut v: ui.View<AppMsg>, t: Theme, b: cp.core.BookmarkEntry, mode: cp.core.BookmarkViewMode, menu_open: bool) {
+    let card_style = v.style(ui.Style {
+        bg: .Some(t.glass_bg),
+        border: .Some(t.hairline), border_w: 1.0,
+        hover_bg: .Some(t.card_hover), radius: 13.0, squircle: true,
+    })
+    let card = ui.Box { style: card_style, h: if mode == .Cards { ui.Sizing.fixed(158.0) } else { ui.Sizing.hug() }, gap: 8.0, pad: ui.Insets.all(14.0) }
+    let accent = parse_hex_color(b.accent_hex, t.accent)
+    let title = if b.title.is_empty() { b.url } else { b.title }
+    v.col("link_${b.id}", card) { mut v =>
+        v.row("content", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.col("copy", ui.Box { gap: 4.0 }) { mut v =>
+                if mode == .Cards {
+                    v.row("domain_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        fv_rect(mut v, "dot", accent, ui.Sizing.fixed(6.0), 6.0)
+                        fv_pill(mut v, "domain", b.domain, t.text_secondary, t.card_alt_bg)
+                    }
+                }
+                fv_text(mut v, "title", title, t.text, if mode == .List { 13.0 } else { 15.0 }, true)
+                if mode != .Cards { fv_text(mut v, "site", b.domain, t.text_muted, 11.0, false) }
+            }
+            if mode != .Cards {
+                fv_button(mut v, "star", if b.favorite { "★" } else { "☆" }, t, b.favorite, .ToggleBookmarkFavorite(b.id))
+                fv_button(mut v, "open", "Open ↗", t, false, .OpenExternally(b.url.clone()))
+                fv_button(mut v, "delete", "×", t, false, .DeleteBookmark(b.id))
+            }
+        }
+        if mode != .List {
+            fv_pill(mut v, "category", b.category, t.accent, t.accent_soft)
+            if mode == .Headlines && !b.summary.is_empty() { fv_text(mut v, "summary", b.summary, t.text_secondary, 13.0, false) }
+            if !b.tags.is_empty() {
+                fv_text(mut v, "tags", "#${std.text.join(b.tags, "  #")}", t.text_muted, 11.0, false)
+            } else if mode == .Cards {
+                fv_text(mut v, "tags", "Untagged", t.text_muted, 11.0, false)
+            }
+        }
+        if mode == .Cards {
+            v.spacer("push", ui.Sizing.fill(), ui.Sizing.fill())
+            v.row("actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                fv_button(mut v, "star", if b.favorite { "★" } else { "☆" }, t, b.favorite, .ToggleBookmarkFavorite(b.id))
+                fv_button(mut v, "open", "Open ↗", t, false, .OpenExternally(b.url.clone()))
+                v.spacer("sp", ui.Sizing.fill(), ui.Sizing.fixed(1.0))
+                if menu_open {
+                    fv_button(mut v, "copy_url", "Copy URL", t, false, .CopyBookmarkUrl(b.id))
+                    let danger_btn = v.style(ui.Style { bg: .Some(t.danger_soft), hover_bg: .Some(t.danger), color: .Some(t.danger), radius: 7.0, pad: ui.Insets.xy(8.0, 4.0), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+                    v.button_styled("delete", "Delete", danger_btn, .DeleteBookmark(b.id))
+                }
+                fv_button(mut v, "more", "⋯", t, menu_open, .ToggleBookmarkMenu(b.id))
+            }
+        }
+    }
+}
+
+pub fn draw_bookmarks_view(s: AppState, mut v: ui.View<AppMsg>) {
+    let t = s.theme
+    let title = current_toolbar_title(s)
+    let query = cp.core.ascii_lower(s.bm_query.trim())
+    let links: Vec<cp.core.BookmarkEntry> = []
+    for b in s.bookmarks {
+        let in_scope = match s.active_tab {
+            .BookmarksFavourites => b.favorite,
+            .BookmarkCollection(i) => i < s.bookmark_collections.len() && b.collection == s.bookmark_collections[i],
+            _ => true,
+        }
+        let searchable = "${b.title} ${b.url} ${b.domain} ${b.category} ${b.summary} ${std.text.join(b.tags, " ")}"
+        if in_scope && (query.is_empty() || cp.core.ascii_lower(searchable).contains(query)) { links.push(b.clone()) }
+    }
+    let page = fv_scroll(mut v, t)
+    v.scroll("bookmarks", page) { mut v =>
+        v.row("header", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.col("heading", ui.Box { gap: 4.0 }) { mut v =>
+                fv_text(mut v, "title", title, t.text, 30.0, true)
+                fv_text(mut v, "count", "${links.len()} links", t.text_muted, 13.0, false)
+            }
+            fv_button(mut v, "paste", "⌘V pastes a link", t, false, .PasteUrlAsBookmark)
+            fv_button(mut v, "add", "+ Add Link", t, true, .OpenNewBookmarkModal)
+        }
+        v.row("controls", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            fv_search(mut v, t, "Search bookmarks", s.bm_query, true)
+            let modes: Vec<(cp.core.BookmarkViewMode, str)> = [(.Cards, "Cards"), (.Headlines, "Headlines"), (.List, "List")]
+            for (mode, label) in modes { fv_button(mut v, label, label, t, s.bm_view == mode, .SetBookmarkView(mode)) }
+        }
+        if links.is_empty() { fv_text(mut v, "empty", "No bookmarks match this view", t.text_muted, 13.0, false) }
+        let cols = fv_columns(if s.bm_view == .Cards { 3u64 } else { 1u64 })
+        v.grid("links", ui.Box { gap: if s.bm_view == .List { 4.0 } else { 12.0 } }, cols) { mut v =>
+            for b in links { fv_bookmark(mut v, t, b, s.bm_view, s.bm_menu_id == .Some(b.id)) }
+        }
+    }
+}
+
+pub fn fv_duplicate_original_path(dup_path: str) -> str {
+    let dir = cp.core.path_parent(dup_path)
+    let base = cp.core.path_basename(dup_path)
+    let stem = base.clone()
+    let ext = ""
+    let dot_i = base.len()
+    while dot_i > 0u64 {
+        dot_i -= 1u64
+        if base.byte(dot_i) == '.' {
+            if dot_i > 0u64 {
+                let s_v: view str = base[0u64..dot_i]
+                stem = s_v.to_owned()
+                let e_v: view str = base[(dot_i + 1u64)..]
+                ext = e_v.to_owned()
+            }
+            break
+        }
+    }
+    let clean_stem = stem.clone()
+    if (try stem.find(" (")) is .Ok(pos) && stem.ends_with(")") {
+        let s: view str = stem[0u64..pos]
+        clean_stem = s.to_owned()
+    } else if stem.ends_with(" copy") && stem.len() > 5u64 {
+        let s: view str = stem[0u64..(stem.len() - 5u64)]
+        clean_stem = s.to_owned()
+    }
+    let orig_name = if ext.is_empty() { clean_stem.clone() } else { "${clean_stem}.${ext}" }
+    cp.core.join_path(dir, orig_name)
+}
+
+pub fn draw_smart_clean_view(s: AppState, mut v: ui.View<AppMsg>) {
+    pages_draw_smart_clean_view(s, mut v)
+}
+
+pub fn draw_installed_view(s: AppState, mut v: ui.View<AppMsg>) {
+    pages_draw_installed_view(s, mut v)
+}
+
+priv fn fv_ai_truncate_middle(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes || max_bytes < 10u64 {
+        return text.clone()
+    }
+    let head = text.floor_char_boundary((max_bytes - 3u64) / 2u64)
+    let tail_start = text.floor_char_boundary(text.len() - (max_bytes - 3u64 - head))
+    "${text[0u64..head]}…${text[tail_start..]}"
+}
+
+priv fn fv_ai_truncate_end(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes || max_bytes < 4u64 {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(max_bytes - 1u64)
+    "${text[0u64..cut]}…"
+}
+
+pub fn fv_ai_card_active_30d(card: cp.tools.AiAgentCard, now_ns: i64) -> bool {
+    if card.tokens_30d > 0u64 || card.sessions_30d > 0u64 || card.messages_30d > 0u64 || card.prompts_30d > 0u64 {
+        return true
+    }
+    if card.last_active_ns <= 0i64 {
+        return false
+    }
+    if now_ns >= card.last_active_ns {
+        return (now_ns - card.last_active_ns) < 30i64 * 86_400_000_000_000i64
+    }
+    (card.last_active_ns - now_ns) < 86_400_000_000_000i64
+}
+
+pub fn fv_ai_agent_grid_cols(count: u64, available_w: f32) -> u64 {
+    if count <= 1u64 {
+        return 1u64
+    }
+    if count == 2u64 || count == 4u64 {
+        return if available_w >= 520.0 { 2u64 } else { 1u64 }
+    }
+    if available_w >= 840.0 { 3u64 } else if available_w >= 520.0 { 2u64 } else { 1u64 }
+}
+
+priv fn fv_ai_elevated_card(mut v: ui.View<AppMsg>, t: Theme, selected: bool, pad_px: f32, gap_px: f32) -> ui.Box {
+    let style = v.style(ui.Style {
+        bg: .Some(if selected { t.card_selected } else { t.card_bg }),
+        border: .Some(if selected { t.accent } else { chrome_soft_divider(t) }),
+        border_w: 1.0,
+        hover_bg: .Some(t.card_hover),
+        corners: .Squircle,
+        radius: 14.0,
+        shadow_blur: if t.dark { 14.0 } else { 10.0 },
+        shadow_dy: if t.dark { 4.0 } else { 2.0 },
+        shadow_alpha: if t.dark { 0.24 } else { 0.055 },
+    })
+    ui.Box { style, gap: gap_px, pad: ui.Insets.all(pad_px) }
+}
+
+priv fn fv_ai_agent_icon(id: str) -> IconKind {
+    if id == "augment" { .Sparkles }
+    else if id == "claude" { .Bot }
+    else if id == "codex" { .Terminal }
+    else if id == "opencode" { .Terminal }
+    else if id == "cursor" { .Code }
+    else if id == "grok" { .Cpu }
+    else if id == "gemini" { .Globe }
+    else { .Bot }
+}
+
+priv fn fv_ai_agent_color(id: str, t: Theme) -> ui.Color {
+    if id == "augment" { ui.Color.from_rgb(if t.dark { 0x34d399u32 } else { 0x059669u32 }, 1.0) }
+    else if id == "claude" { ui.Color.from_rgb(if t.dark { 0xe07a48u32 } else { 0xc2592bu32 }, 1.0) }
+    else if id == "codex" { ui.Color.from_rgb(if t.dark { 0x38bdf8u32 } else { 0x0284c7u32 }, 1.0) }
+    else if id == "opencode" { ui.Color.from_rgb(if t.dark { 0x2dd4bfu32 } else { 0x0d9488u32 }, 1.0) }
+    else if id == "cursor" { ui.Color.from_rgb(if t.dark { 0x818cf8u32 } else { 0x4f46e5u32 }, 1.0) }
+    else if id == "grok" { ui.Color.from_rgb(if t.dark { 0xa78bfau32 } else { 0x7c3aedu32 }, 1.0) }
+    else if id == "gemini" { ui.Color.from_rgb(if t.dark { 0x60a5fau32 } else { 0x2563ebu32 }, 1.0) }
+    else { t.accent }
+}
+
+priv fn fv_ai_status_badge(last_active_ns: i64, now_ns: i64, tz: cp.core.LocalTimeZone, t: Theme) -> (str, ui.Color, ui.Color, ui.Color) {
+    if last_active_ns <= 0i64 {
+        return ("Installed", t.text_muted, t.card_alt_bg, t.text_muted)
+    }
+    let diff_s = if now_ns > last_active_ns { (now_ns - last_active_ns) / 1_000_000_000i64 } else { 0i64 }
+    if diff_s < 86400i64 {
+        return ("Active today", t.green, t.green_soft, t.green)
+    }
+    let days = diff_s / 86400i64
+    if days <= 7i64 {
+        return ("${days}d ago", t.accent, t.accent_soft, t.accent)
+    }
+    if days <= 30i64 {
+        let dot_col = ui.Color.from_rgb(if t.dark { 0xfbbf24u32 } else { 0xb45309u32 }, 1.0)
+        return ("${days}d ago", t.text_secondary, t.card_alt_bg, dot_col)
+    }
+    let rel = cp.core.format_relative_ns_in_tz(last_active_ns, now_ns, tz)
+    ("Idle · ${rel}", t.text_muted, t.card_alt_bg, t.text_muted)
+}
+
+priv fn fv_ai_status_pill(mut v: ui.View<AppMsg>, key: str, label: str, ink: ui.Color, bg: ui.Color, dot_col: ui.Color) {
+    let pill_st = v.style(ui.Style { bg: .Some(bg), corners: .Capsule, pad: ui.Insets.xy(8.0, 3.0) })
+    let dot_st = v.style(ui.Style { bg: .Some(dot_col), corners: .Capsule })
+    let txt_st = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+    v.row(key, ui.Box { style: pill_st, w: ui.Sizing.hug(), gap: 5.0, align: .Center }) { mut v =>
+        v.rect("dot", ui.Box { style: dot_st, w: ui.Sizing.fixed(6.0), h: ui.Sizing.fixed(6.0) })
+        v.text("lbl", label, txt_st)
+    }
+}
+
+priv fn fv_ai_count_badge(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    icon: IconKind,
+    count: u64,
+    unit_singular: str,
+    unit_plural: str,
+    desc: str,
+    active: bool,
+    t: Theme,
+    move msg: AppMsg,
+) {
+    let ink = if active { t.accent } else if count > 0u64 { t.text_secondary } else { t.text_muted }
+    let bg = if active { t.accent_soft } else { t.card_alt_bg }
+    let bdr = if active { t.accent } else { chrome_soft_divider(t) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(if active { t.accent_soft } else { t.sidebar_hover }),
+        border: .Some(bdr),
+        border_w: 1.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(8.0, 3.5),
+    })
+    let txt = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+    let unit = if count == 1u64 { unit_singular } else { unit_plural }
+    v.row(key, ui.Box { style: st, w: ui.Sizing.hug(), gap: 4.0, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, desc)
+        icon_view_weighted(mut v, "ic", icon, 13.0, 11.5, ui.FACE_MEDIUM, ink)
+        v.text("n", "${count} ${unit}", txt)
+    }
+}
+
+priv fn fv_ai_sparkline(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    values: Vec<u64>,
+    period: cp.core.UsagePeriod,
+    has_token_logs: bool,
+    unit_label: str,
+    color: ui.Color,
+    t: Theme,
+) {
+    let n = if values.len() > 0u64 { values.len() } else { 30u64 }
+    let peak = 0u64
+    for i in 0u64..values.len() {
+        peak = std.num.max(peak, values[i])
+    }
+    let active_start = match period {
+        .Today => if n > 0u64 { n - 1u64 } else { 0u64 }
+        .Week => if n >= 7u64 { n - 7u64 } else { 0u64 }
+        .Month => 0u64
+    }
+    let well_bg = if t.dark {
+        ui.Color.from_rgb(0xffffffu32, 0.035)
+    } else {
+        ui.Color.from_rgb(0x000000u32, 0.025)
+    }
+    let well_st = v.style(ui.Style {
+        bg: .Some(well_bg),
+        border: .Some(chrome_soft_divider(t)),
+        border_w: 0.75,
+        corners: .Squircle,
+        radius: 10.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let tracks = fv_columns(n)
+    v.col(key, ui.Box { style: well_st, gap: 5.0 }) { mut v =>
+        v.grid("bars", ui.Box { gap: 3.0, pad: ui.Insets.xy(0.0, 2.0) }, tracks) { mut v =>
+            for i in 0u64..n {
+                let val = if i < values.len() { values[i] } else { 0u64 }
+                v.col("b_${i}", ui.Box { h: ui.Sizing.fixed(44.0), w: ui.Sizing.fill(), justify: .End }) { mut v =>
+                    if val > 0u64 && peak > 0u64 {
+                        let raw_h = (val.to_f32() / peak.to_f32()) * 40.0
+                        let bar_h = std.num.clamp(raw_h, 4.0, 40.0)
+                        let in_window = i >= active_start
+                        let is_last = i + 1u64 == n
+                        let bar_col = if in_window {
+                            if is_last || val == peak { color } else { color.with_alpha(if t.dark { 0.88 } else { 0.90 }) }
+                        } else {
+                            color.with_alpha(if t.dark { 0.42 } else { 0.44 })
+                        }
+                        let bst = v.style(ui.Style { bg: .Some(bar_col), radius: 2.0 })
+                        v.rect("fill", ui.Box { style: bst, w: ui.Sizing.fill(), h: ui.Sizing.fixed(bar_h) })
+                    } else {
+                        let zst = v.style(ui.Style { bg: .Some(t.hairline.with_alpha(0.7)), radius: 1.0 })
+                        v.rect("zero", ui.Box { style: zst, w: ui.Sizing.fill(), h: ui.Sizing.fixed(2.0) })
+                    }
+                }
+            }
+        }
+        v.row("axis", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            let ast = v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font.sized(10.0, ui.FACE_REGULAR) })
+            let left_lbl = if n >= 30u64 { "30d ago" } else { "${n}d" }
+            let peak_txt = if has_token_logs { cp.core.format_tokens_short(peak) } else { cp.core.format_count(peak) }
+            let mid_lbl = if peak > 0u64 { "${unit_label} · peak ${peak_txt}" } else { unit_label }
+            v.text("l", left_lbl, ast)
+            v.spacer("s1", ui.Sizing.fill(), ui.Sizing.fixed(1.0))
+            v.text("m", mid_lbl, ast)
+            v.spacer("s2", ui.Sizing.fill(), ui.Sizing.fixed(1.0))
+            v.text("r", "Today", ast)
+        }
+    }
+}
+
+priv fn fv_ai_agent_card(
+    mut v: ui.View<AppMsg>,
+    s: AppState,
+    card: cp.tools.AiAgentCard,
+    period: cp.core.UsagePeriod,
+) {
+    let t = s.theme
+    let target = "agent:${card.id}"
+    let expanded = s.ai_detail_target == target
+    let accent = fv_ai_agent_color(card.id, t)
+    let box = fv_ai_elevated_card(mut v, t, expanded, 16.0, 10.0)
+    let (status_lbl, status_ink, status_bg, status_dot) = fv_ai_status_badge(card.last_active_ns, s.now_ns, s.local_tz, t)
+    let last_rel = if card.last_active_ns > 0i64 { cp.core.format_relative_ns_in_tz(card.last_active_ns, s.now_ns, s.local_tz) } else { "never" }
+    let chart_vals = if !card.daily_30d.is_empty() { card.daily_30d } else { card.daily_14d }
+    let today_val = if !chart_vals.is_empty() { chart_vals[chart_vals.len() - 1u64] } else { 0u64 }
+
+    v.col("agent_${card.id}", box) { mut v =>
+        // Row 1: Tinted agent badge + name + status pill
+        v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            let ico_bg = v.style(ui.Style {
+                bg: .Some(accent.with_alpha(if t.dark { 0.18 } else { 0.11 })),
+                border: .Some(accent.with_alpha(if t.dark { 0.30 } else { 0.22 })),
+                border_w: 1.0,
+                corners: .Squircle,
+                radius: 9.0,
+            })
+            v.row("ico_wrap", ui.Box { style: ico_bg, w: ui.Sizing.fixed(32.0), h: ui.Sizing.fixed(32.0), align: .Center, justify: .Center }) { mut v =>
+                icon_view_weighted(mut v, "ico", fv_ai_agent_icon(card.id), 19.0, 15.5, ui.FACE_SEMIBOLD, accent)
+            }
+            let name_st = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(15.5, ui.FACE_SEMIBOLD) })
+            v.text("name", card.name, name_st)
+            v.spacer("sp", ui.Sizing.fill(), ui.Sizing.fixed(1.0))
+            fv_ai_status_pill(mut v, "status", status_lbl, status_ink, status_bg, status_dot)
+        }
+
+        // Row 2: Hero stat + honest context line
+        let unit_st = v.style(ui.Style { color: .Some(t.text_muted), pad: ui.Insets { top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 }, font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+        if card.has_token_logs {
+            let primary_tok = match period {
+                .Today => today_val
+                .Week => card.tokens_7d
+                .Month => card.tokens_30d
+            }
+            let unit_lbl = match period {
+                .Today => "tokens today"
+                .Week => "tokens (7d)"
+                .Month => "tokens (30d)"
+            }
+            let big_st = v.style(ui.Style { color: .Some(if primary_tok == 0u64 { t.text_secondary } else { t.text }), font: ui.Font.sized(27.0, ui.FACE_SEMIBOLD) })
+            v.row("metric", ui.Box { gap: 6.0, align: .End }) { mut v =>
+                v.text("num", cp.core.format_tokens_short(primary_tok), big_st)
+                v.text("unit", unit_lbl, unit_st)
+            }
+            let sess_part = if card.sessions_30d > 0u64 {
+                " · ${card.sessions_30d} ${if card.sessions_30d == 1u64 { "session" } else { "sessions" }}"
+            } else if card.total_sessions > 0u64 {
+                " · ${card.total_sessions} ${if card.total_sessions == 1u64 { "total session" } else { "total sessions" }}"
+            } else {
+                ""
+            }
+            let sub = "7d: ${cp.core.format_tokens_short(card.tokens_7d)} · 30d: ${cp.core.format_tokens_short(card.tokens_30d)}${sess_part}"
+            fv_text(mut v, "sub", sub, t.text_secondary, 12.0, false)
+        } else {
+            let (primary_n, unit_lbl) = match period {
+                .Today => (today_val, if today_val == 1u64 { "session today" } else { "sessions today" })
+                .Week => if card.sessions_7d > 0u64 {
+                    (card.sessions_7d, if card.sessions_7d == 1u64 { "session (7d)" } else { "sessions (7d)" })
+                } else if card.sessions_30d > 0u64 {
+                    (card.sessions_30d, if card.sessions_30d == 1u64 { "session (30d)" } else { "sessions (30d)" })
+                } else {
+                    (card.total_sessions, if card.total_sessions == 1u64 { "total session" } else { "total sessions" })
+                }
+                .Month => (card.sessions_30d, if card.sessions_30d == 1u64 { "session (30d)" } else { "sessions (30d)" })
+            }
+            let big_st = v.style(ui.Style { color: .Some(if primary_n == 0u64 { t.text_secondary } else { t.text }), font: ui.Font.sized(27.0, ui.FACE_SEMIBOLD) })
+            v.row("metric", ui.Box { gap: 6.0, align: .End }) { mut v =>
+                v.text("num", cp.core.format_count(primary_n), big_st)
+                v.text("unit", unit_lbl, unit_st)
+            }
+            let msg_part = if card.messages_30d > 0u64 {
+                " · ${cp.core.format_tokens_short(card.messages_30d)} msgs"
+            } else {
+                ""
+            }
+            let sub = "7d: ${card.sessions_7d} · 30d: ${card.sessions_30d}${msg_part} · ${last_rel}"
+            fv_text(mut v, "sub", sub, t.text_secondary, 12.0, false)
+        }
+
+        // Row 3: Recessed 30-day bar chart
+        let chart_lbl = if card.has_token_logs { "daily tokens" } else { "daily sessions" }
+        fv_ai_sparkline(mut v, "spark", chart_vals, period, card.has_token_logs, chart_lbl, accent, t)
+
+        // Row 4: Labeled setup-files & MCP-servers badges (click to inspect details)
+        v.row("badges", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            fv_ai_count_badge(
+                mut v,
+                "files_badge",
+                .FileText,
+                card.setup_files.len(),
+                "file",
+                "files",
+                "${card.name} setup files (${card.setup_files.len()})",
+                expanded && s.ai_detail_kind == "files",
+                t,
+                .ToggleAiDetail { target: target.clone(), kind: "files" },
+            )
+            fv_ai_count_badge(
+                mut v,
+                "mcp_badge",
+                .Cpu,
+                card.mcp_servers.len(),
+                "MCP",
+                "MCP",
+                "${card.name} MCP servers (${card.mcp_servers.len()})",
+                expanded && s.ai_detail_kind == "mcp",
+                t,
+                .ToggleAiDetail { target: target.clone(), kind: "mcp" },
+            )
+            v.spacer("sp", ui.Sizing.fill(), ui.Sizing.fixed(1.0))
+            let kind_lbl = if card.has_token_logs { "Token logs" } else { "Local activity" }
+            let kind_st = v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+            v.text("src", kind_lbl, kind_st)
+        }
+    }
+}
+
+priv fn fv_ai_detail_panel(
+    mut v: ui.View<AppMsg>,
+    s: AppState,
+    title: str,
+    target: str,
+    active_kind: str,
+    setup_files: Vec<cp.core.AgentSetupFile>,
+    mcp_servers: Vec<cp.core.McpServerInfo>,
+) {
+    let t = s.theme
+    let box = fv_ai_elevated_card(mut v, t, true, 16.0, 10.0)
+    v.col("detail_${target}", box) { mut v =>
+        v.row("header", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let title_st = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD) })
+            v.text("title", title, title_st)
+            fv_ai_count_badge(
+                mut v,
+                "tab_files",
+                .FileText,
+                setup_files.len(),
+                "file",
+                "files",
+                "Setup files (${setup_files.len()})",
+                active_kind == "files",
+                t,
+                .ToggleAiDetail { target: target.clone(), kind: "files" },
+            )
+            fv_ai_count_badge(
+                mut v,
+                "tab_mcp",
+                .Cpu,
+                mcp_servers.len(),
+                "MCP",
+                "MCP",
+                "MCP servers (${mcp_servers.len()})",
+                active_kind == "mcp",
+                t,
+                .ToggleAiDetail { target: target.clone(), kind: "mcp" },
+            )
+            v.spacer("sp", ui.Sizing.fill(), ui.Sizing.fixed(1.0))
+            fv_button(mut v, "close", "×", t, false, .ToggleAiDetail { target: "", kind: "" })
+        }
+        fv_rect(mut v, "sep", t.hairline, ui.Sizing.fill(), 1.0)
+        if active_kind == "mcp" {
+            if mcp_servers.is_empty() {
+                fv_text(mut v, "empty_mcp", "No MCP servers configured here.", t.text_muted, 12.0, false)
+            } else {
+                for i in 0u64..mcp_servers.len() {
+                    let srv = mcp_servers[i]
+                    v.row("mcp_${i}", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(2.0, 2.0) }) { mut v =>
+                        icon_view_weighted(mut v, "ic", .Cpu, 15.0, 13.0, ui.FACE_MEDIUM, t.accent)
+                        let nst = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) })
+                        v.text("name", srv.name, nst)
+                        if !srv.command.is_empty() {
+                            let cst = v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+                            v.text("cmd", srv.command, cst)
+                        }
+                        v.spacer("sp", ui.Sizing.fill(), ui.Sizing.fixed(1.0))
+                        fv_pill(mut v, "scope", "${srv.agent} · ${srv.scope}", t.text_secondary, t.card_alt_bg)
+                    }
+                }
+            }
+        } else {
+            if setup_files.is_empty() {
+                fv_text(mut v, "empty_files", "No setup files found here.", t.text_muted, 12.0, false)
+            } else {
+                for i in 0u64..setup_files.len() {
+                    let file = setup_files[i]
+                    let compact = cp.core.compact_path(file.path, s.home_dir)
+                    v.row("file_${i}", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(2.0, 2.0) }) { mut v =>
+                        icon_view_weighted(mut v, "ic", .FileText, 15.0, 13.0, ui.FACE_MEDIUM, t.text_secondary)
+                        fv_button(mut v, "open", file.name, t, false, fv_file_action(file.path))
+                        if compact != file.name {
+                            fv_text(mut v, "path", compact, t.text_muted, 11.5, false)
+                        } else {
+                            fv_text(mut v, "agent", file.agent, t.text_muted, 11.5, false)
+                        }
+                        v.spacer("sp", ui.Sizing.fill(), ui.Sizing.fixed(1.0))
+                        fv_pill(mut v, "sz", cp.core.format_bytes(file.size_bytes), t.text_secondary, t.card_alt_bg)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn fv_ai_project_sessions(dash: cp.tools.AiDashboard, path: str) -> u64 {
+    for act in dash.project_activity {
+        if act.path == path {
+            return act.sessions_30d
+        }
+    }
+    0u64
+}
+
+pub fn draw_ai_agents_view(s: AppState, mut v: ui.View<AppMsg>) {
+    let t = s.theme
+    let ai = s.ai_snapshot
+    let dash = s.ai_dashboard
+    let cards = dash.agent_cards
+    let active_cards: Vec<cp.tools.AiAgentCard> = []
+    let older_cards: Vec<cp.tools.AiAgentCard> = []
+    for i in 0u64..cards.len() {
+        if fv_ai_card_active_30d(cards[i], s.now_ns) {
+            active_cards.push(cards[i].clone())
+        } else {
+            older_cards.push(cards[i].clone())
+        }
+    }
+    let available = s.win_w - s.sidebar_w
+    let page = fv_scroll(mut v, t)
+    v.scroll("ai_agents", page) { mut v =>
+        // 1. Clean page header with segmented period control & Refresh pill
+        v.row("header", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.col("heading", ui.Box { gap: 3.0 }) { mut v =>
+                fv_text(mut v, "title", "AI Agents", t.text, 23.0, true)
+                let sub = if cards.is_empty() {
+                    "No local AI coding agents detected"
+                } else if active_cards.is_empty() {
+                    "No activity in last 30d · ${older_cards.len()} older installed"
+                } else if older_cards.is_empty() {
+                    "${active_cards.len()} active in last 30d · local read-only telemetry"
+                } else {
+                    "${active_cards.len()} active in last 30d · ${older_cards.len()} older installed · local read-only"
+                }
+                fv_text(mut v, "subtitle", sub, t.text_muted, 12.0, false)
+            }
+            v.spacer("sp", ui.Sizing.fill(), ui.Sizing.fixed(1.0))
+            let seg_outer = v.style(ui.Style {
+                bg: .Some(t.card_alt_bg),
+                border: .Some(chrome_soft_divider(t)),
+                border_w: 1.0,
+                corners: .Capsule,
+                pad: ui.Insets.all(3.0),
+            })
+            v.row("period_seg", ui.Box { style: seg_outer, w: ui.Sizing.hug(), gap: 2.0, align: .Center }) { mut v =>
+                let periods: Vec<(cp.core.UsagePeriod, str)> = [(.Today, "Today"), (.Week, "7d"), (.Month, "30d")]
+                for (period, label) in periods {
+                    let selected = ai.period == period
+                    let seg_bg = if selected {
+                        if t.dark { ui.Color.from_rgb(0xffffffu32, 0.16) } else { t.card_bg }
+                    } else {
+                        ui.Color.clear()
+                    }
+                    let seg_hov = if selected { seg_bg } else { t.sidebar_hover }
+                    let seg_st = v.style(ui.Style {
+                        bg: .Some(seg_bg),
+                        hover_bg: .Some(seg_hov),
+                        color: .Some(if selected { t.text } else { t.text_secondary }),
+                        border: .Some(if selected { chrome_soft_divider(t) } else { ui.Color.clear() }),
+                        border_w: if selected { 0.75 } else { 0.0 },
+                        shadow_blur: if selected && !t.dark { 4.0 } else { 0.0 },
+                        shadow_dy: if selected && !t.dark { 1.0 } else { 0.0 },
+                        shadow_alpha: if selected && !t.dark { 0.08 } else { 0.0 },
+                        corners: .Capsule,
+                        pad: ui.Insets.xy(11.0, 4.5),
+                        font: ui.Font.sized(12.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }),
+                    })
+                    v.button_styled("p_${label}", label, seg_st, .SetAiPeriod(period))
+                }
+            }
+            let ref_st = v.style(ui.Style {
+                bg: .Some(t.card_bg),
+                hover_bg: .Some(t.sidebar_hover),
+                border: .Some(chrome_soft_divider(t)),
+                border_w: 1.0,
+                corners: .Capsule,
+                pad: ui.Insets.xy(11.0, 5.5),
+            })
+            let ref_txt = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+            v.row("refresh", ui.Box { style: ref_st, w: ui.Sizing.hug(), gap: 5.0, align: .Center }) { mut v =>
+                v.on_click(.RescanAiAgents)
+                v.describe(0u8, "Refresh AI agents telemetry")
+                icon_view_weighted(mut v, "ic", .RefreshCw, 13.0, 12.0, ui.FACE_MEDIUM, t.text_secondary)
+                v.text("lbl", "Refresh", ref_txt)
+            }
+        }
+
+        // 2. Active Agents in Last 30 Days — graphs ONLY for recently active agents
+        if active_cards.is_empty() {
+            let empty_card = fv_ai_elevated_card(mut v, t, false, 16.0, 8.0)
+            v.col("no_agents", empty_card) { mut v =>
+                let msg = if older_cards.is_empty() {
+                    "No local AI coding agents found in your home directory."
+                } else {
+                    "No AI coding activity detected in the last 30 days."
+                }
+                fv_text(mut v, "msg", msg, t.text_muted, 13.0, false)
+            }
+        } else {
+            let cols_n = fv_ai_agent_grid_cols(active_cards.len(), available)
+            let agent_cols = fv_columns(cols_n)
+            v.grid("agent_cards", ui.Box { gap: 14.0 }, agent_cols) { mut v =>
+                for i in 0u64..active_cards.len() {
+                    fv_ai_agent_card(mut v, s, active_cards[i], ai.period)
+                }
+            }
+        }
+
+        // Compact pill strip for older installed agents (>30d inactive — no graph cards)
+        if !older_cards.is_empty() {
+            let bar_st = v.style(ui.Style {
+                bg: .Some(t.card_bg),
+                border: .Some(chrome_soft_divider(t)),
+                border_w: 1.0,
+                corners: .Squircle,
+                radius: 12.0,
+                pad: ui.Insets.xy(14.0, 9.0),
+            })
+            v.row("older_agents", ui.Box { style: bar_st, gap: 8.0, align: .Center }) { mut v =>
+                let lbl_st = v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font.sized(11.5, ui.FACE_MEDIUM) })
+                v.text("lbl", "Inactive (30d+)", lbl_st)
+                for i in 0u64..older_cards.len() {
+                    let oc = older_cards[i]
+                    let accent = fv_ai_agent_color(oc.id, t)
+                    let tgt = "agent:${oc.id}"
+                    let selected = s.ai_detail_target == tgt
+                    let rel = if oc.last_active_ns > 0i64 { cp.core.format_relative_ns_in_tz(oc.last_active_ns, s.now_ns, s.local_tz) } else { "installed" }
+                    let pill_st = v.style(ui.Style {
+                        bg: .Some(if selected { t.accent_soft } else { t.card_alt_bg }),
+                        hover_bg: .Some(t.sidebar_hover),
+                        border: .Some(if selected { t.accent } else { chrome_soft_divider(t) }),
+                        border_w: 1.0,
+                        corners: .Capsule,
+                        pad: ui.Insets.xy(10.0, 4.0),
+                    })
+                    let p_name = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(11.5, ui.FACE_MEDIUM) })
+                    let p_meta = v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+                    v.row("older_${oc.id}", ui.Box { style: pill_st, w: ui.Sizing.hug(), gap: 6.0, align: .Center }) { mut v =>
+                        v.on_click(.ToggleAiDetail { target: tgt.clone(), kind: "files" })
+                        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "${oc.name} inactive (${rel})")
+                        icon_view_weighted(mut v, "ic", fv_ai_agent_icon(oc.id), 13.0, 11.5, ui.FACE_MEDIUM, accent)
+                        v.text("n", oc.name, p_name)
+                        v.text("m", "· ${rel} · ${oc.setup_files.len()} files · ${oc.mcp_servers.len()} MCP", p_meta)
+                    }
+                }
+            }
+        }
+
+        // Expanded setup-files / MCP details for clicked agent card or older pill
+        if s.ai_detail_target.starts_with("agent:") {
+            for i in 0u64..cards.len() {
+                let c = cards[i]
+                let tgt = "agent:${c.id}"
+                if s.ai_detail_target == tgt {
+                    fv_ai_detail_panel(
+                        mut v,
+                        s,
+                        "${c.name} · Configuration",
+                        tgt,
+                        s.ai_detail_kind,
+                        c.setup_files,
+                        c.mcp_servers,
+                    )
+                }
+            }
+        }
+
+        // 3. Active Projects (empty zero-activity directories suppressed; configured & active repos ranked first)
+        let active_proj_idxs: Vec<u64> = []
+        for i in 0u64..ai.projects.len() {
+            let p = ai.projects[i]
+            if p.is_global {
+                continue
+            }
+            let p_sess = fv_ai_project_sessions(dash, p.path)
+            if !p.setup_files.is_empty() || !p.mcp_servers.is_empty() || p.tokens > 0u64 || p_sess > 0u64 || p.port.is_some() {
+                active_proj_idxs.push(i)
+            }
+        }
+        active_proj_idxs.sort_by(|a_idx: u64, b_idx: u64| -> std.Ordering {
+            let pa = ai.projects[a_idx]
+            let pb = ai.projects[b_idx]
+            let a_cfg = !pa.setup_files.is_empty() || !pa.mcp_servers.is_empty() || pa.tokens > 0u64 || pa.port.is_some()
+            let b_cfg = !pb.setup_files.is_empty() || !pb.mcp_servers.is_empty() || pb.tokens > 0u64 || pb.port.is_some()
+            if a_cfg && !b_cfg { .Less }
+            else if !a_cfg && b_cfg { .Greater }
+            else if pa.tokens > pb.tokens { .Less }
+            else if pa.tokens < pb.tokens { .Greater }
+            else if (pa.setup_files.len() + pa.mcp_servers.len()) > (pb.setup_files.len() + pb.mcp_servers.len()) { .Less }
+            else if (pa.setup_files.len() + pa.mcp_servers.len()) < (pb.setup_files.len() + pb.mcp_servers.len()) { .Greater }
+            else { .Equal }
+        })
+        v.row("projects_heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.col("heading", ui.Box { gap: 2.0 }) { mut v =>
+                fv_text(mut v, "title", "Projects · ${active_proj_idxs.len()}", t.text, 17.0, true)
+                fv_text(mut v, "subtitle", "Repositories with agent setup files, MCP servers, or recent activity", t.text_muted, 12.0, false)
+            }
+            fv_button(mut v, "add", "+ Add Project…", t, true, .OpenAddAiProjectModal)
+        }
+        if active_proj_idxs.is_empty() {
+            fv_text(mut v, "no_projects", "No active agent projects detected yet.", t.text_muted, 12.5, false)
+        } else {
+            let proj_cols = fv_columns(if available >= 780.0 { 3u64 } else if available >= 500.0 { 2u64 } else { 1u64 })
+            v.grid("projects", ui.Box { gap: 12.0 }, proj_cols) { mut v =>
+                for idx_pos in 0u64..active_proj_idxs.len() {
+                    let pi = active_proj_idxs[idx_pos]
+                    let p = ai.projects[pi]
+                    let p_sess = fv_ai_project_sessions(dash, p.path)
+                    let tgt = "proj:${pi}"
+                    let expanded = s.ai_detail_target == tgt
+                    let card = fv_ai_elevated_card(mut v, t, expanded, 14.0, 7.0)
+                    v.col("project_${pi}", card) { mut v =>
+                        v.row("identity", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            let pname_st = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), text_trim: .Cap })
+                            v.text_box("name", p.name, ui.Sizing.fill(), ui.Sizing.hug(), pname_st)
+                            if p.port is .Some(port) { fv_pill(mut v, "port", ":${port}", t.green, t.green_soft) }
+                            let open_st = v.style(ui.Style {
+                                bg: .Some(ui.Color.clear()),
+                                hover_bg: .Some(t.sidebar_hover),
+                                color: .Some(t.text_secondary),
+                                border: .Some(chrome_soft_divider(t)),
+                                border_w: 1.0,
+                                corners: .Capsule,
+                                pad: ui.Insets.xy(9.0, 3.0),
+                                font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+                            })
+                            v.button_styled("folder", "Open", open_st, .OpenAiProjectFolder(p.path.clone()))
+                        }
+                        let compact = fv_ai_truncate_middle(cp.core.compact_path(p.path, s.home_dir), 46u64)
+                        let path_st = v.style(ui.Style { color: .Some(t.text_muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_trim: .Cap })
+                        v.text_box("path", compact, ui.Sizing.fill(), ui.Sizing.hug(), path_st)
+                        if !p.branch.is_empty() {
+                            v.row("branch_row", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                                icon_view_weighted(mut v, "br_ic", .GitBranch, 12.0, 10.5, ui.FACE_MEDIUM, t.text_muted)
+                                let br_st = v.style(ui.Style { color: .Some(t.text_secondary), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_trim: .Cap })
+                                v.text_box("branch", fv_ai_truncate_end(p.branch, 34u64), ui.Sizing.fill(), ui.Sizing.hug(), br_st)
+                            }
+                        }
+                        if !p.agents.is_empty() {
+                            v.row("agents", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                                for agent in p.agents {
+                                    let ink = if !t.dark && agent == .Codex { t.blue } else if !t.dark && agent == .Augment { t.green } else if !t.dark && agent == .OpenCode { ui.Color.from_rgb(0x0d9488u32, 1.0) } else { parse_hex_color(agent.badge_hex(), t.accent) }
+                                    let lbl = match agent { .Cursor => "Cursor", .Grok => "Grok", _ => agent.label() }
+                                    let badge_bg = ink.with_alpha(if t.dark { 0.16 } else { 0.10 })
+                                    fv_pill(mut v, lbl, lbl, ink, badge_bg)
+                                }
+                            }
+                        }
+                        v.spacer("push", ui.Sizing.fill(), ui.Sizing.fill())
+                        v.row("footer", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            fv_ai_count_badge(
+                                mut v,
+                                "files_badge",
+                                .FileText,
+                                p.setup_files.len(),
+                                "file",
+                                "files",
+                                "${p.name} setup files (${p.setup_files.len()})",
+                                expanded && s.ai_detail_kind == "files",
+                                t,
+                                .ToggleAiDetail { target: tgt.clone(), kind: "files" },
+                            )
+                            fv_ai_count_badge(
+                                mut v,
+                                "mcp_badge",
+                                .Cpu,
+                                p.mcp_servers.len(),
+                                "MCP",
+                                "MCP",
+                                "${p.name} MCP servers (${p.mcp_servers.len()})",
+                                expanded && s.ai_detail_kind == "mcp",
+                                t,
+                                .ToggleAiDetail { target: tgt.clone(), kind: "mcp" },
+                            )
+                            v.spacer("sp", ui.Sizing.fill(), ui.Sizing.fixed(1.0))
+                            if p.tokens > 0u64 {
+                                let tst = v.style(ui.Style { color: .Some(t.text_secondary), font: ui.Font.sized(11.5, ui.FACE_MEDIUM) })
+                                v.text("tok", "${cp.core.format_tokens_short(p.tokens)} tok", tst)
+                            } else if p_sess > 0u64 {
+                                let sst = v.style(ui.Style { color: .Some(t.text_secondary), font: ui.Font.sized(11.5, ui.FACE_MEDIUM) })
+                                v.text("sess", "${p_sess} ${if p_sess == 1u64 { "session" } else { "sessions" }}", sst)
+                            }
+                        }
+                    }
+                }
+            }
+            // Expanded setup-files / MCP details for clicked project card
+            if s.ai_detail_target.starts_with("proj:") {
+                for idx_pos in 0u64..active_proj_idxs.len() {
+                    let pi = active_proj_idxs[idx_pos]
+                    let tgt = "proj:${pi}"
+                    if s.ai_detail_target == tgt {
+                        let p = ai.projects[pi]
+                        fv_ai_detail_panel(
+                            mut v,
+                            s,
+                            "${p.name} · Configuration",
+                            tgt,
+                            s.ai_detail_kind,
+                            p.setup_files,
+                            p.mcp_servers,
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4. Local Servers ("On localhost") dev-server detection
+        let server_card = fv_ai_elevated_card(mut v, t, false, 16.0, 10.0)
+        v.col("localhost", server_card) { mut v =>
+            v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                icon_view_weighted(mut v, "network", .Desktop, 18.0, 15.0, ui.FACE_MEDIUM, t.green)
+                fv_text(mut v, "title", "Local Servers · ${ai.servers.len()}", t.text, 14.5, true)
+            }
+            if ai.servers.is_empty() { fv_text(mut v, "empty", "No local servers listening.", t.text_muted, 12.5, false) }
+            let server_cap = if s.ai_show_all_servers { ai.servers.len() } else { std.num.min(ai.servers.len(), 3u64) }
+            let port_box = v.style(ui.Style { bg: .Some(t.green_soft), radius: 999.0 })
+            let port_txt = v.style(ui.Style { color: .Some(t.green), text_align: .Some(.Center), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+            let list_box = if s.ai_show_all_servers && server_cap > 3u64 {
+                ui.Box { max_h: 224.0, gap: 6.0 }
+            } else {
+                ui.Box { gap: 6.0 }
+            }
+            v.scroll("servers_scroll", list_box) { mut v =>
+                for si in 0u64..server_cap {
+                    let server = ai.servers[si]
+                    let pid_ports = 0u64
+                    for other in ai.servers { if other.pid == server.pid { pid_ports += 1u64 } }
+                    fv_rect(mut v, "line_${server.port}_${server.pid}", t.hairline, ui.Sizing.fill(), 1.0)
+                    v.row("server_${server.port}_${server.pid}", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        v.row("port_col", ui.Box { style: port_box, w: ui.Sizing.fixed(64.0), h: ui.Sizing.fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                            v.text_box("port", ":${server.port}", ui.Sizing.fill(), ui.Sizing.hug(), port_txt)
+                        }
+                        v.col("project", ui.Box { gap: 2.0 }) { mut v =>
+                            let heading = if server.project_name.is_empty() { server.command.clone() } else { "${server.command} · ${server.project_name}" }
+                            let sub = if server.project_path.is_empty() { "localhost:${server.port} · System listener" } else { cp.core.compact_path(server.project_path, s.home_dir) }
+                            fv_text(mut v, "cmd", heading, t.text, 13.0, true)
+                            fv_text(mut v, "path", sub, t.text_muted, 11.0, false)
+                        }
+                        fv_pill(mut v, "uptime", "running · ${server.running_str}", t.text_secondary, t.card_alt_bg)
+                        fv_button(mut v, "open", "Open ↗", t, false, .OpenExternally("http://localhost:${server.port}"))
+                        let stop_lbl = if pid_ports > 1u64 { "Stop PID ${server.pid} (${pid_ports} ports)…" } else { "Stop PID ${server.pid}…" }
+                        fv_button(mut v, "stop", stop_lbl, t, false, .RequestStopAiServer(server.pid))
+                    }
+                }
+            }
+            if ai.servers.len() > 3u64 {
+                v.row("toggle_servers", ui.Box { pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+                    let toggle_lbl = if s.ai_show_all_servers {
+                        "Show fewer"
+                    } else {
+                        "Show all ${ai.servers.len()} ports"
+                    }
+                    fv_button(mut v, "more_servers", toggle_lbl, t, false, .ToggleAiAllServers)
+                }
+            }
+        }
+    }
+}

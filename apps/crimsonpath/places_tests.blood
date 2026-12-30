@@ -1,0 +1,306 @@
+namespace crimsonpath
+
+priv fn places_test_run(prog: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(prog)
+    cmd.args = args.clone()
+    let out = std.sys.Process.run(cmd)?
+    out.stdout
+}
+
+test "unit test and QA mode enforce profile throwaway Trash and can never choose real ~/.Trash" {
+    provide { std.sys.Host, CpPlaces } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-trash-guard")?
+        defer { tmp.close_quiet() }
+        let fake_home = cp.core.join_path(tmp.path(), "home")
+        let fake_dot_trash = cp.core.join_path(fake_home, ".Trash")
+        let prof_dir = cp.core.join_path(tmp.path(), "prof")
+        std.sys.Fs.make_dir_all(fake_dot_trash)?
+        std.sys.Fs.make_dir_all(prof_dir)?
+        let sacred = cp.core.join_path(fake_dot_trash, "sacred.txt")
+        std.sys.write_text(sacred, "must never be touched")?
+
+        let db_path = cp.core.join_path(prof_dir, "crimsonpath.db")
+
+        // 1. Default AppState (fail-closed)
+        let def_s = AppState { home_dir: fake_home.clone(), db_path: db_path.clone() }
+        assert !places_can_use_real_trash(def_s)
+        let def_dirs = places_effective_trash_dirs(def_s)
+        assert def_dirs.len() == 1u64
+        assert def_dirs[0u64] == cp.core.join_path(prof_dir, "Trash")
+        assert !def_dirs.contains(fake_dot_trash)
+
+        // 2. QA mode (--qa-port) ALWAYS forces profile throwaway Trash even if allow_real_trash were flipped
+        let qa_s = open_app_state(db_path, fake_home, 1_700_000_000_000_000_000i64, true)
+        qa_s.places.allow_real_trash = true
+        assert !places_can_use_real_trash(qa_s)
+        let qa_dirs = places_effective_trash_dirs(qa_s)
+        assert qa_dirs.len() == 1u64
+        assert qa_dirs[0u64] == cp.core.join_path(prof_dir, "Trash")
+        assert places_primary_trash_path(qa_s) == cp.core.join_path(prof_dir, "Trash")
+
+        // 3. Unit test mode (open_app_state with qa_audit_mode = false) STILL cannot choose ~/.Trash
+        let test_s = open_app_state(db_path, fake_home, 1_700_000_000_000_000_000i64, false)
+        assert !places_can_use_real_trash(test_s)
+        assert places_primary_trash_path(test_s) == cp.core.join_path(prof_dir, "Trash")
+
+        // 4. Native C guard refuses ANY /.Trash path when allow_real_trash == 0
+        let out_buf = std.Vec.zeroed_u8(4096u64)
+        let ft_bytes = std.bytes.of_str(fake_dot_trash)
+        let rc = CpPlaces.empty_trash_dir(ft_bytes.view_of(), 0, mut out_buf.view_of_mut())
+        assert rc == -2
+        assert std.sys.Fs.exists(sacred)?
+
+        // 5. Native C guard refuses dangerous root "/"
+        let root_b = std.bytes.of_str("/")
+        let rc_root = CpPlaces.empty_trash_dir(root_b.view_of(), 0, mut out_buf.view_of_mut())
+        assert rc_root == -4
+
+        // 6. Native C guard refuses symlinked Trash root
+        let sym_trash = cp.core.join_path(tmp.path(), "sym_trash")
+        let _ = places_test_run("/bin/ln", ["-s", fake_dot_trash.clone(), sym_trash.clone()])?
+        let sym_b = std.bytes.of_str(sym_trash)
+        let rc_sym = CpPlaces.empty_trash_dir(sym_b.view_of(), 0, mut out_buf.view_of_mut())
+        assert rc_sym == -3
+        assert std.sys.Fs.exists(sacred)?
+    }
+}
+
+test "Empty Trash asks first with count and size, never follows symlinks, reports failures, and clears Trash undo" {
+    provide { std.sys.Host, CpPlaces } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-empty-trash")?
+        defer { tmp.close_quiet() }
+        let home = cp.core.join_path(tmp.path(), "home")
+        let docs = cp.core.join_path(home, "Documents")
+        let outside = cp.core.join_path(tmp.path(), "outside_secret")
+        let prof = cp.core.join_path(tmp.path(), "prof")
+        std.sys.Fs.make_dir_all(docs)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.make_dir_all(prof)?
+
+        let secret_file = cp.core.join_path(outside, "do_not_delete.txt")
+        std.sys.write_text(secret_file, "outside secret data 1234567890")?
+
+        let keep_file = cp.core.join_path(docs, "keep.txt")
+        let trash_a = cp.core.join_path(docs, "cp2test-a.txt")
+        let trash_b = cp.core.join_path(docs, "cp2test-b.txt")
+        std.sys.write_text(keep_file, "keep")?
+        std.sys.write_text(trash_a, "hello world")?
+        std.sys.write_text(trash_b, "0123456789abcdef")?
+
+        let db_path = cp.core.join_path(prof, "crimsonpath.db")
+        let s = open_app_state(db_path, home, 1_700_000_000_000_000_000i64, true)
+        s.places.native_ready = true
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Open Documents and create an unrelated Rename undo entry that MUST survive Empty Trash
+        update(mut s, .OpenLocation(docs.clone()), mut cmds)
+        update(mut s, .BeginRename(keep_file.clone()), mut cmds)
+        update(mut s, .SetRenameInput("renamed_keep.txt"), mut cmds)
+        update(mut s, .ConfirmRename, mut cmds)
+        assert s.undo_stack.len() == 1u64
+
+        // Trash cp2test-a.txt and cp2test-b.txt (into profile throwaway Trash)
+        s.panes[0u64].selected_paths = [trash_a.clone(), trash_b.clone()]
+        update(mut s, .TrashSelected, mut cmds)
+        assert s.undo_stack.len() == 2u64
+        assert !std.sys.Fs.exists(trash_a)?
+        assert !std.sys.Fs.exists(trash_b)?
+
+        let prof_trash = places_profile_trash_dir(s)
+        assert std.sys.Fs.exists(prof_trash)?
+
+        // Add a symlink inside Trash pointing to outside_secret, plus an undeletable read-only subdir
+        let link_in_trash = cp.core.join_path(prof_trash, "link_to_outside")
+        let _ = places_test_run("/bin/ln", ["-s", outside.clone(), link_in_trash.clone()])?
+
+        let ro_dir = cp.core.join_path(prof_trash, "ro_locked")
+        std.sys.Fs.make_dir_all(ro_dir)?
+        let ro_inner = cp.core.join_path(ro_dir, "stuck.txt")
+        std.sys.write_text(ro_inner, "stuck")?
+        let _ = places_test_run("/bin/chmod", ["0500", ro_dir.clone()])?
+        defer {
+            let _: Option<str> = try places_test_run("/bin/chmod", ["0700", ro_dir.clone()])
+        }
+
+        // Calling ConfirmEmptyTrash BEFORE asking must NOT delete; it queues confirmation instead.
+        update(mut s, .Places(.ConfirmEmptyTrash), mut cmds)
+        assert !s.places.pending_empty_trash_exec
+        assert s.places.pending_empty_trash_confirm
+
+        // Prepare confirmation dialog: checks item count and total bytes (excluding symlink target!)
+        places_prepare_empty_trash_confirm_now(mut s)
+        assert s.places.empty_trash_confirm_open
+        assert s.places.empty_trash_item_count == 4u64
+        // 11 ("hello world") + 16 ("0123456789abcdef") + 5 ("stuck") = 32 bytes (secret_file NOT counted!)
+        assert s.places.empty_trash_total_bytes == 32u64
+
+        // Cancel leaves everything untouched
+        update(mut s, .Places(.CancelEmptyTrash), mut cmds)
+        assert !s.places.empty_trash_confirm_open
+        assert std.sys.Fs.exists(link_in_trash)?
+
+        // Re-request, confirm, and execute Empty Trash
+        places_prepare_empty_trash_confirm_now(mut s)
+        assert s.places.empty_trash_confirm_open
+        update(mut s, .Places(.ConfirmEmptyTrash), mut cmds)
+        assert !s.places.empty_trash_confirm_open
+        assert s.places.pending_empty_trash_exec
+        let _ = flush_places_runtime(mut s)
+
+        // 3 removable top-level items deleted (a, b, symlink); outside_secret MUST be completely untouched!
+        assert s.places.last_empty_trash_deleted == 3u64
+        assert std.sys.Fs.exists(outside)?
+        assert std.sys.Fs.exists(secret_file)?
+
+        // Unremovable item reported cleanly
+        assert s.places.last_empty_trash_failures.len() >= 1u64
+        assert s.places.error_modal_open
+        assert s.places.last_empty_trash_failures[0u64].item.contains("stuck.txt")
+
+        // Trash undo entry was purged while the unrelated Rename undo entry stayed intact!
+        assert s.places.last_empty_trash_purged_undo == 1u64
+        assert s.undo_stack.len() == 1u64
+        assert top_undo_action_name(s) == "Rename"
+    }
+}
+
+test "cloud drive discovery finds Dropbox and Google Drive without downloads and deduplicates symlinks" {
+    provide { std.sys.Host, CpPlaces } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-cloud-drives")?
+        defer { tmp.close_quiet() }
+
+        // 1. Empty home -> no cloud drives
+        let empty_home = cp.core.join_path(tmp.path(), "empty_home")
+        std.sys.Fs.make_dir_all(empty_home)?
+        let s = AppState { home_dir: empty_home.clone() }
+        places_refresh_cloud_drives_now(mut s)
+        assert s.places.cloud_drives.is_empty()
+
+        // 2. CloudStorage/Dropbox + symlink ~/Dropbox + CloudStorage/GoogleDrive-alice@example.com
+        let home1 = cp.core.join_path(tmp.path(), "home1")
+        let cs1 = cp.core.join_path(home1, "Library/CloudStorage")
+        let db1 = cp.core.join_path(cs1, "Dropbox")
+        let gd1 = cp.core.join_path(cs1, "GoogleDrive-alice@example.com")
+        let other = cp.core.join_path(cs1, "OneDrive-Personal")
+        std.sys.Fs.make_dir_all(db1)?
+        std.sys.Fs.make_dir_all(gd1)?
+        std.sys.Fs.make_dir_all(other)?
+        let sym_db = cp.core.join_path(home1, "Dropbox")
+        let _ = places_test_run("/bin/ln", ["-s", db1.clone(), sym_db.clone()])?
+
+        s.home_dir = home1.clone()
+        places_refresh_cloud_drives_now(mut s)
+        assert s.places.cloud_drives.len() == 2u64
+        assert s.places.cloud_drives[0u64].provider == "dropbox"
+        assert s.places.cloud_drives[0u64].label == "Dropbox"
+        assert s.places.cloud_drives[1u64].provider == "gdrive"
+        assert s.places.cloud_drives[1u64].label == "Google Drive"
+
+        // 3. Standalone ~/Dropbox + 2 Google Drive accounts (disambiguated)
+        let home2 = cp.core.join_path(tmp.path(), "home2")
+        let cs2 = cp.core.join_path(home2, "Library/CloudStorage")
+        let db2 = cp.core.join_path(home2, "Dropbox")
+        let gd_a = cp.core.join_path(cs2, "GoogleDrive-work@example.com")
+        let gd_b = cp.core.join_path(cs2, "GoogleDrive-personal@example.com")
+        std.sys.Fs.make_dir_all(db2)?
+        std.sys.Fs.make_dir_all(gd_a)?
+        std.sys.Fs.make_dir_all(gd_b)?
+
+        s.home_dir = home2.clone()
+        places_refresh_cloud_drives_now(mut s)
+        assert s.places.cloud_drives.len() == 3u64
+        assert s.places.cloud_drives[0u64].label == "Dropbox"
+        assert s.places.cloud_drives[0u64].path == db2
+        assert s.places.cloud_drives[1u64].label.contains("Google Drive (")
+        assert s.places.cloud_drives[2u64].label.contains("Google Drive (")
+
+        // 4. Both Dropbox and Google Drive paths are treated as cloud-safe locations
+        assert is_cloud_location(db2)
+        assert is_cloud_location(gd_a)
+    }
+}
+
+test "Where from (kMDItemWhereFroms) reads download URLs and supports copying without touching user clipboard in QA" {
+    provide { std.sys.Host, CpPlaces } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-wherefrom")?
+        defer { tmp.close_quiet() }
+        let dl_file = cp.core.join_path(tmp.path(), "cp2test-downloaded.txt")
+        let plain_file = cp.core.join_path(tmp.path(), "cp2test-local.txt")
+        std.sys.write_text(dl_file, "downloaded payload")?
+        std.sys.write_text(plain_file, "local payload")?
+
+        // Write a real macOS binary plist to com.apple.metadata:kMDItemWhereFroms
+        let plist_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><array><string>https://releases.example.com/app/v2.dmg</string><string>https://releases.example.com/downloads</string></array></plist>"
+        let plist_path = cp.core.join_path(tmp.path(), "wf.plist")
+        std.sys.write_text(plist_path, plist_xml)?
+        let _ = places_test_run("/usr/bin/plutil", ["-convert", "binary1", plist_path.clone()])?
+        let hex_out = places_test_run("/usr/bin/xxd", ["-p", "-c", "10000", plist_path.clone()])?
+        let hex_str = hex_out.trim()
+        let _ = places_test_run("/usr/bin/xattr", ["-wx", "com.apple.metadata:kMDItemWhereFroms", hex_str, dl_file.clone()])?
+
+        let s = AppState { qa_audit_mode: true }
+        let cmds = ui.Cmds.new<AppMsg>()
+        places_read_where_from_now(mut s, dl_file.clone())
+        assert s.places.where_from_urls.len() == 2u64
+        assert s.places.where_from_urls[0u64] == "https://releases.example.com/app/v2.dmg"
+        assert s.places.where_from_urls[1u64] == "https://releases.example.com/downloads"
+
+        update(mut s, .Places(.CopyWhereFrom(s.places.where_from_urls[0u64].clone())), mut cmds)
+        assert s.places.last_copied_where_from == "https://releases.example.com/app/v2.dmg"
+        assert s.pending_clipboard_write == .Some("https://releases.example.com/app/v2.dmg")
+
+        // File without kMDItemWhereFroms returns empty list
+        places_read_where_from_now(mut s, plain_file.clone())
+        assert s.places.where_from_urls.is_empty()
+    }
+}
+
+test "mounted volumes parsing and places UI render cleanly in dark and light mode" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-places-ui")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let f = cp.core.join_path(home, "cp2test-doc.txt")
+        std.sys.write_text(f, "hello")?
+
+        let vols = parse_mounted_volumes_tsv("USB Drive\t/Volumes/USB Drive\t0\t1\nNAS Share\t/Volumes/NAS Share\t1\t1\n")
+        assert vols.len() == 2u64
+        assert !vols[0u64].is_network && vols[0u64].ejectable
+        assert vols[1u64].is_network && vols[1u64].ejectable
+
+        let s = open_app_state("", home, 1_700_000_000_000_000_000i64, true)
+        s.places.volumes = move vols
+        s.places.cloud_drives = [
+            CloudDriveEntry { provider: "dropbox", label: "Dropbox", path: cp.core.join_path(home, "Dropbox") },
+            CloudDriveEntry { provider: "gdrive", label: "Google Drive", path: cp.core.join_path(home, "Library/CloudStorage/GoogleDrive") },
+        ]
+        assert finder_location_title(s, "/Volumes/NAS Share") == "NAS Share"
+        assert finder_location_title(s, cp.core.join_path(home, "Dropbox")) == "Dropbox"
+
+        // Render with Inspector + Where from + Volumes + Cloud drives in Light & Dark modes
+        s.inspector_open = true
+        s.panes[0u64].selected_paths = [f.clone()]
+        s.places.where_from_path = f.clone()
+        s.places.where_from_urls = ["https://example.com/file.zip"]
+
+        let sess = ui.Session.open<AppMsg>(1024u64, 1360.0, 860.0)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        s.theme = Theme.dark()
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        assert shell.quads > 0u64
+
+        // Render Trash view + Empty Trash confirmation dialog in Light mode
+        s.theme = Theme.light()
+        s.panes[0u64].path = finder_trash_uri()
+        s.places.empty_trash_confirm_open = true
+        s.places.empty_trash_item_count = 3u64
+        s.places.empty_trash_total_bytes = 4096u64
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        assert shell.quads > 0u64
+    }
+}

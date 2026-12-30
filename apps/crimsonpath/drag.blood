@@ -1,0 +1,1221 @@
+namespace crimsonpath
+
+// Native macOS Drag and Drop:
+// - Syncs exact laid-out drop-target rects (from `Scene.rect_of`) & scroll zones to `cp_drag.m`
+// - Executes Move / Copy / Alias / Trash with native conflict handling & `push_undo`
+// - Handles Favorites reorder, dragging folders into Favorites, and removing Favorites without deleting folders
+// - Handles spring-loaded folders (+ restore on cancel), tab hover activation, and edge auto-scroll
+
+pub const DRAG_TARGET_FOLDER_ROW: i32 = 1
+pub const DRAG_TARGET_FOLDER_CARD: i32 = 2
+pub const DRAG_TARGET_SIDEBAR_ITEM: i32 = 3
+pub const DRAG_TARGET_TAB: i32 = 4
+pub const DRAG_TARGET_BREADCRUMB: i32 = 5
+pub const DRAG_TARGET_PANE_BG: i32 = 6
+pub const DRAG_TARGET_FAV_SECTION: i32 = 7
+pub const DRAG_TARGET_PATH_BAR_JUMP: i32 = 9
+
+pub const DRAG_OP_NONE: i32 = 0
+pub const DRAG_OP_MOVE: i32 = 1
+pub const DRAG_OP_COPY: i32 = 2
+pub const DRAG_OP_ALIAS: i32 = 3
+pub const DRAG_OP_TRASH: i32 = 4
+pub const DRAG_OP_JUMP_PATH: i32 = 6
+
+pub const DRAG_ACT_NONE: i32 = 0
+pub const DRAG_ACT_DROP_FILES: i32 = 1
+pub const DRAG_ACT_FAV_REORDER: i32 = 2
+pub const DRAG_ACT_FAV_INSERT: i32 = 3
+pub const DRAG_ACT_FAV_REMOVE: i32 = 4
+pub const DRAG_ACT_SPRING_OPEN: i32 = 5
+pub const DRAG_ACT_ACTIVATE_TAB: i32 = 6
+pub const DRAG_ACT_AUTOSCROLL: i32 = 7
+pub const DRAG_ACT_CANCEL: i32 = 8
+pub const DRAG_ACT_EXTERNAL_MOVED: i32 = 9
+
+@derive(Copy, Eq, Show)
+pub enum ConflictResolution {
+    Replace
+    KeepBoth
+    Skip
+    Cancel
+}
+
+@derive(Eq, Show)
+pub struct SpringOrigin {
+    pub win_id: WinId = .Main
+    pub pane_idx: u64 = 0u64
+    pub path: str = ""
+    pub history_back_len: u64 = 0u64
+}
+
+pub struct DragState {
+    pub spring_origin: Option<SpringOrigin> = .None
+    pub last_synced_sig: Map<i32, str> = Map.new()
+    pub conflict_override: Option<ConflictResolution> = .None
+    pub last_drop_summary: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct DragOpInputs {
+    pub same_volume: bool = true
+    pub dest_is_trash: bool = false
+    pub option_held: bool = false
+    pub cmd_held: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum DragMsg {
+    ClearTemporary
+    SetConflictOverride(Option<ConflictResolution>)
+}
+
+extern service CpDrag {
+    fn has_pending_start() -> i32 = "cp_drag_has_pending_start"
+    fn run_session(box_id: u64, dark_theme: i32) -> i32 = "cp_drag_run_session"
+    fn set_targets(cg_wid: i32, data: [u8]) -> i32 = "cp_drag_set_targets"
+    fn take_action(
+        mut kind: i32,
+        mut cg_wid: i32,
+        mut op: i32,
+        mut i1: i32,
+        mut i2: i32,
+        mut u1: u64,
+        mut f1: f32,
+        mut f2: f32,
+        mut f3: f32,
+        mut target_buf: [u8],
+        mut target_len: i32,
+        mut paths_buf: [u8],
+        mut paths_len: i32,
+    ) -> i32 = "cp_drag_take_action"
+    fn clear_overlay() -> i32 = "cp_drag_clear_overlay"
+    fn same_volume(a: [u8], b: [u8]) -> i32 = "cp_drag_same_volume"
+    fn create_alias(src: [u8], dst: [u8]) -> i32 = "cp_drag_create_alias"
+    fn confirm_conflict(
+        name: [u8],
+        dest_dir: [u8],
+        op_kind: i32,
+        remaining: i32,
+        mut apply_all: i32,
+    ) -> i32 = "cp_drag_confirm_conflict"
+    fn qa_simulate(
+        cg_wid: i32,
+        phase: i32,
+        x: f32,
+        y: f32,
+        mods: i32,
+        sim_time: f32,
+        paths: [u8],
+    ) -> i32 = "cp_drag_qa_simulate"
+    fn export_preview_png(paths: [u8], out_png: [u8], dark_theme: i32) -> i32 = "cp_drag_export_preview_png"
+    fn debug_state(cg_wid: i32, mut out_buf: [u8]) -> i32 = "cp_drag_debug_state"
+    fn list_targets(cg_wid: i32, mut out_buf: [u8]) -> i32 = "cp_drag_list_targets"
+}
+
+pub fn handle_drag_msg(mut s: AppState, move dm: DragMsg) {
+    match move dm {
+        .ClearTemporary => drag_clear_temp_state(mut s)
+        .SetConflictOverride(ov) => s.drag.conflict_override = ov
+    }
+}
+
+pub fn drag_clear_temp_state(mut s: AppState) {
+    s.drag.spring_origin = .None
+    s.pending_drag_paths.clear()
+    s.narrow_on_release = .None
+    s.pending_drop_target = .None
+}
+
+// ---- Pure path, volume, validation, and Favorites helpers (unit-testable without AppKit) ----
+
+pub fn drag_clean_path(raw: str) -> str {
+    let p = raw.trim()
+    while p.len() > 1u64 && p.ends_with("/") {
+        p = p[0u64..(p.len() - 1u64)].clone()
+    }
+    p
+}
+
+pub fn drag_is_same_or_descendant(src: str, dest: str) -> bool {
+    let cs = drag_clean_path(src)
+    let cd = drag_clean_path(dest)
+    if cs.is_empty() || cd.is_empty() { return false }
+    if cd == cs { return true }
+    if cs == "/" { return true }
+    cd.starts_with("${cs}/")
+}
+
+pub fn drag_resolve_op(inp: DragOpInputs) -> i32 {
+    if inp.dest_is_trash { return DRAG_OP_TRASH }
+    if inp.cmd_held && inp.option_held { return DRAG_OP_ALIAS }
+    if inp.option_held && !inp.cmd_held { return DRAG_OP_COPY }
+    if inp.cmd_held && !inp.option_held { return DRAG_OP_MOVE }
+    if inp.same_volume { DRAG_OP_MOVE } else { DRAG_OP_COPY }
+}
+
+pub fn drag_validate_file_drop(srcs: Vec<str>, dest_dir: str, op: i32) -> bool {
+    if srcs.is_empty() || dest_dir.is_empty() || is_virtual_finder_path(dest_dir) || dest_dir.starts_with("workspace://") {
+        return false
+    }
+    if op == DRAG_OP_NONE { return false }
+    let cd = drag_clean_path(dest_dir)
+    if op == DRAG_OP_TRASH {
+        for s in srcs {
+            let cs = drag_clean_path(s)
+            if cs == cd || drag_clean_path(cp.core.path_parent(cs)) == cd { return false }
+        }
+        return true
+    }
+    let any_actionable = false
+    for s in srcs {
+        if drag_is_same_or_descendant(s, cd) { return false }
+        if op == DRAG_OP_MOVE {
+            if drag_clean_path(cp.core.path_parent(s)) != cd {
+                any_actionable = true
+            }
+        } else {
+            any_actionable = true
+        }
+    }
+    any_actionable
+}
+
+pub fn drag_reorder_favorites(favs: Vec<str>, from_path: str, raw_insert_idx: u64) -> Vec<str> {
+    let clean_from = drag_clean_path(from_path)
+    let orig_idx: Option<u64> = .None
+    for i in 0u64..favs.len() {
+        if drag_clean_path(favs[i]) == clean_from {
+            orig_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = orig_idx else { return favs.clone() }
+    let item = favs[fi].clone()
+    let without: Vec<str> = []
+    for i in 0u64..favs.len() {
+        if i != fi { without.push(favs[i].clone()) }
+    }
+    let adj = if raw_insert_idx > fi { raw_insert_idx - 1u64 } else { raw_insert_idx }
+    let at = std.num.min(adj, without.len())
+    let out: Vec<str> = Vec.with_capacity(favs.len())
+    for i in 0u64..at { out.push(without[i].clone()) }
+    out.push(item)
+    for i in at..without.len() { out.push(without[i].clone()) }
+    out
+}
+
+pub fn drag_insert_favorite(favs: Vec<str>, raw_path: str, raw_insert_idx: u64) -> Vec<str> {
+    let clean = drag_clean_path(raw_path)
+    if clean.is_empty() { return favs.clone() }
+    // If already in Favorites, move it to raw_insert_idx
+    for f in favs {
+        if drag_clean_path(f) == clean {
+            return drag_reorder_favorites(favs, clean, raw_insert_idx)
+        }
+    }
+    let at = std.num.min(raw_insert_idx, favs.len())
+    let out: Vec<str> = Vec.with_capacity(favs.len() + 1u64)
+    for i in 0u64..at { out.push(favs[i].clone()) }
+    out.push(clean)
+    for i in at..favs.len() { out.push(favs[i].clone()) }
+    out
+}
+
+pub fn drag_remove_favorite(favs: Vec<str>, raw_path: str) -> Vec<str> {
+    let clean = drag_clean_path(raw_path)
+    let out: Vec<str> = []
+    for f in favs {
+        if drag_clean_path(f) != clean { out.push(f.clone()) }
+    }
+    out
+}
+
+// ---- Unique path helpers for Keep Both / Copy / Alias ----
+
+priv fn split_name_ext(base: str) -> (str, str) {
+    let i = base.len()
+    while i > 0u64 {
+        i -= 1u64
+        if base.byte(i) == '.' && i > 0u64 {
+            return (base[0u64..i].clone(), base[i..].clone())
+        }
+    }
+    (base.clone(), "")
+}
+
+priv fn drag_path_exists(p: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(p)).is_ok()
+}
+
+priv fn drag_unique_keep_both(dir: str, base: str, suffix: str) -> str needs { std.sys.Fs } {
+    let (stem, ext) = split_name_ext(base)
+    let first = cp.core.join_path(dir, "${stem}${suffix}${ext}")
+    if !drag_path_exists(first) { return first }
+    let n: u64 = 2u64
+    while n < 10000u64 {
+        let cand = cp.core.join_path(dir, "${stem}${suffix} ${n}${ext}")
+        if !drag_path_exists(cand) { return cand }
+        n += 1u64
+    }
+    cp.core.join_path(dir, "${stem}${suffix} ${n}${ext}")
+}
+
+priv fn drag_copy_recursive(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat(src) else { return false }
+    match st.kind {
+        .File => (try std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions {})).is_ok()
+        .Symlink => {
+            let .Ok(target) = try std.sys.Fs.read_link(src) else { return false }
+            (try std.sys.Fs.symlink(target, dst)).is_ok()
+        }
+        .Dir => {
+            if !((try std.sys.Fs.create_dir_mode(dst, 493u32)).is_ok()) { return false }
+            let .Ok(items) = try std.sys.Fs.list(src) else { return false }
+            for it in items {
+                let cs = cp.core.join_path(src, it.name)
+                let cd = cp.core.join_path(dst, it.name)
+                if !drag_copy_recursive(cs, cd) { return false }
+            }
+            true
+        }
+        .Other => false
+    }
+}
+
+priv fn drag_move_single(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.rename(src, dst)).is_ok() { return true }
+    if !drag_copy_recursive(src, dst) { return false }
+    (try std.sys.Fs.remove_tree(src)).is_ok()
+}
+
+// Moves an existing conflicting destination item to our local undo-safe trash so Replace is 100% undoable.
+priv fn drag_displace_for_replace(s: AppState, dst: str) -> Option<cp.core.UndoFileOp> needs { std.sys.Fs } {
+    let tdir = local_trash_dir(s)
+    if !((try std.sys.Fs.make_dir_all(tdir)).is_ok()) { return .None }
+    let base = cp.core.path_basename(dst)
+    let trashed = if !drag_path_exists(cp.core.join_path(tdir, base)) {
+        cp.core.join_path(tdir, base)
+    } else {
+        drag_unique_keep_both(tdir, base, " replaced")
+    }
+    if drag_move_single(dst, trashed) {
+        .Some(.Trash { original: dst.clone(), trashed })
+    } else {
+        .None
+    }
+}
+
+// ---- Core drop executor (Move / Copy / Alias / Trash + Conflict Handling + push_undo) ----
+
+pub fn drag_execute_file_drop_core(
+    mut s: AppState,
+    paths: Vec<str>,
+    target: str,
+    op_kind: i32,
+    ask_conflict: |str, str, i32, u64| -> (ConflictResolution, bool),
+    make_alias: |str, str| -> bool,
+) needs { std.sys.Fs } {
+    defer { drag_clear_temp_state(mut s) }
+
+    if paths.is_empty() || op_kind == DRAG_OP_NONE { return }
+
+    if target.is_empty() || is_virtual_finder_path(target) || target.starts_with("workspace://") { return }
+
+    if op_kind == DRAG_OP_TRASH || places_is_trash_path(s, target) {
+        do_trash_paths(mut s, paths, "Moved to Trash")
+        s.drag.last_drop_summary = "Moved ${paths.len()} item(s) to Trash"
+        return
+    }
+
+    let dir = if dir_exists(target) && !is_package_path_fallback(target) {
+        drag_clean_path(target)
+    } else {
+        drag_clean_path(cp.core.path_parent(target))
+    }
+    if !drag_validate_file_drop(paths, dir, op_kind) { return }
+
+    let ops: Vec<cp.core.UndoFileOp> = []
+    let apply_all_policy: Option<ConflictResolution> = s.drag.conflict_override
+    let done_count: u64 = 0u64
+    let skipped_count: u64 = 0u64
+
+    let canceled = for i in 0u64..paths.len() {
+        let src = drag_clean_path(paths[i])
+        if src.is_empty() || !drag_path_exists(src) { continue }
+        if drag_is_same_or_descendant(src, dir) { continue }
+
+        let parent = drag_clean_path(cp.core.path_parent(src))
+        let same_dir = (parent == dir)
+        if op_kind == DRAG_OP_MOVE && same_dir { continue }
+
+        let base = cp.core.path_basename(src)
+        let desired = if op_kind == DRAG_OP_ALIAS && same_dir {
+            drag_unique_keep_both(dir, base, " alias")
+        } else if op_kind == DRAG_OP_COPY && same_dir {
+            drag_unique_keep_both(dir, base, " copy")
+        } else {
+            cp.core.join_path(dir, base)
+        }
+
+        let final_dst = desired.clone()
+        let displaced: Option<cp.core.UndoFileOp> = .None
+
+        if drag_path_exists(final_dst) {
+            let remaining = paths.len() - i
+            let choice = match apply_all_policy {
+                .Some(pol) => pol
+                .None => {
+                    let (picked, all) = ask_conflict(base, dir, op_kind, remaining)
+                    if all { apply_all_policy = .Some(picked) }
+                    picked
+                }
+            }
+            match choice {
+                .Replace => {
+                    let disp = drag_displace_for_replace(s, final_dst)
+                    if disp is .Some(d_op) {
+                        displaced = .Some(move d_op)
+                    } else {
+                        push_toast(mut s, "Replace failed for ${base}", false)
+                        continue
+                    }
+                }
+                .KeepBoth => {
+                    let suf = if op_kind == DRAG_OP_ALIAS { " alias" } else if op_kind == DRAG_OP_COPY { " copy" } else { " 2" }
+                    final_dst = drag_unique_keep_both(dir, base, suf)
+                }
+                .Skip => {
+                    skipped_count += 1u64
+                    continue
+                }
+                .Cancel => {
+                    break true
+                }
+            }
+        }
+
+        if op_kind == DRAG_OP_MOVE {
+            if drag_move_single(src, final_dst) {
+                if move displaced is .Some(d_op) { ops.push(move d_op) }
+                ops.push(.Move { from: src.clone(), to: final_dst })
+                done_count += 1u64
+            } else if move displaced is .Some(d_op) {
+                // Restore displaced file if move failed
+                if d_op is .Trash { original, trashed } {
+                    let _ = drag_move_single(trashed, original)
+                }
+            }
+        } else if op_kind == DRAG_OP_COPY {
+            if drag_copy_recursive(src, final_dst) {
+                if move displaced is .Some(d_op) { ops.push(move d_op) }
+                ops.push(.CopyCreated { created: final_dst })
+                done_count += 1u64
+            } else if move displaced is .Some(d_op) {
+                if d_op is .Trash { original, trashed } {
+                    let _ = drag_move_single(trashed, original)
+                }
+            }
+        } else if op_kind == DRAG_OP_ALIAS {
+            if make_alias(src, final_dst) {
+                if move displaced is .Some(d_op) { ops.push(move d_op) }
+                ops.push(.CopyCreated { created: final_dst })
+                done_count += 1u64
+            } else if move displaced is .Some(d_op) {
+                if d_op is .Trash { original, trashed } {
+                    let _ = drag_move_single(trashed, original)
+                }
+            }
+        }
+    } else {
+        false
+    }
+
+    if !ops.is_empty() {
+        let noun = if done_count == 1u64 { "1 item" } else { "${done_count} items" }
+        let label = if op_kind == DRAG_OP_COPY {
+            "Copy ${noun}"
+        } else if op_kind == DRAG_OP_ALIAS {
+            "Create alias for ${noun}"
+        } else {
+            "Move ${noun}"
+        }
+        let rec = cp.core.UndoRecord {
+            id: if s.now_ns > 0i64 { s.now_ns.to_u64() } else { 1u64 },
+            label,
+            ops,
+            created_ns: s.now_ns,
+        }
+        push_undo(mut s, move rec)
+        refresh_all_panes(mut s)
+        let verb = if op_kind == DRAG_OP_COPY { "Copied" } else if op_kind == DRAG_OP_ALIAS { "Created alias for" } else { "Moved" }
+        let msg = "${verb} ${done_count} item(s) to ${cp.core.path_basename(dir)}"
+        s.drag.last_drop_summary = msg.clone()
+        push_toast(mut s, move msg, true)
+    } else if canceled {
+        s.drag.last_drop_summary = "Drop canceled"
+        push_toast(mut s, "Drop canceled", false)
+    } else if skipped_count > 0u64 {
+        s.drag.last_drop_summary = "Skipped ${skipped_count} existing item(s)"
+        push_toast(mut s, "Skipped ${skipped_count} existing item(s)", false)
+    }
+}
+
+pub fn drag_execute_file_drop(
+    mut s: AppState,
+    paths: Vec<str>,
+    target: str,
+    op_kind: i32,
+) needs { std.sys.Fs, std.sys.Clock, CpDrag } {
+    s.now_ns = std.time.wall_ns()
+    let can_stat_target = !paths.is_empty() && target.starts_with("/")
+    let same_vol = if can_stat_target && (op_kind == DRAG_OP_NONE || (s.copy_jobs.native_ready && op_kind == DRAG_OP_MOVE)) {
+        let sb = std.bytes.of_str(paths[0])
+        let tb = std.bytes.of_str(target)
+        CpDrag.same_volume(sb.view_of(), tb.view_of()) != 0
+    } else {
+        true
+    }
+    let effective_op = if op_kind == DRAG_OP_NONE && !paths.is_empty() && !target.is_empty() {
+        let is_trash = places_is_trash_path(s, target)
+        drag_resolve_op(DragOpInputs { same_volume: same_vol, dest_is_trash: is_trash })
+    } else {
+        op_kind
+    }
+    if s.copy_jobs.native_ready
+        && !paths.is_empty()
+        && !target.is_empty()
+        && !is_virtual_finder_path(target)
+        && !target.starts_with("workspace://")
+        && effective_op != DRAG_OP_TRASH
+        && effective_op != DRAG_OP_ALIAS
+        && !places_is_trash_path(s, target)
+        && (effective_op == DRAG_OP_COPY || (effective_op == DRAG_OP_MOVE && !same_vol))
+    {
+        let dir = if dir_exists(target) && !is_package_path_fallback(target) {
+            drag_clean_path(target)
+        } else {
+            drag_clean_path(cp.core.path_parent(target))
+        }
+        if drag_validate_file_drop(paths, dir, effective_op) {
+            copy_jobs_request_drop(mut s, paths, dir, effective_op == DRAG_OP_COPY)
+            drag_clear_temp_state(mut s)
+            return
+        }
+    }
+    drag_execute_file_drop_core(
+        mut s,
+        paths,
+        target,
+        effective_op,
+        { name, dest_dir, op, rem =>
+            let nb = std.bytes.of_str(name)
+            let db = std.bytes.of_str(dest_dir)
+            let apply_all: i32 = 0
+            let code = CpDrag.confirm_conflict(nb.view_of(), db.view_of(), op, rem.to_i32(), mut apply_all)
+            let res: ConflictResolution = if code == 1 {
+                .Replace
+            } else if code == 2 {
+                .KeepBoth
+            } else if code == 3 {
+                .Skip
+            } else {
+                .Cancel
+            }
+            (res, apply_all != 0)
+        },
+        { src, dst =>
+            let sb = std.bytes.of_str(src)
+            let db = std.bytes.of_str(dst)
+            CpDrag.create_alias(sb.view_of(), db.view_of()) != 0
+        },
+    )
+}
+
+// ---- Favorites drag actions (reorder, insert folder, remove without deleting folder) ----
+
+pub fn drag_apply_favorite_reorder(mut s: AppState, path: str, insert_idx: u64) needs { std.sys.Fs } {
+    let next = drag_reorder_favorites(s.settings.favorites, path, insert_idx)
+    if next != s.settings.favorites {
+        s.settings.favorites = next
+        persist_settings(s)
+        s.win_mgr.dirty_all_windows = true
+    }
+}
+
+pub fn drag_apply_favorite_insert(mut s: AppState, paths: Vec<str>, insert_idx: u64) needs { std.sys.Fs } {
+    let cur = s.settings.favorites.clone()
+    let at = insert_idx
+    let added_name = ""
+    let changed = false
+    for p in paths {
+        let clean = drag_clean_path(p)
+        if !clean.is_empty() && dir_exists(clean) && !is_package_path_fallback(clean) {
+            let next = drag_insert_favorite(cur, clean, at)
+            if next != cur {
+                cur = next
+                at += 1u64
+                changed = true
+                if added_name.is_empty() { added_name = cp.core.path_basename(clean) }
+            }
+        }
+    }
+    if changed {
+        s.settings.favorites = cur
+        persist_settings(s)
+        s.win_mgr.dirty_all_windows = true
+        if !added_name.is_empty() {
+            push_toast(mut s, "Added '${added_name}' to Favorites", false)
+        }
+    }
+}
+
+pub fn drag_apply_favorite_remove(mut s: AppState, path: str) needs { std.sys.Fs } {
+    let next = drag_remove_favorite(s.settings.favorites, path)
+    if next.len() != s.settings.favorites.len() {
+        s.settings.favorites = next
+        persist_settings(s)
+        s.win_mgr.dirty_all_windows = true
+        push_toast(mut s, "Removed '${cp.core.path_basename(path)}' from Favorites", false)
+    }
+}
+
+// ---- Spring-loaded folder open & restore on cancel ----
+
+pub fn drag_apply_spring_open(mut s: AppState, win_id: WinId, pane_idx: i32, folder_path: str) needs { std.sys.Fs } {
+    let p_idx = if pane_idx >= 0 && pane_idx.to_u64() < s.panes.len() { pane_idx.to_u64() } else { s.active_pane_idx }
+    if p_idx >= s.panes.len() { return }
+    if !dir_exists(folder_path) || is_package_path_fallback(folder_path) { return }
+    if drag_clean_path(s.panes[p_idx].path) == drag_clean_path(folder_path) { return }
+
+    if s.drag.spring_origin.is_none() {
+        s.drag.spring_origin = .Some(SpringOrigin {
+            win_id,
+            pane_idx: p_idx,
+            path: s.panes[p_idx].path.clone(),
+            history_back_len: s.panes[p_idx].history_back.len(),
+        })
+    }
+    s.active_tab = .Folder
+    s.active_pane_idx = p_idx
+    navigate_pane_to(mut s, p_idx, folder_path)
+}
+
+pub fn drag_apply_cancel_restore(mut s: AppState) needs { std.sys.Fs } {
+    let orig = std.mem.take(mut s.drag.spring_origin)
+    drag_clear_temp_state(mut s)
+    if orig is .Some(so) {
+        if find_window_idx(s, so.win_id).is_some() {
+            activate_window_into_state(mut s, so.win_id)
+        }
+        if so.pane_idx < s.panes.len() && dir_exists(so.path) {
+            let saved_back = so.history_back_len
+            navigate_pane_to(mut s, so.pane_idx, so.path)
+            // Trim intermediate spring-loaded history entries so Back/Forward stays clean
+            while s.panes[so.pane_idx].history_back.len() > saved_back {
+                if (try s.panes[so.pane_idx].history_back.pop()).is_err() { break }
+            }
+            s.panes[so.pane_idx].history_fwd.clear()
+        }
+    }
+}
+
+// ---- Exact Drop Target & Scroll Zone Collector from ui.Scene.rect_of ----
+
+priv fn drag_clip_rect(r: ui.Rect, clip: ui.Rect) -> Option<ui.Rect> {
+    let x0 = std.num.max(r.x, clip.x)
+    let y0 = std.num.max(r.y, clip.y)
+    let x1 = std.num.min(r.x + r.w, clip.x + clip.w)
+    let y1 = std.num.min(r.y + r.h, clip.y + clip.h)
+    if x1 - x0 <= 2.0 || y1 - y0 <= 2.0 { return .None }
+    .Some(ui.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+priv fn push_target_line(
+    mut out: std.bytes.Bytes,
+    kind: i32,
+    r: ui.Rect,
+    radius: f32,
+    pane_idx: i32,
+    tab_id: u64,
+    fav_idx: i32,
+    can_spring: bool,
+    path: str,
+) {
+    if r.w <= 2.0 || r.h <= 2.0 { return }
+    let spr: i32 = if can_spring { 1 } else { 0 }
+    out.push_str("T\t${kind}\t${r.x}\t${r.y}\t${r.w}\t${r.h}\t${radius}\t${pane_idx}\t${tab_id}\t${fav_idx}\t${spr}\t${path}\n")
+}
+
+priv fn push_scroll_line(mut out: std.bytes.Bytes, pane_idx: i32, r: ui.Rect) {
+    if r.w <= 4.0 || r.h <= 4.0 { return }
+    out.push_str("S\t${pane_idx}\t${r.x}\t${r.y}\t${r.w}\t${r.h}\n")
+}
+
+pub fn pane_container_id(browser_id: ui.Id, layout: cp.core.LayoutKind, idx: u64) -> ui.Id {
+    match layout {
+        .OnePane => browser_id.child("pane_${idx}")
+        .SideBySide => if idx == 0u64 {
+            browser_id.child("side_by_side").child("left").child("pane_0")
+        } else {
+            browser_id.child("side_by_side").child("pane_1")
+        }
+        .Stacked => browser_id.child("pane_${idx}")
+        .ThreeColumns => browser_id.child("three_columns").child("pane_${idx}")
+        .OneBigTwoSmall => if idx == 0u64 {
+            browser_id.child("one_big_two_small").child("big").child("pane_0")
+        } else {
+            browser_id.child("one_big_two_small").child("small").child("pane_${idx}")
+        }
+        .FourPanes => {
+            let pair = if idx < 2u64 { "pair_0" } else { "pair_1" }
+            browser_id.child(pair).child("pane_${idx}")
+        }
+    }
+}
+
+priv fn collect_pane_breadcrumbs(
+    s: AppState,
+    pane: PaneState,
+    idx: u64,
+    pane_id: ui.Id,
+    scene: ui.Scene<AppMsg>,
+    mut out: std.bytes.Bytes,
+) {
+    let pb_id = pane_id.child("path").child("path_bar")
+    if scene.rect_of(pb_id).is_none() { return }
+    if is_virtual_finder_path(pane.path) { return }
+
+    let home = drag_clean_path(s.home_dir)
+    let icloud = icloud_drive_path(home)
+    let trash_real = cp.core.join_path(home, ".Trash")
+
+    if !icloud.is_empty() && (pane.path == icloud || pane.path.starts_with("${icloud}/")) {
+        if scene.rect_of(pb_id.child("icloud_root")) is .Some(r) {
+            push_target_line(mut out, DRAG_TARGET_BREADCRUMB, r, 4.0, idx.to_i32(), 0u64, -1, pane.path != icloud, icloud)
+        }
+        let tail = if pane.path.len() > icloud.len() { pane.path[(icloud.len() + 1u64)..].clone() } else { "" }
+        let target = icloud.clone()
+        let segs = tail.split("/")
+        for i in 0u64..segs.len() {
+            if !segs[i].is_empty() {
+                target = cp.core.join_path(target, segs[i])
+                if scene.rect_of(pb_id.child("crumb_${i}")) is .Some(r) {
+                    push_target_line(mut out, DRAG_TARGET_BREADCRUMB, r, 4.0, idx.to_i32(), 0u64, -1, target != pane.path, target)
+                }
+            }
+        }
+    } else if !trash_real.is_empty() && pane.path == trash_real {
+        if scene.rect_of(pb_id.child("trash_root")) is .Some(r) {
+            push_target_line(mut out, DRAG_TARGET_BREADCRUMB, r, 4.0, idx.to_i32(), 0u64, -1, false, trash_real)
+        }
+    } else if pane.path == "/Volumes" || pane.path.starts_with("/Volumes/") {
+        if scene.rect_of(pb_id.child("net_root")) is .Some(r) {
+            push_target_line(mut out, DRAG_TARGET_BREADCRUMB, r, 4.0, idx.to_i32(), 0u64, -1, pane.path != "/Volumes", "/Volumes")
+        }
+        if pane.path.len() > "/Volumes/".len() {
+            let tail = pane.path["/Volumes/".len()..].clone()
+            let target = "/Volumes"
+            let segs = tail.split("/")
+            for i in 0u64..segs.len() {
+                if !segs[i].is_empty() {
+                    target = cp.core.join_path(target, segs[i])
+                    if scene.rect_of(pb_id.child("crumb_${i}")) is .Some(r) {
+                        push_target_line(mut out, DRAG_TARGET_BREADCRUMB, r, 4.0, idx.to_i32(), 0u64, -1, target != pane.path, target)
+                    }
+                }
+            }
+        }
+    } else if !home.is_empty() && home != "/" && (pane.path == home || pane.path.starts_with("${home}/")) {
+        if scene.rect_of(pb_id.child("home_root")) is .Some(r) {
+            push_target_line(mut out, DRAG_TARGET_BREADCRUMB, r, 4.0, idx.to_i32(), 0u64, -1, pane.path != home, home)
+        }
+        let tail = if pane.path.len() > home.len() { pane.path[(home.len() + 1u64)..].clone() } else { "" }
+        let target = home.clone()
+        let segs = tail.split("/")
+        for i in 0u64..segs.len() {
+            if !segs[i].is_empty() {
+                target = cp.core.join_path(target, segs[i])
+                if scene.rect_of(pb_id.child("crumb_${i}")) is .Some(r) {
+                    push_target_line(mut out, DRAG_TARGET_BREADCRUMB, r, 4.0, idx.to_i32(), 0u64, -1, target != pane.path, target)
+                }
+            }
+        }
+    } else {
+        if scene.rect_of(pb_id.child("root")) is .Some(r) {
+            push_target_line(mut out, DRAG_TARGET_BREADCRUMB, r, 4.0, idx.to_i32(), 0u64, -1, pane.path != "/", "/")
+        }
+        let segs = pane.path.split("/")
+        let target = "/"
+        for i in 0u64..segs.len() {
+            if !segs[i].is_empty() {
+                target = cp.core.join_path(target, segs[i])
+                if scene.rect_of(pb_id.child("crumb_${i}")) is .Some(r) {
+                    push_target_line(mut out, DRAG_TARGET_BREADCRUMB, r, 4.0, idx.to_i32(), 0u64, -1, target != pane.path, target)
+                }
+            }
+        }
+    }
+}
+
+pub fn drag_collect_window_targets(s: AppState, scene: ui.Scene<AppMsg>) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let shell_row = ui.Id.root().child("cp_root").child("shell_row")
+
+    // 1. Sidebar targets, sidebar bounds, Favorites section bounds, and sidebar scroll zone
+    if !s.settings.sidebar_hidden {
+        let sb_wrap = shell_row.child("sidebar_wrap")
+        if scene.rect_of(sb_wrap) is .Some(sbr) {
+            out.push_str("B\t${sbr.x}\t${sbr.y}\t${sbr.w}\t${sbr.h}\n")
+        }
+        let nav_id = sb_wrap.child("sidebar").child("navigation")
+        if scene.rect_of(nav_id) is .Some(nav_clip) {
+            push_scroll_line(mut out, -1, nav_clip)
+
+            // Favorites section header & items
+            let fav_min_x = nav_clip.x + 4.0
+            let fav_w = std.num.max(20.0, nav_clip.w - 8.0)
+            let fav_top: Option<f32> = .None
+            let fav_bot: f32 = 0.0
+            if scene.rect_of(nav_id.child("Favorites")) is .Some(hr) {
+                if drag_clip_rect(hr, nav_clip) is .Some(ch) {
+                    fav_top = .Some(ch.y)
+                    fav_bot = ch.y + ch.h
+                    fav_min_x = ch.x
+                    fav_w = ch.w
+                }
+            }
+            if !s.settings.collapsed_sections.contains("Favorites") {
+                for i in 0u64..s.settings.favorites.len() {
+                    let fav = s.settings.favorites[i]
+                    if scene.rect_of(nav_id.child("favorite_${i}")) is .Some(fr) {
+                        if drag_clip_rect(fr, nav_clip) is .Some(cr) {
+                            push_target_line(mut out, DRAG_TARGET_SIDEBAR_ITEM, cr, 9.0, -1, 0u64, i.to_i32(), true, fav)
+                            if fav_top.is_none() {
+                                fav_top = .Some(cr.y)
+                                fav_min_x = cr.x
+                                fav_w = cr.w
+                            }
+                            if cr.y + cr.h > fav_bot { fav_bot = cr.y + cr.h }
+                        }
+                    }
+                }
+            }
+            if fav_top is .Some(ft) && fav_bot > ft {
+                out.push_str("F\t${fav_min_x}\t${ft}\t${fav_w}\t${fav_bot - ft + 4.0}\n")
+            }
+
+            // Locations section items
+            if !s.settings.collapsed_sections.contains("Locations") {
+                let icloud = icloud_drive_path(s.home_dir)
+                let trash_real = places_primary_trash_path(s)
+                let locs: Vec<(str, str, bool)> = [
+                    ("icloud", icloud, true),
+                    ("home", s.home_dir.clone(), true),
+                    ("disk", "/", true),
+                    ("network", "/Volumes", true),
+                    ("trash", trash_real, false),
+                ]
+                for (k, lp, spr) in locs {
+                    if !lp.is_empty() {
+                        if scene.rect_of(nav_id.child(k)) is .Some(lr) {
+                            if drag_clip_rect(lr, nav_clip) is .Some(cr) {
+                                push_target_line(mut out, DRAG_TARGET_SIDEBAR_ITEM, cr, 9.0, -1, 0u64, -1, spr, lp)
+                            }
+                        }
+                    }
+                }
+                places_append_drag_targets(s, scene, nav_id, nav_clip, mut out)
+            }
+
+            // Tools section: Editor row accepts dragged files/folders non-destructively
+            if !s.settings.collapsed_sections.contains("Tools") {
+                if scene.rect_of(nav_id.child("markdown")) is .Some(mr) {
+                    if drag_clip_rect(mr, nav_clip) is .Some(cr) {
+                        push_target_line(mut out, DRAG_TARGET_PATH_BAR_JUMP, cr, 8.0, -1, 0u64, -1, false, "editor_open://")
+                    }
+                }
+            }
+        }
+    }
+
+    let content_col = shell_row.child("content_col")
+
+    // 2. Tabs
+    let active_tid = active_tab_uid(s)
+    out.push_str("A\t${active_tid}\n")
+    if is_tab_bar_visible(s) {
+        if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) {
+            let w = s.win_mgr.windows[wi]
+            let m = compute_tab_bar_metrics(s, wi)
+            let end_idx = std.num.min(w.tabs.len(), m.visible_start + m.visible_count)
+            let track_id = content_col.child("tab_bar").child("tab_strip").child("tabs_track")
+            for ti in m.visible_start..end_idx {
+                let tid = w.tabs[ti].id
+                let tpath = tab_path_at(s, wi, ti)
+                if !tpath.is_empty() {
+                    if scene.rect_of(track_id.child("tab_${tid}")) is .Some(tr) {
+                        push_target_line(mut out, DRAG_TARGET_TAB, tr, 6.0, -1, tid, -1, false, tpath)
+                    }
+                }
+            }
+        }
+    }
+
+    let body_row = content_col.child("body_row")
+
+    // 3. Panes (folder rows, folder cards, breadcrumbs, scroll zones, and pane background)
+    if s.active_tab == .Folder {
+        let browser_id = body_row.child("main_panel_${active_tid}").child("browser")
+        let pane_count = match s.layout_kind {
+            .OnePane => 1u64
+            .SideBySide | .Stacked => 2u64
+            .ThreeColumns | .OneBigTwoSmall => 3u64
+            .FourPanes => 4u64
+        }
+        let n_panes = std.num.min(pane_count, s.panes.len())
+        for idx in 0u64..n_panes {
+            let pane = s.panes[idx]
+            let pid = pane_container_id(browser_id, s.layout_kind, idx)
+            let items_id = pid.child("items")
+            if scene.rect_of(items_id) is .Some(viewport) {
+                push_scroll_line(mut out, idx.to_i32(), viewport)
+                if !is_virtual_finder_path(pane.path) {
+                    push_target_line(mut out, DRAG_TARGET_PANE_BG, viewport, 8.0, idx.to_i32(), 0u64, -1, false, pane.path)
+                }
+
+                let (rows, at, _) = browser_pane_virtual_window(s, idx, .None)
+                let r_end = std.num.min(at.end, rows.len())
+                for ri in at.first..r_end {
+                    match rows[ri].row {
+                        .ListEntry { entry_idx, .. } => {
+                            if entry_idx < pane.entries.len() {
+                                let ent = pane.entries[entry_idx]
+                                if cp.core.FsEntry.is_expandable_dir(ent) {
+                                    if scene.rect_of(items_id.child(ent.path)) is .Some(rr) {
+                                        if drag_clip_rect(rr, viewport) is .Some(cr) {
+                                            push_target_line(mut out, DRAG_TARGET_FOLDER_ROW, cr, 6.0, idx.to_i32(), 0u64, -1, true, ent.path)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .FolderGridRow { items: ritems, .. } => {
+                            let row_id = items_id.child("fg_wrap_${ri}").child("fg_row_${ri}")
+                            for ei in ritems {
+                                if ei < pane.entries.len() {
+                                    let ent = pane.entries[ei]
+                                    if cp.core.FsEntry.is_expandable_dir(ent) {
+                                        if scene.rect_of(row_id.child("fcard_${ei}")) is .Some(fr) {
+                                            if drag_clip_rect(fr, viewport) is .Some(cr) {
+                                                push_target_line(mut out, DRAG_TARGET_FOLDER_CARD, cr, 10.0, idx.to_i32(), 0u64, -1, true, ent.path)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            if pane.path_bar_editing {
+                if scene.rect_of(pid.child("top_bar").child("path_edit")) is .Some(pbr) {
+                    push_target_line(mut out, DRAG_TARGET_PATH_BAR_JUMP, pbr, 8.0, idx.to_i32(), 0u64, -1, false, "path_jump://")
+                }
+            }
+            collect_pane_breadcrumbs(s, pane, idx, pid, scene, mut out)
+        }
+    } else if s.active_tab == .MarkdownDoc {
+        let ws_id = body_row.child("main_panel_${active_tid}").child("markdown_workspace")
+        let drop_rect: Option<ui.Rect> = match scene.rect_of(ws_id.child("md_body").child("editor_empty").child("editor_drop_zone")) {
+            .Some(r) => .Some(r)
+            .None => scene.rect_of(ws_id)
+        }
+        if drop_rect is .Some(er) {
+            push_target_line(mut out, DRAG_TARGET_PATH_BAR_JUMP, er, 12.0, -1, 0u64, -1, false, "editor_open://")
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+// ---- Syncing targets, draining drag actions, and live modal drag session pump ----
+
+pub fn drag_sync_all_windows(mut state: AppState, mut r: ui.app.Runner<WinId, AppMsg>) needs { CpDrag } {
+    ensure_win_mgr_init(mut state)
+    let saved_active = state.win_mgr.active_win
+    let n = r.open_count()
+    for slot in 0u64..n {
+        let wid = r.slot_id(slot)
+        let .Some(wi) = find_window_idx(state, wid) else { continue }
+        let cg_wid = state.win_mgr.windows[wi].cg_wid
+        if cg_wid <= 0 && wi == 0u64 && state.mac_cg_wid > 0 {
+            cg_wid = state.mac_cg_wid
+            state.win_mgr.windows[wi].cg_wid = cg_wid
+        }
+        if cg_wid <= 0 { continue }
+        activate_window_into_state(mut state, wid)
+        let leased = r.take_slot(slot)
+        if move leased is .Some(lw) {
+            let payload = drag_collect_window_targets(state, lw.session.scene)
+            r.restore_slot(slot, move lw)
+            let prev = state.drag.last_synced_sig.lookup(cg_wid) ?? ""
+            if prev != payload {
+                let bytes = std.bytes.of_str(payload)
+                let _ = CpDrag.set_targets(cg_wid, bytes.view_of())
+                state.drag.last_synced_sig.insert(cg_wid, payload)
+            }
+        }
+    }
+    if find_window_idx(state, saved_active).is_some() {
+        activate_window_into_state(mut state, saved_active)
+    }
+}
+
+priv fn step_one_frame_no_poll(
+    mut r: ui.app.Runner<WinId, AppMsg>,
+    mut state: AppState,
+    qa_fd: Option<i32>,
+    macos_fd: Option<i32>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost } {
+    if r.should_exit() { return }
+    let clean = false
+    defer { if !clean { r.abort_turn() } }
+
+    r.sh.clear()
+    build_shell(state, qa_fd, macos_fd, .None, .None, mut r.sh)
+    r.reconcile_windows()
+    let pump = r.begin_pre_shell()
+    loop {
+        match move pump {
+            .Done => {
+                if r.take_shell_then_step() {
+                    let sp = r.begin_step()
+                    if !(sp is .Done) {
+                        pump = move sp
+                        continue
+                    }
+                }
+                break
+            }
+            .Draw { slot } => {
+                let wid = r.slot_id(slot)
+                activate_window_into_state(mut state, wid)
+                let leased = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(slot, move lw)
+                    draw_window(wid, state, mut lw.session.scene.draft)
+                }
+                pump = r.after_draw()
+            }
+            .On { slot, msg } => {
+                if slot is .Some(ix) {
+                    let wid = r.slot_id(ix)
+                    activate_window_into_state(mut state, wid)
+                }
+                let sink = r.begin_on_any(slot)
+                update(mut state, move msg, mut sink)
+                pump = r.end_on_any(slot, move sink)
+            }
+            .ShellChange { slot, info } => {
+                r.sh.begin_change_probe(r.slot_id(slot), info)
+                build_shell(state, qa_fd, macos_fd, .None, .None, mut r.sh)
+                pump = r.finish_shell_change(slot, info)
+            }
+        }
+    }
+    let fw = state.win_mgr.focused_win
+    if find_window_idx(state, fw).is_some() {
+        activate_window_into_state(mut state, fw)
+    }
+    clean = true
+}
+
+priv fn apply_drag_autoscroll(
+    mut state: AppState,
+    mut r: ui.app.Runner<WinId, AppMsg>,
+    target_wid: WinId,
+    x: f32,
+    y: f32,
+    dy: f32,
+) {
+    let .Some(slot) = r.find_slot(target_wid) else { return }
+    activate_window_into_state(mut state, target_wid)
+    let leased = r.take_slot(slot)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(slot, move lw)
+        lw.session.scene.input_with(
+            mut state,
+            ui.Input.Wheel { x, y, dy, precise: true },
+            { st, mut v => draw_window(target_wid, st, mut v) },
+            { mut st, move msg, move cmds =>
+                match move msg {
+                    .ScrollPane { pane, dy: sdy } => browser_scroll_pane_by(mut st, pane, sdy)
+                    _ => ()
+                }
+                cmds
+            },
+        )
+    }
+    r.invalidate(target_wid)
+}
+
+pub fn drag_drain_actions(
+    mut state: AppState,
+    mut r: ui.app.Runner<WinId, AppMsg>,
+    qa_fd: Option<i32>,
+    macos_fd: Option<i32>,
+    render_immediately: bool,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, CpDrag } {
+    ensure_win_mgr_init(mut state)
+    let any = false
+    let need_all = false
+    let target_buf = std.Vec.zeroed_u8(4096u64)
+    let paths_buf = std.Vec.zeroed_u8(262144u64)
+
+    loop {
+        let kind: i32 = 0
+        let cg_wid: i32 = 0
+        let op: i32 = 0
+        let i1: i32 = 0
+        let i2: i32 = 0
+        let u1: u64 = 0u64
+        let f1: f32 = 0.0
+        let f2: f32 = 0.0
+        let f3: f32 = 0.0
+        let tlen: i32 = 0
+        let plen: i32 = 0
+
+        if CpDrag.take_action(
+            mut kind, mut cg_wid, mut op, mut i1, mut i2, mut u1, mut f1, mut f2, mut f3,
+            mut target_buf.view_of_mut(), mut tlen,
+            mut paths_buf.view_of_mut(), mut plen,
+        ) == 0 {
+            break
+        }
+        any = true
+        let target = if tlen > 0 {
+            std.text.from_utf8_lossy(target_buf.view_of()[..tlen.to_u64()])
+        } else {
+            ""
+        }
+        let paths: Vec<str> = []
+        if plen > 0 {
+            for p in std.text.from_utf8_lossy(paths_buf.view_of()[..plen.to_u64()]).split("\n") {
+                if !p.is_empty() { paths.push(p.clone()) }
+            }
+        }
+
+        let target_wid = find_window_by_cg_wid(state, cg_wid) ?? state.win_mgr.focused_win
+        if find_window_idx(state, target_wid).is_some() {
+            activate_window_into_state(mut state, target_wid)
+        }
+
+        if kind == DRAG_ACT_DROP_FILES {
+            if op == DRAG_OP_JUMP_PATH {
+                if !paths.is_empty() {
+                    if target == "editor_open://" {
+                        editor_handle_file_drop(mut state, paths[0].clone())
+                    } else {
+                        let pidx = if i1 < 0 { state.active_pane_idx } else { i1.to_u64() }
+                        devtools_jump_to_dropped_path(mut state, pidx, paths[0].clone())
+                    }
+                }
+            } else {
+                drag_execute_file_drop(mut state, paths, target, op)
+                refresh_all_windows_active_tabs(mut state)
+            }
+            need_all = true
+        } else if kind == DRAG_ACT_FAV_REORDER {
+            drag_apply_favorite_reorder(mut state, target, if i2 < 0 { 0u64 } else { i2.to_u64() })
+            need_all = true
+        } else if kind == DRAG_ACT_FAV_INSERT {
+            drag_apply_favorite_insert(mut state, paths, if i1 < 0 { 0u64 } else { i1.to_u64() })
+            need_all = true
+        } else if kind == DRAG_ACT_FAV_REMOVE {
+            drag_apply_favorite_remove(mut state, target)
+            need_all = true
+        } else if kind == DRAG_ACT_SPRING_OPEN {
+            drag_apply_spring_open(mut state, target_wid, i1, target)
+            r.invalidate(target_wid)
+        } else if kind == DRAG_ACT_ACTIVATE_TAB {
+            let cmds = ui.Cmds.new<AppMsg>()
+            update(mut state, .Tab(.SelectTabById(u1)), mut cmds)
+            r.invalidate(target_wid)
+        } else if kind == DRAG_ACT_AUTOSCROLL {
+            apply_drag_autoscroll(mut state, mut r, target_wid, f1, f2, f3)
+        } else if kind == DRAG_ACT_CANCEL {
+            drag_apply_cancel_restore(mut state)
+            r.invalidate_all()
+            need_all = true
+        } else if kind == DRAG_ACT_EXTERNAL_MOVED {
+            drag_clear_temp_state(mut state)
+            refresh_all_windows_active_tabs(mut state)
+            need_all = true
+        }
+    }
+
+    if any {
+        if need_all || state.win_mgr.dirty_all_windows {
+            state.win_mgr.dirty_all_windows = false
+            r.invalidate_all()
+        }
+        if render_immediately {
+            step_one_frame_no_poll(mut r, mut state, qa_fd, macos_fd)
+            state.drag.last_synced_sig.clear()
+            drag_sync_all_windows(mut state, mut r)
+        } else {
+            r.wake_now()
+        }
+    }
+    any
+}
+
+priv struct DragModalHost {
+    state: AppState
+    r: ui.app.Runner<WinId, AppMsg>
+    qa_fd: Option<i32>
+    macos_fd: Option<i32>
+}
+
+priv fn drag_pump_live_frame(box_id: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, CpDrag } {
+    if box_id == 0u64 { return }
+    let host = std.hot.box_take<DragModalHost>(box_id)
+    defer { std.hot.box_put<DragModalHost>(box_id, move host) }
+    let _ = drag_drain_actions(mut host.state, mut host.r, host.qa_fd, host.macos_fd, true)
+}
+
+@c_fn("cp_drag_pump_cb")
+pub fn cp_drag_pump_entry(box_id: u64) {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, CpMacOs, CpDrag } {
+        drag_pump_live_frame(box_id)
+    }
+}
+
+/// Starts a native NSDraggingSession from top-level `run_desktop_runner` so `state` and `r`
+/// are unborrowed and `cp_drag_pump_cb` can render spring-loaded folders, tab switches,
+/// and edge auto-scroll live while CoreDrag runs its modal tracking loop.
+pub fn drag_maybe_run_session(
+    move state: AppState,
+    move r: ui.app.Runner<WinId, AppMsg>,
+    qa_fd: Option<i32>,
+    macos_fd: Option<i32>,
+) -> (AppState, ui.app.Runner<WinId, AppMsg>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, CpDrag } {
+    if CpDrag.has_pending_start() == 0 {
+        return (move state, move r)
+    }
+    state.narrow_on_release = .None
+    drag_sync_all_windows(mut state, mut r)
+    let dark: i32 = if state.theme.dark { 1 } else { 0 }
+    let box_id = std.hot.box_new<DragModalHost>(DragModalHost {
+        state: move state,
+        r: move r,
+        qa_fd,
+        macos_fd,
+    })
+    let _ = CpDrag.run_session(box_id, dark)
+    let host = std.hot.box_into_inner<DragModalHost>(box_id)
+    let _ = drag_drain_actions(mut host.state, mut host.r, host.qa_fd, host.macos_fd, false)
+    (move host.state, move host.r)
+}

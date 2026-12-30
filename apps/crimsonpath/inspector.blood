@@ -1,0 +1,385 @@
+namespace crimsonpath
+
+priv fn inspector_fact_row(mut v: ui.View<AppMsg>, th: Theme, key: str, label: str, val: str) {
+    let k_st = v.style(ui.Style { color: .Some(th.text_muted), text_trim: .Cap, font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let v_st = v.style(ui.Style { color: .Some(th.text_secondary), text_align: .Some(.Right), text_trim: .Cap, font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    v.row(key, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text_box("k", label, ui.Sizing.fixed(74.0), ui.Sizing.hug(), k_st)
+        v.text_box("v", val, ui.Sizing.fill(), ui.Sizing.hug(), v_st)
+    }
+}
+
+priv fn inspector_tag_pills(s: AppState, mut v: ui.View<AppMsg>, tags: Vec<str>, targets: Vec<str>, insp_w: f32) {
+    if tags.is_empty() { return }
+    let th = s.theme
+    let k_st = v.style(ui.Style { color: .Some(th.text_muted), text_trim: .Cap, font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let avail_w = std.num.max(80.0, insp_w - 112.0)
+    let rows: Vec<Vec<str>> = []
+    let cur_row: Vec<str> = []
+    let cur_w: f32 = 0.0
+    for t in tags {
+        let est_w = 34.0 + t.len().to_f32() * 6.2
+        if !cur_row.is_empty() && cur_w + 4.0 + est_w > avail_w {
+            rows.push(cur_row)
+            cur_row = []
+            cur_w = 0.0
+        }
+        if !cur_row.is_empty() { cur_w += 4.0 }
+        cur_w += est_w
+        cur_row.push(t.clone())
+    }
+    if !cur_row.is_empty() { rows.push(cur_row) }
+
+    v.row("tags_row", ui.Box { gap: 8.0 }) { mut v =>
+        v.text_box("k", "Tags", ui.Sizing.fixed(74.0), ui.Sizing.hug(), k_st)
+        v.col("tag_list", ui.Box { w: ui.Sizing.fill(), align: .End, gap: 4.0 }) { mut v =>
+            for ri in 0u64..rows.len() {
+                v.row("trow_${ri}", ui.Box { w: ui.Sizing.fill(), align: .Center, justify: .End, gap: 4.0 }) { mut v =>
+                    for ti in 0u64..rows[ri].len() {
+                        let tname = rows[ri][ti]
+                        let cidx = tag_color_for_name(s, tname)
+                        let col = if cidx == TAG_COLOR_NONE { th.text_muted } else { parse_hex_color(tag_color_hex(cidx), th.accent) }
+                        let pill_st = v.style(ui.Style {
+                            bg: .Some(ui.Color.with_alpha(col, if th.dark { 0.20 } else { 0.12 })),
+                            hover_bg: .Some(ui.Color.with_alpha(col, if th.dark { 0.34 } else { 0.22 })),
+                            border: .Some(ui.Color.with_alpha(col, 0.35)),
+                            border_w: 0.75,
+                            corners: .Capsule,
+                        })
+                        let lbl_st = v.style(ui.Style { color: .Some(th.text), text_trim: .Cap, font: ui.Font.sized(10.5, ui.FACE_MEDIUM) })
+                        let x_st = v.style(ui.Style { color: .Some(th.text_muted), font: ui.Font.sized(10.5, ui.FACE_MEDIUM) })
+                        v.row("tpill_${ri}_${ti}", ui.Box { style: pill_st, w: ui.Sizing.hug(), h: ui.Sizing.fixed(18.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                            v.on_click(.Tag(.RemoveFilesTag { paths: targets.clone(), tag: tname.clone() }))
+                            tags_draw_dot(mut v, th, "dot", cidx, 7.0, false, false)
+                            v.text("name", tname, lbl_st)
+                            v.text("rm", "×", x_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn inspector_action_btn(mut v: ui.View<AppMsg>, th: Theme, key: str, icon: IconKind, label: str, primary: bool, move msg: AppMsg) {
+    let bg = if primary { th.accent_soft } else { th.card_alt_bg }
+    let hov = if primary { ui.Color.with_alpha(th.accent, if th.dark { 0.30 } else { 0.18 }) } else { th.card_hover }
+    let bdr = if primary { ui.Color.with_alpha(th.accent, 0.32) } else { th.text.with_alpha(0.13) }
+    let ink = if primary { th.accent_bright } else { th.text }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(hov),
+        pressed_bg: .Some(if primary { th.accent.with_alpha(0.36) } else { th.text.with_alpha(0.17) }),
+        border: .Some(bdr),
+        border_w: 0.75,
+        corners: .Squircle,
+        radius: 11.0,
+    })
+    let lbl_st = v.style(ui.Style { color: .Some(ink), text_align: .Some(.Center), text_trim: .Cap, font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+    v.col(key, ui.Box { style: st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(44.0), align: .Center, justify: .Center, gap: 3.0, pad: ui.Insets.xy(4.0, 5.0) }) { mut v =>
+        v.on_click(move msg)
+        icon_view_weighted(mut v, "ic", icon, 16.0, 13.5, ui.FACE_MEDIUM, ink)
+        v.text_box("lbl", label, ui.Sizing.fill(), ui.Sizing.hug(), lbl_st)
+    }
+}
+
+priv fn inspector_cloud_banner(s: AppState, ent: cp.core.FsEntry, cs: CloudItemState, mut v: ui.View<AppMsg>) {
+    if cs.status == .None || cs.status == .Downloaded { return }
+    let th = s.theme
+    let is_err = cs.status == .SyncError || cs.status == .InsufficientStorage
+    let tint = if is_err { th.danger } else if cs.status == .Downloading || cs.status == .Uploading { th.accent_bright } else { th.text_secondary }
+    let bg = if is_err { th.danger_soft } else { th.card_alt_bg }
+    let box_st = v.style(ui.Style {
+        bg: .Some(bg),
+        border: .Some(if is_err { ui.Color.with_alpha(th.danger, 0.30) } else { chrome_soft_divider(th) }),
+        border_w: 0.75,
+        radius: 8.0,
+    })
+    let title_st = v.style(ui.Style { color: .Some(tint), text_trim: .Cap, font: ui.Font.sized(11.5, ui.FACE_MEDIUM) })
+    let sub_st = v.style(ui.Style { color: .Some(th.text_muted), font: ui.Font.sized(10.5, ui.FACE_REGULAR) })
+    v.col("cloud_banner", ui.Box { style: box_st, gap: 6.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        v.row("status_line", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            let sym = match cs.status {
+                .CloudOnly => "icloud.and.arrow.down"
+                .Downloading => "arrow.down.circle"
+                .Uploading => "arrow.up.circle"
+                .WaitingToUpload => "icloud.and.arrow.up"
+                .KeepDownloaded => "arrow.down.circle.fill"
+                .SyncError => "exclamationmark.icloud"
+                .InsufficientStorage => "exclamationmark.icloud.fill"
+                _ => "icloud.slash"
+            }
+            v.system_symbol("csym", sym, 15.0, 12.5, ui.FACE_MEDIUM, ui.IconTint.Color { color: tint })
+            let hdr = if cs.status == .Downloading || cs.status == .Uploading {
+                "${cloud_status_label(cs.status)} (${cs.progress}%)"
+            } else {
+                cloud_status_label(cs.status)
+            }
+            v.text_box("hdr", hdr, ui.Sizing.fill(), ui.Sizing.hug(), title_st)
+        }
+        v.text_box("desc", cloud_status_tooltip(cs), ui.Sizing.fill(), ui.Sizing.hug(), sub_st)
+        if cloud_can_download(cs) {
+            chrome_chip(mut v, th, "dl_now", "Download Now", true, .Cloud(.DownloadItem(ent.path.clone())))
+        }
+    }
+}
+
+priv fn draw_inspector_resize_handle(th: Theme, mut v: ui.View<AppMsg>) {
+    let base = chrome_soft_divider(th)
+    let hov = ui.Color.from_rgb(if th.dark { 0x0a84ffu32 } else { 0x007affu32 }, 0.40)
+    let st = v.style(ui.Style { bg: .Some(base), hover_bg: .Some(hov) })
+    v.rect("inspector_splitter", ui.Box { style: st, w: ui.Sizing.fixed(3.0), h: ui.Sizing.fill() })
+    v.on_drag { ev => .Some(AppMsg.Cloud(.DragInspector(ev))) }
+}
+
+priv fn draw_inspector_multi_selection(
+    s: AppState,
+    pane: PaneState,
+    selected_entries: Vec<cp.core.FsEntry>,
+    insp_w: f32,
+    mut v: ui.View<AppMsg>,
+) {
+    let th = s.theme
+    let count = selected_entries.len()
+    let total_bytes: u64 = 0u64
+    let folder_count: u64 = 0u64
+    let file_count: u64 = 0u64
+    let cloud_only_count: u64 = 0u64
+    let all_tags: Vec<str> = []
+    let kind_counts: Map<str, u64> = Map.new()
+
+    for ent in selected_entries {
+        if ent.is_dir {
+            folder_count += 1u64
+        } else {
+            file_count += 1u64
+            if ent.size_known { total_bytes += ent.size_bytes }
+        }
+        let cs = cloud_state_for(s, ent.path)
+        if cs.status == .CloudOnly { cloud_only_count += 1u64 }
+        let k = if ent.is_dir { "Folder" } else { cp.core.FileCategory.label(ent.category) }
+        kind_counts.insert(k.clone(), (kind_counts.lookup(k) ?? 0u64) + 1u64)
+        for t in list_cols_tags_for_entry(s, ent) {
+            if !tags_vec_contains_ci(all_tags, t) { all_tags.push(t.clone()) }
+        }
+    }
+
+    let preview_card = v.style(ui.Style {
+        bg: .Some(th.card_alt_bg),
+        border: .Some(chrome_soft_divider(th)),
+        border_w: 0.75,
+        radius: 10.0,
+    })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(th.accent),
+        color: .Some(th.on_accent),
+        corners: .Capsule,
+        pad: ui.Insets.xy(8.0, 2.0),
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+    })
+
+    v.col("multi_preview", ui.Box { style: preview_card, h: ui.Sizing.fixed(142.0), align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.stack("stacked_icons", ui.Box { w: ui.Sizing.fixed(92.0), h: ui.Sizing.fixed(82.0) }) { mut v =>
+            let back_idx = if count >= 2u64 { 1u64 } else { 0u64 }
+            v.col("back_layer", ui.Box { pad: ui.Insets { left: 16.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                cloud_draw_entry_art(s, selected_entries[back_idx], 64.0, 64.0, false, mut v)
+            }
+            v.col("front_layer", ui.Box { pad: ui.Insets { left: 4.0, top: 10.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                cloud_draw_entry_art(s, selected_entries[0], 68.0, 68.0, false, mut v)
+            }
+            v.col("badge_layer", ui.Box { h: ui.Sizing.fill(), align: .End, justify: .End }) { mut v =>
+                v.text("cnt", "${count}", badge_st)
+            }
+        }
+        chrome_text_cap(mut v, "multi_sub", "${count} items selected", ui.Sizing.hug(), th.text_secondary, 11.5, ui.FACE_MEDIUM)
+    }
+
+    v.col("identity", ui.Box { gap: 3.0 }) { mut v =>
+        chrome_text(mut v, "name", "${count} Items", ui.Sizing.fill(), th.text, 14.0, ui.FACE_SEMIBOLD)
+        let summary = if file_count > 0u64 && folder_count > 0u64 {
+            "${folder_count} folders, ${file_count} files · ${cp.core.format_bytes(total_bytes)}"
+        } else if file_count > 0u64 {
+            "Total size: ${cp.core.format_bytes(total_bytes)}"
+        } else {
+            "${folder_count} folders"
+        }
+        chrome_text(mut v, "meta", summary, ui.Sizing.fill(), th.text_muted, 12.0, ui.FACE_REGULAR)
+    }
+
+    let first_path = selected_entries[0].path.clone()
+    let all_paths: Vec<str> = []
+    for ent in selected_entries { all_paths.push(ent.path.clone()) }
+    let joined_paths = std.text.join(all_paths, "\n")
+
+    v.grid("actions", ui.Box { gap: 6.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+        inspector_action_btn(mut v, th, "open", .ExternalLink, "Open", false, .ActivateEntry { pane: s.active_pane_idx, path: first_path.clone() })
+        inspector_action_btn(mut v, th, "quicklook", .Eye, "Quick Look", false, .OpenPeek(first_path))
+        inspector_action_btn(mut v, th, "copy", .Copy, "Copy Paths", false, .CopyPathText(joined_paths))
+    }
+
+    chrome_rule(mut v, th)
+    if chrome_disclosure_with(mut v, s, "Information", false, 0.0, 2.0) {
+        v.col("facts", ui.Box { gap: 6.0 }) { mut v =>
+            inspector_fact_row(mut v, th, "sel_count", "Selected", "${count} items")
+            if file_count > 0u64 {
+                inspector_fact_row(mut v, th, "sel_size", "Total Size", cp.core.format_bytes(total_bytes))
+            }
+            let kind_parts: Vec<str> = []
+            for k in kind_counts.keys() {
+                let n = kind_counts.lookup(k) ?? 0u64
+                if n > 0u64 && kind_parts.len() < 3u64 {
+                    kind_parts.push("${n} ${k}")
+                }
+            }
+            if !kind_parts.is_empty() {
+                inspector_fact_row(mut v, th, "kinds", "Kinds", std.text.join(kind_parts, ", "))
+            }
+            if cloud_only_count > 0u64 {
+                inspector_fact_row(mut v, th, "icloud", "iCloud", "${cloud_only_count} in iCloud")
+            }
+            inspector_fact_row(mut v, th, "where", "Where", finder_location_title(s, pane.path))
+            inspector_tag_pills(s, mut v, all_tags, all_paths, insp_w)
+        }
+    }
+}
+
+/// Complete Inspector panel: resizable width, cloud-safe async preview, large native fallback icon,
+/// iCloud status & Download Now / Load Preview action, colored tag dots, Quick Look terminology,
+/// improved action buttons, and aggregate multi-file selection view.
+pub fn draw_inspector_panel(s: AppState, mut v: ui.View<AppMsg>) {
+    let .Some(pane) = active_pane_view(s) else { return }
+    if pane.selected_paths.is_empty() { return }
+
+    let selected_entries: Vec<cp.core.FsEntry> = []
+    for sp in pane.selected_paths {
+        for ent in pane.entries {
+            if ent.path == sp {
+                selected_entries.push(ent.clone())
+                break
+            }
+        }
+    }
+    if selected_entries.is_empty() { return }
+
+    let th = s.theme
+    let insp_w = cloud_inspector_width(s)
+    let bg = v.style(ui.Style { bg: .Some(th.sidebar_bg), glass: .Surface, clip_children: true })
+
+    v.row("inspector_wrap", ui.Box { w: ui.Sizing.fixed(insp_w), h: ui.Sizing.fill() }) { mut v =>
+        draw_inspector_resize_handle(th, mut v)
+        v.scroll("inspector_rail", ui.Box { style: bg, w: ui.Sizing.fill(), h: ui.Sizing.fill(), gap: 12.0, pad: ui.Insets.all(13.0) }) { mut v =>
+            v.row("header", ui.Box { h: ui.Sizing.fixed(26.0), align: .Center }) { mut v =>
+                chrome_text_cap(mut v, "title", "Info", ui.Sizing.fill(), th.text_secondary, 12.5, ui.FACE_SEMIBOLD)
+                chrome_icon(mut v, th, "close", .X, "", .ToggleInspector)
+            }
+
+            if selected_entries.len() > 1u64 {
+                draw_inspector_multi_selection(s, pane, selected_entries, insp_w, mut v)
+                return
+            }
+
+            let ent = selected_entries[0]
+            let cs = cloud_state_for(s, ent.path)
+            let is_cloud_only = s.cloud.inspector_cloud_only || cs.status == .CloudOnly
+            let insp_key = if s.inspector_path == ent.path && !s.cloud.inspector_preview_key.is_empty() {
+                s.cloud.inspector_preview_key.clone()
+            } else {
+                ""
+            }
+            let thumb_key = "thumb:${ent.path}"
+            let preview_key = if !is_cloud_only && !insp_key.is_empty() && s.image_ids.lookup(insp_key) is .Some(id1) && id1 != ui.ImageId.none() {
+                insp_key.clone()
+            } else if !is_cloud_only && s.image_ids.lookup(thumb_key) is .Some(id2) && id2 != ui.ImageId.none() {
+                thumb_key.clone()
+            } else {
+                ""
+            }
+
+            let preview_w = std.num.max(120.0, insp_w - 40.0)
+            let preview_frame = v.style(ui.Style {
+                bg: .Some(th.card_alt_bg),
+                border: .Some(chrome_soft_divider(th)),
+                border_w: 0.75,
+                radius: 10.0,
+                clip_children: true,
+            })
+
+            v.col("preview_box", ui.Box { style: preview_frame, h: ui.Sizing.fixed(164.0), align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets.all(8.0) }) { mut v =>
+                if s.preview.ql_inspector_active && s.preview.ql_inspector_path == ent.path {
+                    chrome_text_cap(mut v, "ql_insp_note", "Quick Look Preview", ui.Sizing.hug(), th.text_muted, 11.0, ui.FACE_REGULAR)
+                } else if !preview_key.is_empty() && s.image_ids.lookup(preview_key) is .Some(img) && img != ui.ImageId.none() {
+                    let (iw, ih) = s.image_dims.lookup(preview_key) ?? (1u32, 1u32)
+                    let sc = std.num.min((preview_w - 8.0) / std.num.max(1u32, iw).to_f32(), 144.0 / std.num.max(1u32, ih).to_f32())
+                    let img_st = v.style(ui.Style { radius: 6.0, border: .Some(chrome_soft_divider(th)), border_w: 0.75 })
+                    v.image_styled("preview_img", ui.Size { w: iw.to_f32() * sc, h: ih.to_f32() * sc }, img, img_st)
+                } else if !is_cloud_only && !ent.is_dir && !ent.is_package && s.inspector_path == ent.path && !s.inspector_text.is_empty() {
+                    let snip_box = v.style(ui.Style { bg: .Some(th.canvas_bg), border: .Some(chrome_soft_divider(th)), border_w: 0.75, radius: 7.0, clip_children: true })
+                    let snip_st = v.style(ui.Style { color: .Some(th.text_secondary), font: ui.Font.sized(10.5, ui.FACE_MONO) })
+                    v.col("excerpt_card", ui.Box { style: snip_box, h: ui.Sizing.fill(), pad: ui.Insets.all(7.0) }) { mut v =>
+                        v.text_box("excerpt", s.inspector_text.clone(), ui.Sizing.fill(), ui.Sizing.fill(), snip_st)
+                    }
+                } else {
+                    // Always show a large crisp native file/folder icon — never an unexplained blank box!
+                    cloud_draw_entry_art(s, ent, 88.0, 88.0, false, mut v)
+                    if is_cloud_only {
+                        chrome_text_cap(mut v, "cloud_note", "Stored in iCloud", ui.Sizing.hug(), th.text_muted, 11.0, ui.FACE_MEDIUM)
+                    } else if s.cloud.inspector_loading && s.inspector_path == ent.path {
+                        chrome_text_cap(mut v, "loading_note", "Loading preview…", ui.Sizing.hug(), th.text_muted, 11.0, ui.FACE_REGULAR)
+                    } else if !ent.is_dir && !ent.is_package && (ent.category == .Image || ent.category == .Pdf || ent.category == .Video) {
+                        chrome_chip(mut v, th, "load_preview", "Load Preview", false, .Cloud(.RequestInspectorLoad(ent.path.clone())))
+                    }
+                }
+            }
+
+            inspector_cloud_banner(s, ent, cs, mut v)
+
+            v.col("identity", ui.Box { gap: 3.0 }) { mut v =>
+                chrome_text(mut v, "name", cp.core.FsEntry.shown_name(ent), ui.Sizing.fill(), th.text, 14.0, ui.FACE_SEMIBOLD)
+                let kind_lbl = if ent.is_dir {
+                    "Folder"
+                } else {
+                    "${browser_entry_kind_label(ent)} · ${browser_entry_size_label(ent)}"
+                }
+                chrome_text(mut v, "meta", kind_lbl, ui.Sizing.fill(), th.text_muted, 12.0, ui.FACE_REGULAR)
+            }
+
+            v.grid("actions", ui.Box { gap: 6.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+                inspector_action_btn(mut v, th, "open", .ExternalLink, "Open", false, .ActivateEntry { pane: s.active_pane_idx, path: ent.path.clone() })
+                inspector_action_btn(mut v, th, "quicklook", .Eye, "Quick Look", false, .OpenPeek(ent.path.clone()))
+                inspector_action_btn(mut v, th, "copy", .Copy, "Copy Path", false, .CopySelectedPath)
+            }
+
+            chrome_rule(mut v, th)
+            if chrome_disclosure_with(mut v, s, "Information", false, 0.0, 2.0) {
+                v.col("facts", ui.Box { gap: 6.0 }) { mut v =>
+                    inspector_fact_row(mut v, th, "kind", "Kind", browser_entry_kind_label(ent))
+                    if !ent.is_dir {
+                        inspector_fact_row(mut v, th, "size", "Size", browser_entry_size_label(ent))
+                    }
+                    inspector_fact_row(mut v, th, "mod", "Modified", if ent.modified_str.is_empty() { cp.core.format_finder_date_ns_in_tz(ent.modified_ns, s.now_ns, s.local_tz) } else { ent.modified_str.clone() })
+                    if ent.created_ns > 0i64 {
+                        inspector_fact_row(mut v, th, "created", "Created", cp.core.format_finder_date_ns_in_tz(ent.created_ns, s.now_ns, s.local_tz))
+                    }
+                    if ent.category == .Pdf && s.inspector_path == ent.path && s.inspector_pdf_pages > 0u64 {
+                        inspector_fact_row(mut v, th, "pages", "Pages", "${s.inspector_pdf_pages}")
+                    } else if ent.category == .Image && !is_cloud_only {
+                        let dims_opt = if s.inspector_path == ent.path && s.cloud.inspector_orig_dims.is_some() {
+                            s.cloud.inspector_orig_dims
+                        } else {
+                            s.image_dims.lookup(thumb_key)
+                        }
+                        if dims_opt is .Some((iw, ih)) && iw > 0u32 && ih > 0u32 {
+                            inspector_fact_row(mut v, th, "dims", "Dimensions", "${iw} × ${ih}")
+                        }
+                    }
+                    if cs.is_ubiquitous || cs.status != .None {
+                        inspector_fact_row(mut v, th, "icloud", "iCloud", cloud_status_label(cs.status))
+                    }
+                    inspector_fact_row(mut v, th, "where", "Where", finder_location_title(s, cp.core.path_parent(ent.path)))
+                    places_draw_inspector_where_from(s, ent, mut v)
+                    inspector_tag_pills(s, mut v, list_cols_tags_for_entry(s, ent), [ent.path.clone()], insp_w)
+                }
+            }
+        }
+    }
+}

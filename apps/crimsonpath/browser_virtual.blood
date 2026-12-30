@@ -1,0 +1,793 @@
+namespace crimsonpath
+
+priv const VLIST_ROW_H: f32 = 21.0
+priv const VLIST_HEADING_H: f32 = 28.0
+priv const VLIST_FOLDER_ROW_H: f32 = 66.0
+priv const VLIST_OVERSCAN_PX: f32 = 24.0
+
+pub enum BrowserVRow {
+    ListEntry { entry_idx: u64, striped: bool }
+    GroupHeading { title: str, count: u64 }
+    FolderGridRow { items: Vec<u64>, cols: u64 }
+    CardGridRow { items: Vec<u64>, cols: u64, card_w: f32, card_h: f32 }
+    ByKindTitle
+    KindSummary { labels: Vec<str>, counts: Vec<u64> }
+    ListHeader
+}
+
+pub struct BrowserVRowItem {
+    pub row: BrowserVRow
+    pub height: f32
+    pub first_entry: Option<u64> = .None
+    pub last_entry: Option<u64> = .None
+}
+
+pub fn browser_content_width(s: AppState) -> f32 {
+    let win_w = if s.win_w > 200.0 { s.win_w } else { 1360.0 }
+    let sb = if s.settings.sidebar_hidden { 0.0 } else { clamp_sidebar_w(s.sidebar_w) + SPLITTER_W }
+    let has_selection = active_pane_view(s) is .Some(p) && !p.selected_paths.is_empty()
+    let right_rail = if pages_show_downloads_space_panel(s) {
+        pages_downloads_space_panel_width(s)
+    } else if s.inspector_open && s.layout_kind == .OnePane && has_selection {
+        cloud_inspector_width(s)
+    } else {
+        0.0
+    }
+    std.num.max(1.0, win_w - sb - right_rail)
+}
+
+pub fn browser_pane_viewport(s: AppState, idx: u64) -> (f32, f32) {
+    let win_h = if s.win_h > 200.0 { s.win_h } else { 860.0 }
+    let total_w = browser_content_width(s)
+    let tab_h = if is_tab_bar_visible(s) { TAB_BAR_H } else { 0.0 }
+    let action_h = if other_pane_idx(s).is_some() { 42.0 } else { 0.0 }
+    let search_h = search_bar_reserved_height(s, idx)
+    let total_h = std.num.max(160.0, win_h - TOOLBAR_HEIGHT - tab_h - STATUS_BAR_H - action_h - search_h - 32.0)
+
+    let pane_w = match s.layout_kind {
+        .OnePane => total_w
+        .SideBySide => {
+            let left = std.num.max(1.0, total_w - SPLITTER_W) * s.splitter_ratio
+            if idx == 0u64 { left } else { std.num.max(1.0, total_w - left - SPLITTER_W) }
+        }
+        .Stacked => total_w
+        .ThreeColumns => total_w / 3.0
+        .OneBigTwoSmall => {
+            let big = total_w * 0.6
+            if idx == 0u64 { big } else { total_w - big }
+        }
+        .FourPanes => total_w / 2.0
+    }
+    let pane_h = match s.layout_kind {
+        .Stacked => std.num.max(120.0, (total_h - 4.0) / 2.0)
+        .OneBigTwoSmall => if idx == 0u64 { total_h } else { std.num.max(120.0, (total_h - 4.0) / 2.0) }
+        .FourPanes => std.num.max(120.0, (total_h - 4.0) / 2.0)
+        _ => total_h
+    }
+    (pane_w, pane_h)
+}
+
+priv fn push_folder_grid_rows(
+    mut out: Vec<BrowserVRowItem>,
+    folders: Vec<u64>,
+    available_w: f32,
+) {
+    if folders.is_empty() { return }
+    let fn_cols = std.num.max(1u64, ((available_w + 8.0) / 238.0).to_u64())
+    let off: u64 = 0u64
+    while off < folders.len() {
+        let end = std.num.min(off + fn_cols, folders.len())
+        let row_items: Vec<u64> = Vec.with_capacity(end - off)
+        let lo = folders[off]
+        let hi = folders[off]
+        for k in off..end {
+            let ei = folders[k]
+            row_items.push(ei)
+            if ei < lo { lo = ei }
+            if ei > hi { hi = ei }
+        }
+        out.push(BrowserVRowItem {
+            row: .FolderGridRow { items: move row_items, cols: fn_cols },
+            height: VLIST_FOLDER_ROW_H,
+            first_entry: .Some(lo),
+            last_entry: .Some(hi),
+        })
+        off = end
+    }
+}
+
+priv fn push_card_grid_rows(
+    mut out: Vec<BrowserVRowItem>,
+    files: Vec<u64>,
+    available_w: f32,
+    icon_scale: cp.core.IconScale,
+) {
+    if files.is_empty() { return }
+    let h = cp.core.IconScale.card_h(icon_scale)
+    let preferred = cp.core.IconScale.card_w(icon_scale)
+    let n = std.num.max(1u64, ((available_w + 8.0) / (preferred + 8.0)).to_u64())
+    let w = (available_w - (n - 1u64).to_f32() * 8.0) / n.to_f32()
+    let off: u64 = 0u64
+    while off < files.len() {
+        let end = std.num.min(off + n, files.len())
+        let row_items: Vec<u64> = Vec.with_capacity(end - off)
+        let lo = files[off]
+        let hi = files[off]
+        for k in off..end {
+            let ei = files[k]
+            row_items.push(ei)
+            if ei < lo { lo = ei }
+            if ei > hi { hi = ei }
+        }
+        out.push(BrowserVRowItem {
+            row: .CardGridRow { items: move row_items, cols: n, card_w: w, card_h: h },
+            height: h + 8.0,
+            first_entry: .Some(lo),
+            last_entry: .Some(hi),
+        })
+        off = end
+    }
+}
+
+priv fn push_group_list_rows(
+    mut out: Vec<BrowserVRowItem>,
+    pane: PaneState,
+    title: str,
+    indices: Vec<u64>,
+) {
+    if indices.is_empty() { return }
+    out.push(BrowserVRowItem {
+        row: .GroupHeading { title: title.clone(), count: indices.len() },
+        height: VLIST_HEADING_H,
+    })
+    if !pane.collapsed_groups.contains(title) {
+        for n in 0u64..indices.len() {
+            let ei = indices[n]
+            out.push(BrowserVRowItem {
+                row: .ListEntry { entry_idx: ei, striped: n % 2u64 == 1u64 },
+                height: VLIST_ROW_H,
+                first_entry: .Some(ei),
+                last_entry: .Some(ei),
+            })
+        }
+    }
+}
+
+pub fn browser_build_virtual_rows(
+    s: AppState,
+    pane: PaneState,
+    entries: Vec<u64>,
+    width: f32,
+) -> Vec<BrowserVRowItem> {
+    let out: Vec<BrowserVRowItem> = []
+    if entries.is_empty() {
+        return out
+    }
+    let available = std.num.max(30.0, width - 18.0)
+
+    match pane.view_mode {
+        .List => {
+            for n in 0u64..entries.len() {
+                let ei = entries[n]
+                out.push(BrowserVRowItem {
+                    row: .ListEntry { entry_idx: ei, striped: n % 2u64 == 1u64 },
+                    height: VLIST_ROW_H,
+                    first_entry: .Some(ei),
+                    last_entry: .Some(ei),
+                })
+            }
+        }
+        .Grid => {
+            let folders: Vec<u64> = []
+            let files: Vec<u64> = []
+            for i in entries {
+                if cp.core.FsEntry.is_expandable_dir(pane.entries[i]) { folders.push(i) } else { files.push(i) }
+            }
+            if !folders.is_empty() && !files.is_empty() {
+                out.push(BrowserVRowItem {
+                    row: .GroupHeading { title: "Folders", count: folders.len() },
+                    height: VLIST_HEADING_H,
+                })
+            }
+            if !folders.is_empty() && (files.is_empty() || !pane.collapsed_groups.contains("Folders")) {
+                push_folder_grid_rows(mut out, folders, available)
+            }
+            let files_group_key = if pane.path == "/Applications" || pane.path == "/Applications/Utilities" { "Applications" } else { "Files" }
+            if !folders.is_empty() && !files.is_empty() {
+                out.push(BrowserVRowItem {
+                    row: .GroupHeading { title: files_group_key.clone(), count: files.len() },
+                    height: VLIST_HEADING_H,
+                })
+            }
+            if !files.is_empty() && (folders.is_empty() || !pane.collapsed_groups.contains(files_group_key)) {
+                push_card_grid_rows(mut out, files, available, s.settings.icon_scale)
+            }
+        }
+        .GroupByKind => {
+            let labels: Vec<str> = ["Folders", "Applications", "Videos", "Images", "PDFs", "Documents", "Installers", "Other"]
+            let groups: Vec<Vec<u64>> = [[], [], [], [], [], [], [], []]
+            for i in entries { groups[browser_kind(pane.entries[i])].push(i) }
+            if !groups[0u64].is_empty() {
+                out.push(BrowserVRowItem {
+                    row: .GroupHeading { title: "Folders", count: groups[0u64].len() },
+                    height: VLIST_HEADING_H,
+                })
+                if !pane.collapsed_groups.contains("Folders") {
+                    push_folder_grid_rows(mut out, groups[0u64].clone(), available)
+                }
+            }
+            out.push(BrowserVRowItem { row: .ByKindTitle, height: 24.0 })
+            let active_labels: Vec<str> = []
+            let active_counts: Vec<u64> = []
+            for g in 1u64..labels.len() {
+                if !groups[g].is_empty() {
+                    active_labels.push(labels[g].clone())
+                    active_counts.push(groups[g].len())
+                }
+            }
+            if !active_labels.is_empty() {
+                out.push(BrowserVRowItem {
+                    row: .KindSummary { labels: move active_labels, counts: move active_counts },
+                    height: 32.0,
+                })
+                out.push(BrowserVRowItem { row: .ListHeader, height: 26.0 })
+            }
+            for g in 1u64..labels.len() {
+                push_group_list_rows(mut out, pane, labels[g], groups[g].clone())
+            }
+        }
+        .GroupByDate => {
+            let names: Vec<str> = ["Today", "Yesterday", "Earlier This Week", "Older"]
+            let groups: Vec<Vec<u64>> = [[], [], [], []]
+            for i in entries { groups[browser_date_group(s.now_ns, pane.entries[i].modified_ns)].push(i) }
+            for g in 0u64..names.len() {
+                push_group_list_rows(mut out, pane, names[g], groups[g].clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn browser_compute_list_window(
+    rows: Vec<BrowserVRowItem>,
+    scroll_y: f32,
+    viewport_h: f32,
+    overscan_px: f32,
+) -> (ui.ListAt, f32) {
+    let n = rows.len()
+    if n == 0u64 {
+        return (ui.ListAt.none(), 0.0)
+    }
+    let total_h: f32 = 0.0
+    for i in 0u64..n {
+        total_h += rows[i].height
+    }
+    let vh = std.num.max(60.0, viewport_h)
+    let max_scroll = std.num.max(0.0, total_h - vh)
+    let sy = std.num.clamp(if std.f32.is_finite(scroll_y) { scroll_y } else { 0.0 }, 0.0, max_scroll)
+
+    let first_y = std.num.max(0.0, sy - overscan_px)
+    let end_y = sy + vh + overscan_px
+
+    let first: u64 = 0u64
+    let anchor: u64 = 0u64
+    let anchor_top: f32 = 0.0
+    let end: u64 = n
+    let found_first = false
+    let found_anchor = false
+    let y: f32 = 0.0
+    for i in 0u64..n {
+        let rh = rows[i].height
+        let next_y = y + rh
+        if !found_first && next_y > first_y {
+            first = i
+            found_first = true
+        }
+        if !found_anchor && next_y > sy {
+            anchor = i
+            anchor_top = y - sy
+            found_anchor = true
+        }
+        if y >= end_y {
+            end = i
+            break
+        }
+        y = next_y
+    }
+    if !found_first { first = n - 1u64 }
+    if !found_anchor {
+        anchor = n - 1u64
+        anchor_top = 0.0
+    }
+    if end <= first { end = std.num.min(n, first + 1u64) }
+    if anchor < first { anchor = first }
+    if anchor >= end { anchor = end - 1u64 }
+
+    let at = ui.ListAt {
+        first,
+        end,
+        anchor,
+        top: anchor_top,
+        sticky: .None,
+        count: n,
+    }
+    (at, max_scroll)
+}
+
+/// Computes the exact visible entry indices (including overscan) for a pane without mutating state.
+/// Unlike a `[min..max)` range, exact indices stay small even when Grid mode separates folders from files.
+pub fn browser_pane_visible_indices(s: AppState, idx: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if idx >= s.panes.len() {
+        return out
+    }
+    let pane = s.panes[idx]
+    let total = pane.entries.len()
+    if total == 0u64 {
+        return out
+    }
+    let (pane_w, pane_h) = browser_pane_viewport(s, idx)
+    let query = cp.core.ascii_lower(pane.filter_text.trim())
+    if pane.view_mode == .List {
+        let matched: Vec<u64> = []
+        for i in 0u64..total {
+            if browser_matches(pane.entries[i], query) && pages_downloads_entry_matches(s, pane, pane.entries[i]) {
+                matched.push(i)
+            }
+        }
+        let n = matched.len()
+        if n == 0u64 {
+            return out
+        }
+        let (first, end, _, _, _) = browser_list_fixed_window(n, pane.scroll_y, pane_h, VLIST_OVERSCAN_PX)
+        for ri in first..end {
+            out.push(matched[ri])
+        }
+        return out
+    }
+    let entries: Vec<u64> = []
+    for i in 0u64..total {
+        if browser_matches(pane.entries[i], query) && pages_downloads_entry_matches(s, pane, pane.entries[i]) {
+            entries.push(i)
+        }
+    }
+    if entries.is_empty() {
+        return out
+    }
+    let rows = browser_build_virtual_rows(s, pane, entries, pane_w)
+    let (at, _) = browser_compute_list_window(rows, pane.scroll_y, pane_h, VLIST_OVERSCAN_PX)
+    let r_end = std.num.min(at.end, rows.len())
+    for ri in at.first..r_end {
+        match rows[ri].row {
+            .ListEntry { entry_idx, .. } => {
+                if entry_idx < total { out.push(entry_idx) }
+            }
+            .FolderGridRow { items, .. } => {
+                for ei in items {
+                    if ei < total { out.push(ei) }
+                }
+            }
+            .CardGridRow { items, .. } => {
+                for ei in items {
+                    if ei < total { out.push(ei) }
+                }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// Computes `(first, end, anchor, anchor_top, max_scroll)` in O(1) for uniform-height `.List` mode.
+priv fn browser_list_fixed_window(
+    n: u64,
+    scroll_y: f32,
+    viewport_h: f32,
+    overscan_px: f32,
+) -> (u64, u64, u64, f32, f32) {
+    if n == 0u64 {
+        return (0u64, 0u64, 0u64, 0.0, 0.0)
+    }
+    let total_h = n.to_f32() * VLIST_ROW_H
+    let vh = std.num.max(60.0, viewport_h)
+    let max_scroll = std.num.max(0.0, total_h - vh)
+    let sy = std.num.clamp(if std.f32.is_finite(scroll_y) { scroll_y } else { 0.0 }, 0.0, max_scroll)
+    let first_y = std.num.max(0.0, sy - overscan_px)
+    let end_y = sy + vh + overscan_px
+    let first = std.num.min(n - 1u64, (first_y / VLIST_ROW_H).to_u64())
+    let anchor = std.num.min(n - 1u64, (sy / VLIST_ROW_H).to_u64())
+    let anchor_top = anchor.to_f32() * VLIST_ROW_H - sy
+    let end_raw = (end_y / VLIST_ROW_H).to_u64() + 1u64
+    let end = std.num.clamp(end_raw, first + 1u64, n)
+    if anchor < first { anchor = first }
+    if anchor >= end { anchor = end - 1u64 }
+    (first, end, anchor, anchor_top, max_scroll)
+}
+
+/// Computes total scrollable content height for a pane without allocating virtual rows.
+pub fn browser_pane_total_height(s: AppState, idx: u64, pane_w: f32) -> f32 {
+    if idx >= s.panes.len() {
+        return 0.0
+    }
+    let pane = s.panes[idx]
+    let total = pane.entries.len()
+    if total == 0u64 {
+        return 0.0
+    }
+    let query = cp.core.ascii_lower(pane.filter_text.trim())
+    let available = std.num.max(30.0, pane_w - 18.0)
+
+    match pane.view_mode {
+        .List => {
+            let count: u64 = 0u64
+            for i in 0u64..total {
+                if browser_matches(pane.entries[i], query) && pages_downloads_entry_matches(s, pane, pane.entries[i]) {
+                    count += 1u64
+                }
+            }
+            count.to_f32() * VLIST_ROW_H
+        }
+        .Grid => {
+            let folders: u64 = 0u64
+            let files: u64 = 0u64
+            for i in 0u64..total {
+                if browser_matches(pane.entries[i], query) && pages_downloads_entry_matches(s, pane, pane.entries[i]) {
+                    if cp.core.FsEntry.is_expandable_dir(pane.entries[i]) {
+                        folders += 1u64
+                    } else {
+                        files += 1u64
+                    }
+                }
+            }
+            if folders == 0u64 && files == 0u64 {
+                return 0.0
+            }
+            let total_h: f32 = 0.0
+            if folders > 0u64 && files > 0u64 {
+                total_h += VLIST_HEADING_H
+            }
+            if folders > 0u64 && (files == 0u64 || !pane.collapsed_groups.contains("Folders")) {
+                let fn_cols = std.num.max(1u64, ((available + 8.0) / 238.0).to_u64())
+                let f_rows = (folders + fn_cols - 1u64) / fn_cols
+                total_h += f_rows.to_f32() * VLIST_FOLDER_ROW_H
+            }
+            let files_group_key = if pane.path == "/Applications" || pane.path == "/Applications/Utilities" { "Applications" } else { "Files" }
+            if folders > 0u64 && files > 0u64 {
+                total_h += VLIST_HEADING_H
+            }
+            if files > 0u64 && (folders == 0u64 || !pane.collapsed_groups.contains(files_group_key)) {
+                let h = cp.core.IconScale.card_h(s.settings.icon_scale)
+                let preferred = cp.core.IconScale.card_w(s.settings.icon_scale)
+                let n = std.num.max(1u64, ((available + 8.0) / (preferred + 8.0)).to_u64())
+                let c_rows = (files + n - 1u64) / n
+                total_h += c_rows.to_f32() * (h + 8.0)
+            }
+            total_h
+        }
+        .GroupByKind => {
+            let c0: u64 = 0u64
+            let c1: u64 = 0u64
+            let c2: u64 = 0u64
+            let c3: u64 = 0u64
+            let c4: u64 = 0u64
+            let c5: u64 = 0u64
+            let c6: u64 = 0u64
+            let c7: u64 = 0u64
+            for i in 0u64..total {
+                if browser_matches(pane.entries[i], query) && pages_downloads_entry_matches(s, pane, pane.entries[i]) {
+                    match browser_kind(pane.entries[i]) {
+                        0u64 => { c0 += 1u64 }
+                        1u64 => { c1 += 1u64 }
+                        2u64 => { c2 += 1u64 }
+                        3u64 => { c3 += 1u64 }
+                        4u64 => { c4 += 1u64 }
+                        5u64 => { c5 += 1u64 }
+                        6u64 => { c6 += 1u64 }
+                        _ => { c7 += 1u64 }
+                    }
+                }
+            }
+            let any_file = c1 + c2 + c3 + c4 + c5 + c6 + c7
+            if c0 == 0u64 && any_file == 0u64 {
+                return 0.0
+            }
+            let total_h: f32 = 24.0 // ByKindTitle
+            if c0 > 0u64 {
+                total_h += VLIST_HEADING_H
+                if !pane.collapsed_groups.contains("Folders") {
+                    let fn_cols = std.num.max(1u64, ((available + 8.0) / 238.0).to_u64())
+                    let f_rows = (c0 + fn_cols - 1u64) / fn_cols
+                    total_h += f_rows.to_f32() * VLIST_FOLDER_ROW_H
+                }
+            }
+            if any_file > 0u64 {
+                total_h += 32.0 + 26.0 // KindSummary + ListHeader
+            }
+            if c1 > 0u64 { total_h += VLIST_HEADING_H; if !pane.collapsed_groups.contains("Applications") { total_h += c1.to_f32() * VLIST_ROW_H } }
+            if c2 > 0u64 { total_h += VLIST_HEADING_H; if !pane.collapsed_groups.contains("Videos") { total_h += c2.to_f32() * VLIST_ROW_H } }
+            if c3 > 0u64 { total_h += VLIST_HEADING_H; if !pane.collapsed_groups.contains("Images") { total_h += c3.to_f32() * VLIST_ROW_H } }
+            if c4 > 0u64 { total_h += VLIST_HEADING_H; if !pane.collapsed_groups.contains("PDFs") { total_h += c4.to_f32() * VLIST_ROW_H } }
+            if c5 > 0u64 { total_h += VLIST_HEADING_H; if !pane.collapsed_groups.contains("Documents") { total_h += c5.to_f32() * VLIST_ROW_H } }
+            if c6 > 0u64 { total_h += VLIST_HEADING_H; if !pane.collapsed_groups.contains("Installers") { total_h += c6.to_f32() * VLIST_ROW_H } }
+            if c7 > 0u64 { total_h += VLIST_HEADING_H; if !pane.collapsed_groups.contains("Other") { total_h += c7.to_f32() * VLIST_ROW_H } }
+            total_h
+        }
+        .GroupByDate => {
+            let d0: u64 = 0u64
+            let d1: u64 = 0u64
+            let d2: u64 = 0u64
+            let d3: u64 = 0u64
+            for i in 0u64..total {
+                if browser_matches(pane.entries[i], query) && pages_downloads_entry_matches(s, pane, pane.entries[i]) {
+                    match browser_date_group(s.now_ns, pane.entries[i].modified_ns) {
+                        0u64 => { d0 += 1u64 }
+                        1u64 => { d1 += 1u64 }
+                        2u64 => { d2 += 1u64 }
+                        _ => { d3 += 1u64 }
+                    }
+                }
+            }
+            let total_h: f32 = 0.0
+            if d0 > 0u64 { total_h += VLIST_HEADING_H; if !pane.collapsed_groups.contains("Today") { total_h += d0.to_f32() * VLIST_ROW_H } }
+            if d1 > 0u64 { total_h += VLIST_HEADING_H; if !pane.collapsed_groups.contains("Yesterday") { total_h += d1.to_f32() * VLIST_ROW_H } }
+            if d2 > 0u64 { total_h += VLIST_HEADING_H; if !pane.collapsed_groups.contains("Earlier This Week") { total_h += d2.to_f32() * VLIST_ROW_H } }
+            if d3 > 0u64 { total_h += VLIST_HEADING_H; if !pane.collapsed_groups.contains("Older") { total_h += d3.to_f32() * VLIST_ROW_H } }
+            total_h
+        }
+    }
+}
+
+/// Computes the bounding visible entry index range `[start..end)` for tests and callers.
+pub fn browser_pane_visible_range(s: AppState, idx: u64) -> (u64, u64) {
+    let vis = browser_pane_visible_indices(s, idx)
+    if vis.is_empty() {
+        return (0u64, 0u64)
+    }
+    let min_e = vis[0u64]
+    let max_e = vis[0u64]
+    for ei in vis {
+        if ei < min_e { min_e = ei }
+        if ei > max_e { max_e = ei }
+    }
+    (min_e, max_e + 1u64)
+}
+
+pub fn browser_scroll_pane_by(mut s: AppState, idx: u64, dy: f32) {
+    if idx >= s.panes.len() || !std.f32.is_finite(dy) {
+        return
+    }
+    let (pane_w, pane_h) = browser_pane_viewport(s, idx)
+    let total_h = browser_pane_total_height(s, idx, pane_w)
+    let vh = std.num.max(60.0, pane_h)
+    let max_scroll = std.num.max(0.0, total_h - vh)
+    s.panes[idx].scroll_y = std.num.clamp(s.panes[idx].scroll_y + dy, 0.0, max_scroll)
+    s.cloud.tooltip_text = ""
+}
+
+/// Computes the virtual rows and visible window for pane `idx` using the exact layout width.
+pub fn browser_pane_virtual_window(
+    s: AppState,
+    idx: u64,
+    width_override: Option<f32>,
+) -> (Vec<BrowserVRowItem>, ui.ListAt, f32) {
+    if idx >= s.panes.len() {
+        return ([], ui.ListAt.none(), 0.0)
+    }
+    let pane = s.panes[idx]
+    let query = cp.core.ascii_lower(pane.filter_text.trim())
+    let entries: Vec<u64> = []
+    for i in 0u64..pane.entries.len() {
+        if browser_matches(pane.entries[i], query) && pages_downloads_entry_matches(s, pane, pane.entries[i]) {
+            entries.push(i)
+        }
+    }
+    if entries.is_empty() {
+        return ([], ui.ListAt.none(), 0.0)
+    }
+    let (pane_w, pane_h) = browser_pane_viewport(s, idx)
+    let w = width_override ?? pane_w
+    let rows = browser_build_virtual_rows(s, pane, entries, w)
+    let (at, max_scroll) = browser_compute_list_window(rows, pane.scroll_y, pane_h, VLIST_OVERSCAN_PX)
+    (rows, at, max_scroll)
+}
+
+/// Adjusts `pane.scroll_y` minimally so the row containing `path` is fully within the viewport.
+pub fn browser_ensure_path_visible(mut s: AppState, idx: u64, path: str) {
+    if idx >= s.panes.len() || path.is_empty() {
+        return
+    }
+    let pane = s.panes[idx]
+    let target_ei: Option<u64> = .None
+    for i in 0u64..pane.entries.len() {
+        if pane.entries[i].path == path {
+            target_ei = .Some(i)
+            break
+        }
+    }
+    let .Some(ei) = target_ei else { return }
+    let (pane_w, pane_h) = browser_pane_viewport(s, idx)
+    let query = cp.core.ascii_lower(pane.filter_text.trim())
+    let entries: Vec<u64> = []
+    for i in 0u64..pane.entries.len() {
+        if browser_matches(pane.entries[i], query) && pages_downloads_entry_matches(s, pane, pane.entries[i]) {
+            entries.push(i)
+        }
+    }
+    let rows = browser_build_virtual_rows(s, pane, entries, pane_w)
+    if rows.is_empty() { return }
+    let (_, max_scroll) = browser_compute_list_window(rows, pane.scroll_y, pane_h, VLIST_OVERSCAN_PX)
+    let y: f32 = 0.0
+    for ri in 0u64..rows.len() {
+        let rh = rows[ri].height
+        let hit = match rows[ri].row {
+            .ListEntry { entry_idx, .. } => entry_idx == ei
+            .FolderGridRow { items, .. } => items.contains(ei)
+            .CardGridRow { items, .. } => items.contains(ei)
+            _ => false
+        }
+        if hit {
+            let sy = std.num.clamp(s.panes[idx].scroll_y, 0.0, max_scroll)
+            let vh = std.num.max(60.0, pane_h)
+            let next_sy = if y < sy {
+                y
+            } else if y + rh > sy + vh {
+                y + rh - vh
+            } else {
+                sy
+            }
+            s.panes[idx].scroll_y = std.num.clamp(next_sy, 0.0, max_scroll)
+            return
+        }
+        y += rh
+    }
+}
+
+pub fn browser_draw_virtual_items(
+    s: AppState,
+    pane: PaneState,
+    idx: u64,
+    entries: Vec<u64>,
+    width: f32,
+    mut v: ui.View<AppMsg>,
+) {
+    let is_list = pane.view_mode == .List
+    let (_, viewport_h) = browser_pane_viewport(s, idx)
+    let layout = list_cols_layout(s, width, if is_list { LIST_COL_INSET } else { LIST_GROUP_INSET })
+    if is_list {
+        let dir_springs = list_cols_sample_dir_springs(s, pane, idx, entries, viewport_h, mut v)
+        let any_dir_animating = !s.list_cols.closing_dirs.is_empty()
+        if !any_dir_animating {
+            for ep in pane.expanded_dirs {
+                if dir_springs.lookup(ep) is .Some(p) {
+                    if p < 0.999 {
+                        any_dir_animating = true
+                        break
+                    }
+                }
+            }
+        }
+        let snap_st = v.style(ui.Style { snap_children: true, transition: .Snap })
+        let list_box = ui.Box { style: snap_st, h: ui.Sizing.fill(), pad: ui.Insets.xy(LIST_COL_INSET, 0.0), snap: true }
+        if !any_dir_animating {
+            let n = entries.len()
+            let (first, end, anchor, anchor_top, _) = browser_list_fixed_window(n, pane.scroll_y, viewport_h, VLIST_OVERSCAN_PX)
+            let at = if n == 0u64 {
+                ui.ListAt.none()
+            } else {
+                ui.ListAt { first, end, anchor, top: anchor_top, sticky: .None, count: n }
+            }
+            v.list("items", list_box, at) { mut v =>
+                for ri in first..end {
+                    let ei = entries[ri]
+                    browser_list_row_animated(s, pane, idx, pane.entries[ei], ri % 2u64 == 1u64, dir_springs, VLIST_ROW_H, layout, mut v)
+                }
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Wheel { dy, .. } => .Send(.ScrollPane { pane: idx, dy })
+                    .Down { button: .Right, .. } => .Take
+                    .Up { button: .Right } => .Send(.Import(.OpenFolderContextMenu { pane: idx, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }))
+                    _ => .Pass
+                }
+            }
+            return
+        }
+        let rows = list_cols_build_animated_list_rows(pane, entries, dir_springs)
+        let (at, _) = browser_compute_list_window(rows, pane.scroll_y, viewport_h, VLIST_OVERSCAN_PX)
+        let r_end = std.num.min(at.end, rows.len())
+        v.list("items", list_box, at) { mut v =>
+            for ri in at.first..r_end {
+                let item = rows[ri]
+                match item.row {
+                    .ListEntry { entry_idx, striped } => {
+                        browser_list_row_animated(s, pane, idx, pane.entries[entry_idx], striped, dir_springs, item.height, layout, mut v)
+                    }
+                    _ => ()
+                }
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Wheel { dy, .. } => .Send(.ScrollPane { pane: idx, dy })
+                .Down { button: .Right, .. } => .Take
+                .Up { button: .Right } => .Send(.Import(.OpenFolderContextMenu { pane: idx, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }))
+                _ => .Pass
+            }
+        }
+        return
+    }
+    let rows = browser_build_virtual_rows(s, pane, entries, width)
+    let (at, _) = browser_compute_list_window(rows, pane.scroll_y, viewport_h, VLIST_OVERSCAN_PX)
+
+    let list_box = ui.Box { h: ui.Sizing.fill(), pad: ui.Insets.xy(LIST_GROUP_INSET, 8.0) }
+
+    let r_end = std.num.min(at.end, rows.len())
+    v.list("items", list_box, at) { mut v =>
+        for ri in at.first..r_end {
+            let item = rows[ri]
+            match item.row {
+                .ListEntry { entry_idx, striped } => {
+                    browser_list_row(s, pane, idx, pane.entries[entry_idx], striped, layout, mut v)
+                }
+                .GroupHeading { title, count } => {
+                    v.col("gh_wrap_${ri}", ui.Box { h: ui.Sizing.fixed(item.height), justify: .Center, pad: ui.Insets { top: 3.0, bottom: 4.0, left: 0.0, right: 0.0, specified: true } }) { mut v =>
+                        browser_group_heading(mut v, s.theme, pane, idx, title, count)
+                    }
+                }
+                .FolderGridRow { items, cols } => {
+                    let tracks = Vec.filled(cols, ui.GridTrack.Fr { n: 1.0 })
+                    v.col("fg_wrap_${ri}", ui.Box { h: ui.Sizing.fixed(item.height), pad: ui.Insets { top: 0.0, bottom: 8.0, left: 0.0, right: 0.0, specified: true } }) { mut v =>
+                        v.grid("fg_row_${ri}", ui.Box { gap: 8.0 }, tracks.view_of()) { mut v =>
+                            for ei in items {
+                                browser_folder_row_card(s, pane, idx, ei, mut v)
+                            }
+                            for pad_i in items.len()..cols {
+                                v.rect("fg_pad_${pad_i}", ui.Box { h: ui.Sizing.fixed(54.0) })
+                            }
+                        }
+                    }
+                }
+                .CardGridRow { items, cols, card_w, card_h } => {
+                    let tracks = Vec.filled(cols, ui.GridTrack.Fr { n: 1.0 })
+                    v.col("cg_wrap_${ri}", ui.Box { h: ui.Sizing.fixed(item.height), pad: ui.Insets { top: 0.0, bottom: 8.0, left: 0.0, right: 0.0, specified: true } }) { mut v =>
+                        v.grid("cg_row_${ri}", ui.Box { gap: 8.0 }, tracks.view_of()) { mut v =>
+                            for ei in items {
+                                browser_card(s, pane, idx, ei, card_w, card_h, mut v)
+                            }
+                            for pad_i in items.len()..cols {
+                                v.rect("cg_pad_${pad_i}", ui.Box { h: ui.Sizing.fixed(card_h) })
+                            }
+                        }
+                    }
+                }
+                .ByKindTitle => {
+                    v.row("by_kind_row", ui.Box { h: ui.Sizing.fixed(item.height), align: .Center }) { mut v =>
+                        chrome_text(mut v, "by_kind", "By kind", ui.Sizing.fill(), s.theme.text, 14.0, ui.FACE_BOLD)
+                    }
+                }
+                .KindSummary { labels, counts } => {
+                    v.row("kind_summary", ui.Box { h: ui.Sizing.fixed(item.height), gap: 5.0, align: .Center }) { mut v =>
+                        for k in 0u64..labels.len() {
+                            let name = labels[k]
+                            chrome_chip(mut v, s.theme, name, "${name} · ${counts[k]}", pane.collapsed_groups.contains(name), .ToggleGroupCollapse { pane: idx, group: name.clone() })
+                        }
+                    }
+                }
+                .ListHeader => {
+                    v.col("kind_hdr_wrap", ui.Box { h: ui.Sizing.fixed(item.height), justify: .Center }) { mut v =>
+                        list_cols_draw_header(s, pane, idx, layout, 0.0, mut v)
+                        list_cols_draw_bottom_rule(s.theme, mut v)
+                    }
+                }
+            }
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Wheel { dy, .. } => .Send(.ScrollPane { pane: idx, dy })
+            .Down { button: .Right, .. } => .Take
+            .Up { button: .Right } => .Send(.Import(.OpenFolderContextMenu { pane: idx, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }))
+            _ => .Pass
+        }
+    }
+}

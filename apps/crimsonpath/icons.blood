@@ -1,0 +1,167 @@
+namespace crimsonpath
+
+/// Icons are SF Symbols, the same set Finder draws.
+@derive(Copy, Eq, Hash, Show)
+pub enum IconKind {
+    Folder
+    FolderFill
+    FolderOpen
+    FolderPlus
+    Bookmark
+    Star
+    Desktop
+    FileText
+    Download
+    Gauge
+    Package
+    Bot
+    HardDrive
+    Laptop
+    ChevronLeft
+    ChevronRight
+    ChevronDown
+    ChevronUp
+    Search
+    LayoutGrid
+    List
+    Layers
+    Columns2
+    Columns3
+    Grid2x2
+    Eye
+    Info
+    Copy
+    Scissors
+    Clipboard
+    Trash2
+    Undo2
+    RefreshCw
+    Plus
+    X
+    Check
+    ExternalLink
+    ArrowUpDown
+    Pin
+    Inbox
+    Sun
+    Moon
+    Settings
+    MoreHorizontal
+    Tag
+    Bold
+    Italic
+    Heading
+    ListOrdered
+    Quote
+    Code
+    Link2
+    CheckSquare
+    GitBranch
+    Terminal
+    Image
+    Film
+    Music
+    Archive
+    Sparkles
+    Cpu
+    Globe
+    Square
+    Play
+    Clock
+    Users
+    Cloud
+    Home
+    Radio
+    AppIcon
+    Calendar
+    SidebarLeft
+    Pencil
+    Outline
+}
+
+pub fn icon_symbol(kind: IconKind) -> str {
+    match kind {
+        .Folder => "folder"
+        .FolderFill => "folder.fill"
+        .FolderOpen => "folder"
+        .FolderPlus => "folder.badge.plus"
+        .Bookmark => "bookmark"
+        .Star => "star"
+        .Desktop => "menubar.dock.rectangle"
+        .FileText => "doc"
+        .Download => "arrow.down.circle"
+        .Gauge => "chart.pie"
+        .Package => "shippingbox"
+        .Bot => "brain"
+        .HardDrive => "internaldrive"
+        .Laptop => "laptopcomputer"
+        .ChevronLeft => "chevron.backward"
+        .ChevronRight => "chevron.forward"
+        .ChevronDown => "chevron.down"
+        .ChevronUp => "chevron.up"
+        .Search => "magnifyingglass"
+        .LayoutGrid => "square.grid.2x2"
+        .List => "list.bullet"
+        .Layers => "square.grid.3x1.below.line.grid.1x2"
+        .Columns2 => "rectangle.split.2x1"
+        .Columns3 => "rectangle.split.3x1"
+        .Grid2x2 => "rectangle.split.2x2"
+        .Eye => "eye"
+        .Info => "info.circle"
+        .Copy => "doc.on.doc"
+        .Scissors => "scissors"
+        .Clipboard => "clipboard"
+        .Trash2 => "trash"
+        .Undo2 => "arrow.uturn.backward"
+        .RefreshCw => "arrow.clockwise"
+        .Plus => "plus"
+        .X => "xmark"
+        .Check => "checkmark"
+        .ExternalLink => "arrow.up.forward.square"
+        .ArrowUpDown => "arrow.up.arrow.down"
+        .Pin => "pin"
+        .Inbox => "tray"
+        .Sun => "sun.max"
+        .Moon => "moon"
+        .Settings => "gearshape"
+        .MoreHorizontal => "ellipsis"
+        .Tag => "tag"
+        .Bold => "bold"
+        .Italic => "italic"
+        .Heading => "textformat.size"
+        .ListOrdered => "list.number"
+        .Quote => "quote.opening"
+        .Code => "chevron.left.forwardslash.chevron.right"
+        .Link2 => "link"
+        .CheckSquare => "checkmark.square"
+        .GitBranch => "arrow.triangle.branch"
+        .Terminal => "terminal"
+        .Image => "photo"
+        .Film => "film"
+        .Music => "music.note"
+        .Archive => "archivebox"
+        .Sparkles => "sparkles"
+        .Cpu => "cpu"
+        .Globe => "globe"
+        .Square => "square"
+        .Play => "play"
+        .Clock => "clock"
+        .Users => "person.2"
+        .Cloud => "icloud"
+        .Home => "house"
+        .Radio => "dot.radiowaves.left.and.right"
+        .AppIcon => "app"
+        .Calendar => "calendar"
+        .SidebarLeft => "sidebar.left"
+        .Pencil => "pencil"
+        .Outline => "list.bullet.indent"
+    }
+}
+
+pub fn icon_view<Msg>(mut v: ui.View<Msg>, key: str, kind: IconKind, size: f32, color: ui.Color) {
+    v.system_symbol(key, icon_symbol(kind), size, size * 0.86, ui.FACE_REGULAR, ui.IconTint.Color { color })
+}
+
+pub fn icon_view_weighted<Msg>(mut v: ui.View<Msg>, key: str, kind: IconKind, box_pt: f32, pt_size: f32, weight: u8, color: ui.Color) {
+    v.system_symbol(key, icon_symbol(kind), box_pt, pt_size, weight, ui.IconTint.Color { color })
+}

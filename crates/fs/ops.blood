@@ -1,0 +1,470 @@
+namespace cp.fs
+
+priv fn validate_entry_name(raw: str) -> str fails { FsError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail FsError { message: "Name cannot be empty" }
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("/") {
+        fail FsError { message: "Invalid entry name: ${trimmed}" }
+    }
+    trimmed
+}
+
+priv fn ensure_existing_dir(dir: str) needs { std.sys.Fs } fails { FsError } {
+    let st = try {
+        std.sys.Fs.stat(dir)?
+    } catch {
+        e => fail io_err("stat directory", dir, e)
+    }
+    if st.kind == .Symlink {
+        let target_st = try {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?
+        } catch {
+            e => fail io_err("resolve directory", dir, e)
+        }
+        if target_st.kind != .Dir {
+            fail FsError { message: "Destination is not a directory: ${dir}" }
+        }
+        return
+    }
+    if st.kind != .Dir {
+        fail FsError { message: "Destination is not a directory: ${dir}" }
+    }
+}
+
+priv fn copy_tree_recursive(src: str, dst: str) needs { std.sys.Fs } fails { FsError } {
+    let st = try {
+        std.sys.Fs.stat(src)?
+    } catch {
+        e => fail io_err("stat source", src, e)
+    }
+
+    match st.kind {
+        .File => {
+            let _ = try {
+                std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions {})?
+            } catch {
+                e => fail io_err("copy file", src, e)
+            }
+        }
+        .Symlink => {
+            let target = try {
+                std.sys.Fs.read_link(src)?
+            } catch {
+                e => fail io_err("read symlink", src, e)
+            }
+            try {
+                std.sys.Fs.symlink(target, dst)?
+            } catch {
+                e => fail io_err("create symlink", dst, e)
+            }
+        }
+        .Dir => {
+            try {
+                std.sys.Fs.create_dir_mode(dst, 493u32)?
+            } catch {
+                e => fail io_err("create directory", dst, e)
+            }
+            let items = try {
+                std.sys.Fs.list(src)?
+            } catch {
+                e => fail io_err("list directory", src, e)
+            }
+            for i in 0u64..items.len() {
+                let child_src = cp.core.join_path(src, items[i].name)
+                let child_dst = cp.core.join_path(dst, items[i].name)
+                copy_tree_recursive(child_src, child_dst)?
+            }
+        }
+        .Other => {
+            fail FsError { message: "Unsupported file type for copy: ${src}" }
+        }
+    }
+}
+
+priv fn io_err_kind(action: str, path: str, e: std.sys.IoError) -> FsError {
+    let detail = match e.kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .NotEmpty => "directory not empty"
+        .Invalid => "invalid path"
+        .Other { code } => "error ${code}"
+        _ => "I/O error"
+    }
+    FsError { message: "${action} failed for ${path} (${detail})" }
+}
+
+priv fn move_via_copy_and_remove(src: str, dst: str) needs { std.sys.Fs } fails { FsError } {
+    if lstat_exists(dst) {
+        fail FsError { message: "Destination already exists: ${dst}" }
+    }
+    let copy_res = try { copy_tree_recursive(src, dst)? }
+    if copy_res is .Err(e) {
+        if lstat_exists(dst) {
+            let _ = try std.sys.Fs.remove_tree(dst)
+        }
+        fail e
+    }
+    try {
+        std.sys.Fs.remove_tree(src)?
+    } catch {
+        e => fail io_err_kind("remove source after cross-volume copy", src, e)
+    }
+}
+
+priv fn move_path_checked(src: str, dst: str) needs { std.sys.Fs } fails { FsError } {
+    if !lstat_exists(src) {
+        fail FsError { message: "Source not found: ${src}" }
+    }
+    if lstat_exists(dst) {
+        fail FsError { message: "Destination already exists: ${dst}" }
+    }
+    let rename_res = try std.sys.Fs.rename(src, dst)
+    match rename_res {
+        .Ok(_) => return
+        .Err(e) => {
+            if e.kind is .Other { code } && code == std.os.EXDEV {
+                move_via_copy_and_remove(src, dst)?
+                return
+            }
+            fail io_err_kind("move", dst, e)
+        }
+    }
+}
+
+pub fn create_folder(parent: str, name: str, now_ns: i64) -> (str, cp.core.UndoRecord) needs { std.sys.Fs } fails { FsError } {
+    let clean = validate_entry_name(name)?
+    ensure_existing_dir(parent)?
+    let target = cp.core.join_path(parent, clean)
+    if path_exists(target) {
+        fail FsError { message: "Folder already exists: ${target}" }
+    }
+    try {
+        std.sys.Fs.create_dir_mode(target, 493u32)?
+    } catch {
+        e => fail io_err("create folder", target, e)
+    }
+    let rec = cp.core.UndoRecord {
+        id: make_op_id(now_ns),
+        label: "Create folder \"${clean}\"",
+        ops: [.CreateDir { dir: target.clone() }],
+        created_ns: now_ns,
+    }
+    (target, rec)
+}
+
+pub fn rename_entry(path: str, new_name: str, now_ns: i64) -> (str, cp.core.UndoRecord) needs { std.sys.Fs } fails { FsError } {
+    let clean = validate_entry_name(new_name)?
+    if !path_exists(path) {
+        fail FsError { message: "Entry not found: ${path}" }
+    }
+    let parent = cp.core.path_parent(path)
+    let dst = cp.core.join_path(parent, clean)
+    if dst == path {
+        let noop = cp.core.UndoRecord {
+            id: make_op_id(now_ns),
+            label: "Rename to \"${clean}\"",
+            ops: [],
+            created_ns: now_ns,
+        }
+        return (dst, noop)
+    }
+    if path_exists(dst) {
+        fail FsError { message: "Target already exists: ${dst}" }
+    }
+    try {
+        std.sys.Fs.rename(path, dst)?
+    } catch {
+        e => fail io_err("rename", path, e)
+    }
+    let rec = cp.core.UndoRecord {
+        id: make_op_id(now_ns),
+        label: "Rename \"${cp.core.path_basename(path)}\" to \"${clean}\"",
+        ops: [.Rename { from: path.clone(), to: dst.clone() }],
+        created_ns: now_ns,
+    }
+    (dst, rec)
+}
+
+pub fn copy_entries(srcs: Vec<str>, dest_dir: str, now_ns: i64) -> cp.core.UndoRecord needs { std.sys.Fs } fails { FsError } {
+    ensure_existing_dir(dest_dir)?
+    let ops: Vec<cp.core.UndoFileOp> = []
+
+    for i in 0u64..srcs.len() {
+        let src = srcs[i]
+        if !path_exists(src) {
+            fail FsError { message: "Source not found: ${src}" }
+        }
+        let st = try {
+            std.sys.Fs.stat(src)?
+        } catch {
+            e => fail io_err("stat source", src, e)
+        }
+        if st.kind == .Dir && is_same_or_child_path(src, dest_dir) {
+            fail FsError { message: "Cannot copy folder into itself: ${src}" }
+        }
+        let base = cp.core.path_basename(src)
+        let dst = unique_copy_path(dest_dir, base)
+        copy_tree_recursive(src, dst)?
+        ops.push(.CopyItem { src: src.clone(), created: dst })
+    }
+
+    let label = if ops.len() == 1u64 {
+        "Copy 1 item"
+    } else {
+        "Copy ${ops.len()} items"
+    }
+    cp.core.UndoRecord {
+        id: make_op_id(now_ns),
+        label,
+        ops,
+        created_ns: now_ns,
+    }
+}
+
+pub fn move_entries(srcs: Vec<str>, dest_dir: str, now_ns: i64) -> cp.core.UndoRecord needs { std.sys.Fs } fails { FsError } {
+    ensure_existing_dir(dest_dir)?
+    let clean_dest = strip_trailing_slashes(dest_dir)
+    let ops: Vec<cp.core.UndoFileOp> = []
+
+    for i in 0u64..srcs.len() {
+        let src = srcs[i]
+        if !path_exists(src) {
+            fail FsError { message: "Source not found: ${src}" }
+        }
+        let st = try {
+            std.sys.Fs.stat(src)?
+        } catch {
+            e => fail io_err("stat source", src, e)
+        }
+        if st.kind == .Dir && is_same_or_child_path(src, clean_dest) {
+            fail FsError { message: "Cannot move folder into itself: ${src}" }
+        }
+        if strip_trailing_slashes(cp.core.path_parent(src)) == clean_dest {
+            continue
+        }
+        let base = cp.core.path_basename(src)
+        let dst = unique_dest_path(clean_dest, base)
+        move_path_checked(src, dst)?
+        ops.push(.Move { from: src.clone(), to: dst })
+    }
+
+    let label = if ops.len() == 1u64 {
+        "Move 1 item"
+    } else {
+        "Move ${ops.len()} items"
+    }
+    cp.core.UndoRecord {
+        id: make_op_id(now_ns),
+        label,
+        ops,
+        created_ns: now_ns,
+    }
+}
+
+pub fn make_trash_undo_record(pairs: Vec<(str, str)>, now_ns: i64) -> cp.core.UndoRecord {
+    let ops: Vec<cp.core.UndoFileOp> = Vec.with_capacity(pairs.len())
+    for i in 0u64..pairs.len() {
+        let (orig, trashed) = pairs[i]
+        ops.push(.Trash {
+            original: orig.clone(),
+            trashed: trashed.clone(),
+        })
+    }
+    let label = if pairs.len() == 1u64 {
+        let (orig, _) = pairs[0]
+        "Move \"${cp.core.path_basename(orig)}\" to Trash"
+    } else {
+        "Move ${pairs.len()} items to Trash"
+    }
+    cp.core.UndoRecord {
+        id: make_op_id(now_ns),
+        label,
+        ops,
+        created_ns: now_ns,
+    }
+}
+
+pub fn trash_entries_local(srcs: Vec<str>, trash_dir: str, now_ns: i64) -> cp.core.UndoRecord needs { std.sys.Fs } fails { FsError } {
+    try {
+        std.sys.Fs.make_dir_all(trash_dir)?
+    } catch {
+        e => fail io_err("create trash directory", trash_dir, e)
+    }
+    let pairs: Vec<(str, str)> = Vec.with_capacity(srcs.len())
+    for i in 0u64..srcs.len() {
+        let src = srcs[i]
+        if !path_exists(src) {
+            fail FsError { message: "Entry not found: ${src}" }
+        }
+        let base = cp.core.path_basename(src)
+        let trashed = unique_dest_path(trash_dir, base)
+        move_path_checked(src, trashed)?
+        pairs.push((src.clone(), trashed))
+    }
+    make_trash_undo_record(pairs, now_ns)
+}
+
+priv fn lstat_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(path)).is_ok()
+}
+
+priv fn undo_sim_exists(path: str, vacated: Set<str>, occupied: Set<str>) -> bool needs { std.sys.Fs } {
+    if occupied.contains(path) { return true }
+    if vacated.contains(path) { return false }
+    lstat_exists(path)
+}
+
+priv fn preflight_undo_record(rec: cp.core.UndoRecord) needs { std.sys.Fs } fails { FsError } {
+    let vacated = Set.new<str>()
+    let occupied = Set.new<str>()
+    let idx = rec.ops.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        match rec.ops[idx] {
+            .Move { from, to } => {
+                if !undo_sim_exists(to, vacated, occupied) {
+                    fail FsError { message: "Cannot undo move; missing ${to}" }
+                }
+                if undo_sim_exists(from, vacated, occupied) {
+                    fail FsError { message: "Cannot undo move; destination already exists: ${from}" }
+                }
+                let parent = cp.core.path_parent(from)
+                ensure_existing_dir(parent)?
+                vacated.insert(to.clone())
+                let _ = occupied.remove(to)
+                occupied.insert(from.clone())
+                let _ = vacated.remove(from)
+            }
+            .Rename { from, to } => {
+                if !undo_sim_exists(to, vacated, occupied) {
+                    fail FsError { message: "Cannot undo rename; missing ${to}" }
+                }
+                if undo_sim_exists(from, vacated, occupied) {
+                    fail FsError { message: "Cannot undo rename; destination already exists: ${from}" }
+                }
+                let parent = cp.core.path_parent(from)
+                ensure_existing_dir(parent)?
+                vacated.insert(to.clone())
+                let _ = occupied.remove(to)
+                occupied.insert(from.clone())
+                let _ = vacated.remove(from)
+            }
+            .Trash { original, trashed } => {
+                if !undo_sim_exists(trashed, vacated, occupied) {
+                    fail FsError { message: "Cannot restore from trash; missing ${trashed}" }
+                }
+                if undo_sim_exists(original, vacated, occupied) {
+                    fail FsError { message: "Cannot restore from trash; destination already exists: ${original}" }
+                }
+                let parent = cp.core.path_parent(original)
+                ensure_existing_dir(parent)?
+                vacated.insert(trashed.clone())
+                let _ = occupied.remove(trashed)
+                occupied.insert(original.clone())
+                let _ = vacated.remove(original)
+            }
+            .CopyCreated { created } | .CopyItem { created, .. } => {
+                if !undo_sim_exists(created, vacated, occupied) {
+                    fail FsError { message: "Cannot undo copy; missing ${created}" }
+                }
+                vacated.insert(created.clone())
+                let _ = occupied.remove(created)
+            }
+            .CreateAlias { alias_path, .. } => {
+                if !undo_sim_exists(alias_path, vacated, occupied) {
+                    fail FsError { message: "Cannot undo alias; missing ${alias_path}" }
+                }
+                vacated.insert(alias_path.clone())
+                let _ = occupied.remove(alias_path)
+            }
+            .CreateDir { dir } => {
+                if !undo_sim_exists(dir, vacated, occupied) {
+                    fail FsError { message: "Cannot undo create dir; missing ${dir}" }
+                }
+                let kids = try {
+                    std.sys.Fs.list(dir)?
+                } catch {
+                    e => fail io_err_kind("inspect created folder", dir, e)
+                }
+                for k in kids {
+                    let child = cp.core.join_path(dir, k.name)
+                    if undo_sim_exists(child, vacated, occupied) {
+                        fail FsError { message: "Cannot undo create dir; folder is not empty: ${dir}" }
+                    }
+                }
+                vacated.insert(dir.clone())
+                let _ = occupied.remove(dir)
+            }
+            .WriteText { .. } | .SetTags { .. } => ()
+        }
+    }
+}
+
+pub fn undo_record(rec: cp.core.UndoRecord) -> str needs { std.sys.Fs } fails { FsError } {
+    preflight_undo_record(rec)?
+    let idx = rec.ops.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        match rec.ops[idx] {
+            .Move { from, to } => {
+                let parent = cp.core.path_parent(from)
+                ensure_existing_dir(parent)?
+                move_path_checked(to, from)?
+            }
+            .Rename { from, to } => {
+                let parent = cp.core.path_parent(from)
+                ensure_existing_dir(parent)?
+                try {
+                    std.sys.Fs.rename(to, from)?
+                } catch {
+                    e => fail io_err_kind("undo rename", to, e)
+                }
+            }
+            .Trash { original, trashed } => {
+                let parent = cp.core.path_parent(original)
+                ensure_existing_dir(parent)?
+                move_path_checked(trashed, original)?
+            }
+            .CopyCreated { created } | .CopyItem { created, .. } => {
+                try {
+                    std.sys.Fs.remove_tree(created)?
+                } catch {
+                    e => fail io_err_kind("undo copy", created, e)
+                }
+            }
+            .CreateAlias { alias_path, .. } => {
+                try {
+                    std.sys.Fs.remove(alias_path)?
+                } catch {
+                    e => fail io_err_kind("undo alias", alias_path, e)
+                }
+            }
+            .CreateDir { dir } => {
+                try {
+                    std.sys.Fs.remove(dir)?
+                } catch {
+                    e => fail io_err_kind("undo create dir", dir, e)
+                }
+            }
+            .WriteText { path, prev_bytes } => {
+                try {
+                    std.sys.Fs.write(path, prev_bytes.clone())?
+                } catch {
+                    e => fail io_err_kind("undo write text", path, e)
+                }
+            }
+            .SetTags { .. } => ()
+        }
+    }
+
+    if rec.label.is_empty() {
+        "Undid last action"
+    } else {
+        "Undid: ${rec.label}"
+    }
+}

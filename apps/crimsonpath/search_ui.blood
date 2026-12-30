@@ -1,0 +1,1684 @@
+namespace crimsonpath
+
+pub const SEARCH_WAKE_RESULTS: i32 = 1
+pub const SEARCH_WAKE_TAGS: i32 = 2
+pub const SEARCH_RESULT_CAP: u64 = 500u64
+
+pub fn finder_search_uri() -> str { "finder://search" }
+
+extern service CpSearch {
+    fn init() -> i32 = "cp_search_init"
+    fn poll_wake() -> i32 = "cp_search_poll_wake"
+    fn scope_indexed(path: [u8]) -> i32 = "cp_search_scope_indexed"
+    fn cancel(new_gen: u64) -> i32 = "cp_search_cancel"
+    fn start(
+        gen: u64,
+        query: [u8],
+        scope: [u8],
+        home: [u8],
+        is_everywhere: i32,
+        match_mode: i32,
+        kind_filter: i32,
+        date_filter: i32,
+        size_filter: i32,
+        show_hidden: i32,
+    ) -> i32 = "cp_search_start"
+    fn poll(
+        mut out_gen: u64,
+        mut out_gathering: i32,
+        mut out_truncated: i32,
+        mut out_buf: [u8],
+    ) -> i32 = "cp_search_poll"
+    fn tag_cancel(new_gen: u64) -> i32 = "cp_search_tag_cancel"
+    fn tag_start(
+        gen: u64,
+        tag: [u8],
+        home: [u8],
+        show_hidden: i32,
+    ) -> i32 = "cp_search_tag_start"
+    fn tag_poll(
+        mut out_gen: u64,
+        mut out_gathering: i32,
+        mut out_truncated: i32,
+        mut out_buf: [u8],
+    ) -> i32 = "cp_search_tag_poll"
+    fn is_screenshot(path: [u8]) -> i32 = "cp_search_is_screenshot"
+    fn video_duration(path: [u8]) -> u64 = "cp_search_video_duration"
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SearchMatchMode {
+    Name
+    Contents
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SearchKindFilter {
+    Any
+    Folder
+    Document
+    Pdf
+    Image
+    Video
+    Audio
+    Screenshot
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SearchDateFilter {
+    Any
+    Today
+    Last7Days
+    Last30Days
+    ThisYear
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SearchSizeFilter {
+    Any
+    Over10MB
+    Over100MB
+    Over1GB
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SearchScopeFilter {
+    ThisFolder
+    Everywhere
+}
+
+@derive(Eq, Show)
+pub struct SearchHitExtra {
+    pub duration_secs: u64 = 0u64
+    pub is_screenshot: bool = false
+    pub is_pdf: bool = false
+    pub modified_ns: i64 = 0i64
+    pub is_content_only: bool = false
+    pub is_app: bool = false
+    pub is_package: bool = false
+    pub tags: Vec<str> = []
+}
+
+pub struct SearchRuntime {
+    pub match_mode: SearchMatchMode = .Name
+    pub kind_filter: SearchKindFilter = .Any
+    pub date_filter: SearchDateFilter = .Any
+    pub size_filter: SearchSizeFilter = .Any
+    pub scope_filter: SearchScopeFilter = .Everywhere
+    pub open_menu: u8 = 0u8
+    pub gathering: bool = false
+    pub used_fallback: bool = false
+    pub truncated: bool = false
+    pub unindexed_location: bool = false
+    pub result_cap: u64 = SEARCH_RESULT_CAP
+    pub query_gen: u64 = 0u64
+    pub active_scope_dir: str = ""
+    pub origin_pane_idx: u64 = 0u64
+    pub origin_path: str = ""
+    pub origin_scroll_y: f32 = 0.0
+    pub origin_selected: Vec<str> = []
+    pub draft_query: str = ""
+    pub extras: Map<str, SearchHitExtra> = Map.new()
+    pub native_ready: bool = false
+    pub wake_fd: Option<i32> = .None
+    pub hovered_idx: Option<u64> = .None
+    pub pending_start: bool = false
+    pub pending_cancel_gen: u64 = 0u64
+    // macOS Spotlight tag-page runtime
+    pub tag_gen: u64 = 0u64
+    pub tag_name: str = ""
+    pub tag_pane_idx: u64 = 0u64
+    pub tag_gathering: bool = false
+    pub tag_truncated: bool = false
+    pub pending_tag_start: Option<(u64, str)> = .None
+    pub pending_tag_cancel_gen: u64 = 0u64
+    pub tag_cache_name: str = ""
+    pub tag_cache_entries: Vec<cp.core.FsEntry> = []
+    // Test fakes (empty in production)
+    pub fake_tag_results: Map<str, Vec<cp.core.FsEntry>> = Map.new()
+}
+
+pub enum SearchMsg {
+    SetMode(SearchMatchMode)
+    SetKind(SearchKindFilter)
+    SetDate(SearchDateFilter)
+    SetSize(SearchSizeFilter)
+    SetScope(SearchScopeFilter)
+    ToggleMenu(u8)
+    ClearFilters
+    ClearQuery
+    SetHovered(Option<u64>)
+    EscapePressed
+    SubmitToolbarSearch { query: str, mode: SearchMatchMode }
+    ExitSearch
+}
+
+// ---------- Filter & Mode Labels & Codes ----------
+
+pub fn search_mode_code(m: SearchMatchMode) -> i32 {
+    match m {
+        .Name => 0
+        .Contents => 1
+    }
+}
+
+pub fn search_mode_label(m: SearchMatchMode) -> str {
+    match m {
+        .Name => "Name"
+        .Contents => "Contents"
+    }
+}
+
+pub fn search_mode_from_name(raw: str) -> SearchMatchMode {
+    let low = cp.core.ascii_lower(raw.trim())
+    if low == "contents" || low == "content" || low == "contains" || low == "text" {
+        return .Contents
+    }
+    .Name
+}
+
+pub fn search_kind_code(k: SearchKindFilter) -> i32 {
+    match k {
+        .Any => 0
+        .Folder => 1
+        .Document => 2
+        .Pdf => 3
+        .Image => 4
+        .Video => 5
+        .Audio => 6
+        .Screenshot => 7
+    }
+}
+
+pub fn search_kind_label(k: SearchKindFilter) -> str {
+    match k {
+        .Any => "Any"
+        .Folder => "Folder"
+        .Document => "Document"
+        .Pdf => "PDF"
+        .Image => "Image"
+        .Video => "Video"
+        .Audio => "Audio"
+        .Screenshot => "Screenshot"
+    }
+}
+
+pub fn search_kind_from_name(raw: str) -> SearchKindFilter {
+    let low = cp.core.ascii_lower(raw.trim())
+    if low == "folder" || low == "folders" { return .Folder }
+    if low == "document" || low == "documents" || low == "doc" { return .Document }
+    if low == "pdf" || low == "pdfs" { return .Pdf }
+    if low == "image" || low == "images" { return .Image }
+    if low == "video" || low == "videos" { return .Video }
+    if low == "audio" { return .Audio }
+    if low == "screenshot" || low == "screenshots" { return .Screenshot }
+    .Any
+}
+
+pub fn search_date_code(d: SearchDateFilter) -> i32 {
+    match d {
+        .Any => 0
+        .Today => 1
+        .Last7Days => 2
+        .Last30Days => 3
+        .ThisYear => 4
+    }
+}
+
+pub fn search_date_label(d: SearchDateFilter) -> str {
+    match d {
+        .Any => "Any"
+        .Today => "Today"
+        .Last7Days => "7 Days"
+        .Last30Days => "30 Days"
+        .ThisYear => "This Year"
+    }
+}
+
+pub fn search_date_from_name(raw: str) -> SearchDateFilter {
+    let low = cp.core.ascii_lower(raw.trim())
+    if low == "today" { return .Today }
+    if low == "7d" || low == "7days" || low == "7_days" || low == "week" { return .Last7Days }
+    if low == "30d" || low == "30days" || low == "30_days" || low == "month" { return .Last30Days }
+    if low == "year" || low == "this_year" || low == "thisyear" { return .ThisYear }
+    .Any
+}
+
+pub fn search_size_code(sz: SearchSizeFilter) -> i32 {
+    match sz {
+        .Any => 0
+        .Over10MB => 1
+        .Over100MB => 2
+        .Over1GB => 3
+    }
+}
+
+pub fn search_size_label(sz: SearchSizeFilter) -> str {
+    match sz {
+        .Any => "Any"
+        .Over10MB => "> 10 MB"
+        .Over100MB => "> 100 MB"
+        .Over1GB => "> 1 GB"
+    }
+}
+
+pub fn search_size_from_name(raw: str) -> SearchSizeFilter {
+    let low = cp.core.ascii_lower(raw.trim())
+    if low == "10mb" || low == "over_10mb" || low == "10" { return .Over10MB }
+    if low == "100mb" || low == "over_100mb" || low == "100" { return .Over100MB }
+    if low == "1gb" || low == "over_1gb" || low == "1024" { return .Over1GB }
+    .Any
+}
+
+pub fn search_scope_label(sc: SearchScopeFilter) -> str {
+    match sc {
+        .ThisFolder => "This Folder"
+        .Everywhere => "This Mac"
+    }
+}
+
+pub fn search_scope_from_name(raw: str) -> SearchScopeFilter {
+    let low = cp.core.ascii_lower(raw.trim())
+    if low == "folder" || low == "this_folder" || low == "here" || low == "local" {
+        return .ThisFolder
+    }
+    .Everywhere
+}
+
+pub fn search_has_active_filters(rt: SearchRuntime) -> bool {
+    rt.kind_filter != .Any || rt.date_filter != .Any || rt.size_filter != .Any
+}
+
+pub fn search_should_run(query: str, rt: SearchRuntime) -> bool {
+    !query.trim().is_empty() || search_has_active_filters(rt)
+}
+
+pub fn search_date_cutoff_ns(filter: SearchDateFilter, now_ns: i64) -> i64 {
+    let day_ns: i64 = 86_400_000_000_000i64
+    match filter {
+        .Any => 0i64
+        .Today => if now_ns > day_ns { now_ns - day_ns } else { 0i64 }
+        .Last7Days => if now_ns > 7i64 * day_ns { now_ns - 7i64 * day_ns } else { 0i64 }
+        .Last30Days => if now_ns > 30i64 * day_ns { now_ns - 30i64 * day_ns } else { 0i64 }
+        .ThisYear => if now_ns > 365i64 * day_ns { now_ns - 365i64 * day_ns } else { 0i64 }
+    }
+}
+
+pub fn search_size_min_bytes(filter: SearchSizeFilter) -> u64 {
+    match filter {
+        .Any => 0u64
+        .Over10MB => 10u64 * 1024u64 * 1024u64
+        .Over100MB => 100u64 * 1024u64 * 1024u64
+        .Over1GB => 1024u64 * 1024u64 * 1024u64
+    }
+}
+
+pub fn search_matches_kind(
+    filter: SearchKindFilter,
+    kind: cp.core.SearchHitKind,
+    is_pdf: bool,
+    is_screenshot: bool,
+) -> bool {
+    match filter {
+        .Any => kind != .Bookmark
+        .Folder => kind == .Folder
+        .Document => kind == .Document
+        .Pdf => is_pdf
+        .Image => kind == .Image
+        .Video => kind == .Video
+        .Audio => kind == .Audio
+        .Screenshot => is_screenshot
+    }
+}
+
+pub fn search_format_duration(secs: u64) -> str {
+    if secs == 0u64 { return "" }
+    let h = secs / 3600u64
+    let rem = secs % 3600u64
+    let m = rem / 60u64
+    let sec = rem % 60u64
+    let ss = if sec < 10u64 { "0${sec}" } else { "${sec}" }
+    if h > 0u64 {
+        let mm = if m < 10u64 { "0${m}" } else { "${m}" }
+        "${h}:${mm}:${ss}"
+    } else {
+        "${m}:${ss}"
+    }
+}
+
+priv fn search_path_has_hidden_component(path: str) -> bool {
+    let parts = path.split("/")
+    for p in parts {
+        if p.len() > 1u64 && p.starts_with(".") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn search_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn search_resolve_scope_dir(s: AppState) -> str needs { std.sys.Fs } {
+    if s.search.scope_filter == .Everywhere {
+        // Whole-Mac Spotlight scope (This Mac) — never limited to s.home_dir.
+        return "/"
+    }
+    let cur = if !s.search.active_scope_dir.is_empty() && s.search.active_scope_dir != finder_search_uri() {
+        s.search.active_scope_dir.clone()
+    } else if !s.search.origin_path.is_empty() && s.search.origin_path != finder_search_uri() {
+        s.search.origin_path.clone()
+    } else {
+        active_pane_path(s)
+    }
+    if cur == "finder://icloud" {
+        return icloud_drive_path(s.home_dir)
+    }
+    if cur == "finder://trash" {
+        return cp.core.join_path(s.home_dir, ".Trash")
+    }
+    if is_virtual_finder_path(cur) || !search_dir_exists(cur) {
+        return s.home_dir.clone()
+    }
+    cur
+}
+
+pub fn search_origin_folder_label(s: AppState) -> str {
+    let src = if !s.search.origin_path.is_empty() && s.search.origin_path != finder_search_uri() {
+        s.search.origin_path.clone()
+    } else if !s.search.active_scope_dir.is_empty() && s.search.active_scope_dir != finder_search_uri() {
+        s.search.active_scope_dir.clone()
+    } else {
+        active_pane_path(s)
+    }
+    let title = finder_location_title(s, src)
+    if title.is_empty() || title == "Search" {
+        "This Folder"
+    } else {
+        cp.core.clip_str(title, 20u64)
+    }
+}
+
+pub fn pane_is_in_search(s: AppState, pane: PaneState) -> bool {
+    s.search_open && pane.path == finder_search_uri()
+}
+
+// ---------- Converting Hits to Normal File-List FsEntry Items ----------
+
+pub fn search_hit_to_fs_entry(
+    hit: cp.core.SearchHit,
+    ex: SearchHitExtra,
+    tz: cp.core.LocalTimeZone,
+) -> cp.core.FsEntry {
+    let name = cp.core.path_basename(hit.path_or_url)
+    let shown = if !hit.title.is_empty() { hit.title.clone() } else { name.clone() }
+    let is_dir = hit.kind == .Folder && !ex.is_package && !ex.is_app
+    let (cat, kind_desc) = cp.core.classify_file(name, is_dir)
+    let ext = if is_dir { "" } else { cp.core.file_extension(name) }
+    let resolved_kind = if ex.is_app {
+        "Application"
+    } else if ex.is_package {
+        "Package"
+    } else if ex.is_pdf {
+        "PDF Document"
+    } else if ex.is_screenshot {
+        "Screenshot"
+    } else {
+        kind_desc
+    }
+    let size_str = if is_dir {
+        "--"
+    } else if hit.size_bytes > 0u64 {
+        cp.core.format_bytes(hit.size_bytes)
+    } else {
+        "0 B"
+    }
+    let mod_str = if !hit.date_str.is_empty() {
+        hit.date_str.clone()
+    } else if ex.modified_ns > 0i64 {
+        cp.core.format_date_ns_in_tz(ex.modified_ns, tz)
+    } else {
+        "--"
+    }
+    let is_hidden = name.starts_with(".")
+    cp.core.FsEntry {
+        name,
+        display_name: shown,
+        path: hit.path_or_url.clone(),
+        is_dir: is_dir || ex.is_app || ex.is_package,
+        is_app: ex.is_app,
+        is_package: ex.is_package,
+        is_symlink: false,
+        is_hidden,
+        category: if ex.is_app { .Application } else { cat },
+        ext,
+        kind_desc: resolved_kind,
+        size_bytes: if is_dir { 0u64 } else { hit.size_bytes },
+        size_known: !is_dir,
+        size_str,
+        item_count: hit.item_count,
+        modified_ns: ex.modified_ns,
+        modified_str: mod_str,
+        // Search results carry modification time only. Let the lazy list
+        // metadata path resolve creation and directory-added dates.
+        tags: ex.tags.clone(),
+        in_progress: false,
+        dimensions: "",
+        git_status: "",
+        depth: 0u64,
+        sort_rank: 0u64,
+    }
+}
+
+pub fn search_apply_hits_to_pane(mut s: AppState) {
+    let idx = if s.search.origin_pane_idx < s.panes.len() && s.panes[s.search.origin_pane_idx].path == finder_search_uri() {
+        s.search.origin_pane_idx
+    } else if s.active_pane_idx < s.panes.len() && s.panes[s.active_pane_idx].path == finder_search_uri() {
+        s.active_pane_idx
+    } else {
+        return
+    }
+    let entries: Vec<cp.core.FsEntry> = []
+    for hit in s.search_hits {
+        if hit.kind == .Workspace || hit.kind == .Bookmark {
+            continue
+        }
+        let ex = s.search.extras.lookup(hit.path_or_url) ?? SearchHitExtra {}
+        entries.push(search_hit_to_fs_entry(hit, ex, s.local_tz))
+    }
+    let sorted = cp.fs.sort_entries_by(move entries, s.panes[idx].sort_key, s.panes[idx].sort_asc)
+
+    let next_sel: Vec<str> = []
+    let next_anchor: Option<u64> = .None
+    for old_sel in s.panes[idx].selected_paths {
+        for ei in 0u64..sorted.len() {
+            if sorted[ei].path == old_sel {
+                next_sel.push(old_sel.clone())
+                next_anchor = .Some(ei)
+                break
+            }
+        }
+    }
+
+    s.panes[idx].entries = sorted
+    s.panes[idx].entries_evicted = false
+    s.panes[idx].selected_paths = next_sel
+    s.panes[idx].last_clicked_idx = next_anchor
+    s.panes[idx].macos_meta_done = true
+    if s.panes[idx].entries.is_empty() {
+        if s.search.gathering {
+            s.panes[idx].empty_notice = "Searching…"
+        } else if s.search.unindexed_location && s.search.match_mode == .Contents {
+            s.panes[idx].empty_notice = "This location isn't indexed by Spotlight — content search uses Spotlight's index only."
+        } else if !search_should_run(s.search_query, s.search) {
+            s.panes[idx].empty_notice = "Type a search query or choose a Kind, Date, or Size filter above."
+        } else {
+            s.panes[idx].empty_notice = "No matching items"
+        }
+    } else {
+        s.panes[idx].empty_notice = ""
+    }
+}
+
+pub fn search_resort_pane_entries(mut s: AppState, idx: u64) {
+    if idx >= s.panes.len() { return }
+    let existing = std.mem.take(mut s.panes[idx].entries)
+    s.panes[idx].entries = cp.fs.sort_entries_by(move existing, s.panes[idx].sort_key, s.panes[idx].sort_asc)
+    s.panes[idx].macos_meta_done = true
+}
+
+// ---------- State Lifecycle & Message Handlers ----------
+
+priv fn search_capture_origin_if_needed(mut s: AppState) {
+    let idx = s.active_pane_idx
+    if idx >= s.panes.len() { return }
+    if s.panes[idx].path != finder_search_uri() {
+        s.search.origin_pane_idx = idx
+        s.search.origin_path = s.panes[idx].path.clone()
+        s.search.origin_scroll_y = s.panes[idx].scroll_y
+        s.search.origin_selected = s.panes[idx].selected_paths.clone()
+        s.search.active_scope_dir = s.panes[idx].path.clone()
+        s.panes[idx].path = finder_search_uri()
+        s.panes[idx].entries.clear()
+        s.panes[idx].expanded_dirs.clear()
+        s.panes[idx].selected_paths.clear()
+        s.panes[idx].last_clicked_idx = .None
+        s.panes[idx].filter_text = ""
+        s.panes[idx].scroll_y = 0.0
+    } else if s.search.origin_path.is_empty() {
+        s.search.origin_pane_idx = idx
+        s.search.origin_path = s.home_dir.clone()
+        s.search.active_scope_dir = s.home_dir.clone()
+    }
+}
+
+pub fn search_on_open(mut s: AppState) {
+    s.active_tab = .Folder
+    search_capture_origin_if_needed(mut s)
+    s.search_open = true
+    s.search_query = ""
+    s.search_hits = []
+    s.search_cursor = 0u64
+    s.search.match_mode = .Name
+    s.search.open_menu = 0u8
+    s.search.gathering = false
+    s.search.used_fallback = false
+    s.search.truncated = false
+    s.search.unindexed_location = false
+    s.search.hovered_idx = .None
+    s.search.extras = Map.new()
+    s.search.query_gen += 1u64
+    s.search.pending_cancel_gen = s.search.query_gen
+    s.search.pending_start = false
+    search_apply_hits_to_pane(mut s)
+}
+
+pub fn search_enter_toolbar(
+    mut s: AppState,
+    query: str,
+    mode: SearchMatchMode,
+) needs { std.sys.Fs } {
+    s.active_tab = .Folder
+    search_capture_origin_if_needed(mut s)
+    s.search_open = true
+    s.search_query = query.clone()
+    s.search.draft_query = query.clone()
+    s.search.match_mode = mode
+    s.search.open_menu = 0u8
+    search_trigger_query(mut s)
+}
+
+pub fn search_on_navigated_away(mut s: AppState) {
+    if !s.search_open && !s.search.gathering && !s.search.pending_start {
+        return
+    }
+    s.search_open = false
+    s.search_query = ""
+    s.search.draft_query = ""
+    s.search.open_menu = 0u8
+    s.search.gathering = false
+    s.search.truncated = false
+    s.search.unindexed_location = false
+    s.search.hovered_idx = .None
+    s.search.pending_start = false
+    s.search.query_gen += 1u64
+    s.search.pending_cancel_gen = s.search.query_gen
+    s.search_hits.clear()
+    s.search.extras = Map.new()
+    s.search.origin_path = ""
+    s.search.origin_selected.clear()
+}
+
+pub fn search_on_close(mut s: AppState) needs { std.sys.Fs } {
+    let was_in_pane = s.search.origin_pane_idx < s.panes.len()
+        && s.panes[s.search.origin_pane_idx].path == finder_search_uri()
+    let active_in_pane = s.active_pane_idx < s.panes.len()
+        && s.panes[s.active_pane_idx].path == finder_search_uri()
+    if !s.search_open && !s.search.gathering && !s.search.pending_start && !was_in_pane && !active_in_pane {
+        return
+    }
+    let idx = if was_in_pane { s.search.origin_pane_idx } else { s.active_pane_idx }
+    let restore_path = if !s.search.origin_path.is_empty() && s.search.origin_path != finder_search_uri() {
+        s.search.origin_path.clone()
+    } else if !s.search.active_scope_dir.is_empty() && s.search.active_scope_dir != finder_search_uri() {
+        s.search.active_scope_dir.clone()
+    } else {
+        s.home_dir.clone()
+    }
+    let restore_sel = s.search.origin_selected.clone()
+    let restore_scroll = s.search.origin_scroll_y
+
+    search_on_navigated_away(mut s)
+    mem_release_overlay_buffers(mut s)
+
+    if idx < s.panes.len() && s.panes[idx].path == finder_search_uri() {
+        s.panes[idx].path = restore_path
+        s.panes[idx].filter_text = ""
+        s.panes[idx].entries.clear()
+        s.panes[idx].empty_notice = ""
+        s.panes[idx].selected_paths = restore_sel
+        s.panes[idx].scroll_y = restore_scroll
+        sync_pane(mut s, idx)
+    }
+}
+
+pub fn search_set_query(mut s: AppState, q: str) needs { std.sys.Fs } {
+    s.search_query = q.clone()
+    s.search.draft_query = q.clone()
+    s.search.open_menu = 0u8
+    search_trigger_query(mut s)
+}
+
+pub fn handle_search_msg(mut s: AppState, msg: SearchMsg) needs { std.sys.Fs } {
+    match msg {
+        .SetMode(m) => {
+            s.search.match_mode = m
+            s.search.open_menu = 0u8
+            search_trigger_query(mut s)
+        }
+        .SetKind(k) => {
+            s.search.kind_filter = k
+            s.search.open_menu = 0u8
+            search_trigger_query(mut s)
+        }
+        .SetDate(d) => {
+            s.search.date_filter = d
+            s.search.open_menu = 0u8
+            search_trigger_query(mut s)
+        }
+        .SetSize(sz) => {
+            s.search.size_filter = sz
+            s.search.open_menu = 0u8
+            search_trigger_query(mut s)
+        }
+        .SetScope(sc) => {
+            s.search.scope_filter = sc
+            s.search.open_menu = 0u8
+            search_trigger_query(mut s)
+        }
+        .ToggleMenu(m) => {
+            s.search.open_menu = if s.search.open_menu == m { 0u8 } else { m }
+        }
+        .ClearFilters => {
+            s.search.kind_filter = .Any
+            s.search.date_filter = .Any
+            s.search.size_filter = .Any
+            s.search.open_menu = 0u8
+            search_trigger_query(mut s)
+        }
+        .ClearQuery => {
+            s.search_query = ""
+            s.search.draft_query = ""
+            s.search.open_menu = 0u8
+            search_trigger_query(mut s)
+        }
+        .SetHovered(idx) => {
+            s.search.hovered_idx = idx
+        }
+        .EscapePressed => {
+            if s.search.open_menu != 0u8 {
+                s.search.open_menu = 0u8
+            } else {
+                search_on_close(mut s)
+            }
+        }
+        .SubmitToolbarSearch { query, mode } => {
+            search_enter_toolbar(mut s, query, mode)
+        }
+        .ExitSearch => {
+            search_on_close(mut s)
+            if s.active_pane_idx < s.panes.len() {
+                s.panes[s.active_pane_idx].filter_text = ""
+            }
+        }
+    }
+}
+
+pub fn search_trigger_query(mut s: AppState) needs { std.sys.Fs } {
+    s.search.query_gen += 1u64
+    s.search.hovered_idx = .None
+    s.search_cursor = 0u64
+    s.search.truncated = false
+    s.search.unindexed_location = false
+
+    if !search_should_run(s.search_query, s.search) {
+        s.search_hits = []
+        s.search.extras = Map.new()
+        s.search.gathering = false
+        s.search.used_fallback = false
+        s.search.pending_start = false
+        s.search.pending_cancel_gen = s.search.query_gen
+        search_apply_hits_to_pane(mut s)
+        return
+    }
+
+    if s.search.native_ready {
+        s.search_hits = search_match_workspaces(s)
+        s.search.extras = Map.new()
+        s.search.gathering = true
+        s.search.pending_start = true
+        search_apply_hits_to_pane(mut s)
+    } else {
+        // Headless / unit-test path: run pure-Blood fallback immediately.
+        search_run_fallback_pure(mut s, false)
+    }
+}
+
+// ---------- Workspace Matching ----------
+
+pub fn search_match_workspaces(s: AppState) -> Vec<cp.core.SearchHit> {
+    if s.search.kind_filter != .Any || s.search.size_filter != .Any {
+        return []
+    }
+    let q = cp.core.ascii_lower(s.search_query.trim())
+    let cutoff = search_date_cutoff_ns(s.search.date_filter, s.now_ns)
+    let out: Vec<cp.core.SearchHit> = []
+    for ws in s.workspaces {
+        if cutoff > 0i64 && ws.updated_ns < cutoff {
+            continue
+        }
+        let name_low = cp.core.ascii_lower(ws.name)
+        let desc_low = cp.core.ascii_lower(ws.description)
+        let score: Option<i64> = if q.is_empty() {
+            .Some(1500i64)
+        } else if name_low == q {
+            .Some(10_200i64)
+        } else if name_low.starts_with(q) {
+            .Some(7_200i64)
+        } else if name_low.contains(q) {
+            .Some(5_200i64)
+        } else if desc_low.contains(q) {
+            .Some(2_500i64)
+        } else {
+            .None
+        }
+        if score is .Some(sc) {
+            out.push(cp.core.SearchHit {
+                kind: .Workspace,
+                title: ws.name.clone(),
+                subtitle: ws.description.clone(),
+                path_or_url: "workspace://${ws.id}",
+                match_line: "",
+                match_start: 0u64,
+                match_len: 0u64,
+                date_str: cp.core.format_date_ns_in_tz(ws.updated_ns, s.local_tz),
+                size_bytes: 0u64,
+                score: sc,
+                item_count: .Some(ws.items.len()),
+                meta_badge: "WS",
+            })
+        }
+    }
+    out
+}
+
+// ---------- Safe Local Fallback Walk (Unindexed Folders & Headless Tests) ----------
+
+priv fn search_name_looks_like_screenshot(name: str, is_image: bool) -> bool {
+    if !is_image { return false }
+    let low = cp.core.ascii_lower(name)
+    low.starts_with("screenshot") || low.starts_with("screen shot") || low.contains("screenshot")
+}
+
+priv fn search_fallback_roots(s: AppState) -> Vec<str> needs { std.sys.Fs } {
+    if s.search.scope_filter == .ThisFolder {
+        let dir = search_resolve_scope_dir(s)
+        if !dir.is_empty() && search_dir_exists(dir) {
+            return [dir]
+        }
+        return []
+    }
+    let roots: Vec<str> = []
+    if !s.search.origin_path.is_empty() && !is_virtual_finder_path(s.search.origin_path) && search_dir_exists(s.search.origin_path) {
+        roots.push(s.search.origin_path.clone())
+    }
+    for p in s.panes {
+        if !p.path.is_empty() && !is_virtual_finder_path(p.path) && !roots.contains(p.path) && search_dir_exists(p.path) {
+            roots.push(p.path.clone())
+        }
+    }
+    for fav in s.settings.favorites {
+        if !fav.is_empty() && fav != "/Applications" && !roots.contains(fav) && search_dir_exists(fav) {
+            roots.push(fav.clone())
+        }
+    }
+    let icloud = icloud_drive_path(s.home_dir)
+    if search_dir_exists(icloud) && !roots.contains(icloud) {
+        roots.push(icloud)
+    }
+    for ws in s.workspaces {
+        for it in ws.items {
+            if it.is_dir && !it.path.is_empty() && !roots.contains(it.path) && search_dir_exists(it.path) {
+                roots.push(it.path.clone())
+            }
+        }
+    }
+    if roots.is_empty() && !s.home_dir.is_empty() && search_dir_exists(s.home_dir) {
+        roots.push(s.home_dir.clone())
+    }
+    roots
+}
+
+priv fn search_walk_filtered_entries(
+    roots: Vec<str>,
+    query_low: str,
+    include_hidden: bool,
+    kind_filter: SearchKindFilter,
+    date_cutoff: i64,
+    size_min: u64,
+    max_hits: u64,
+    tz: cp.core.LocalTimeZone,
+) -> (Vec<cp.core.SearchHit>, Map<str, SearchHitExtra>, bool) needs { std.sys.Fs } {
+    let hits: Vec<cp.core.SearchHit> = []
+    let extras: Map<str, SearchHitExtra> = Map.new()
+    let seen: Map<str, bool> = Map.new()
+    let queue: Vec<(str, u64)> = []
+    let truncated = false
+    for r in roots {
+        if search_dir_exists(r) {
+            queue.push((r.clone(), 0u64))
+        }
+    }
+    let walked: u64 = 0u64
+    let qi: u64 = 0u64
+    while qi < queue.len() && walked < 6_000u64 {
+        let dir = queue[qi].0.clone()
+        let depth = queue[qi].1
+        qi += 1u64
+        if depth >= 6u64 { continue }
+        let entries = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for ent in entries {
+            walked += 1u64
+            if walked > 6_000u64 {
+                truncated = true
+                break
+            }
+            let name = ent.name.clone()
+            if name.is_empty() || name == "." || name == ".." { continue }
+            if !include_hidden && name.starts_with(".") { continue }
+            let full = cp.core.join_path(dir, name)
+            if seen.contains(full) { continue }
+            seen.insert(full.clone(), true)
+
+            let st_opt: Option<std.sys.Stat> = try {
+                Option.Some(std.sys.Fs.stat(full)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            let .Some(st) = st_opt else { continue }
+            let is_dir = st.kind == .Dir
+            let is_app = is_dir && name.ends_with(".app")
+            let is_pkg = is_app || (is_dir && cp.core.is_known_package_ext(cp.core.file_extension(name)))
+            if is_dir && depth + 1u64 < 6u64 && !is_pkg {
+                queue.push((full.clone(), depth + 1u64))
+            }
+
+            let (cat, _) = cp.core.classify_file(name, is_dir && !is_pkg)
+            let ext = cp.core.file_extension(name)
+            let is_pdf = !is_dir && ext == "pdf"
+            let hit_kind: cp.core.SearchHitKind = if is_dir && !is_pkg {
+                .Folder
+            } else {
+                match cat {
+                    .Folder => .Folder
+                    .Image => .Image
+                    .Video => .Video
+                    .Audio => .Audio
+                    _ => .Document
+                }
+            }
+            let is_shot = search_name_looks_like_screenshot(name, hit_kind == .Image)
+            if !search_matches_kind(kind_filter, hit_kind, is_pdf, is_shot) {
+                continue
+            }
+            let size_bytes = if is_dir { 0u64 } else { st.len }
+            if size_min > 0u64 && (is_dir || size_bytes < size_min) {
+                continue
+            }
+            let mod_ns = st.modified.ns
+            if date_cutoff > 0i64 && mod_ns < date_cutoff {
+                continue
+            }
+
+            let score: i64 = mod_ns / 1_000_000_000i64
+            if !query_low.is_empty() {
+                let nlow = cp.core.ascii_lower(name)
+                if !nlow.contains(query_low) {
+                    continue
+                }
+                score = if nlow == query_low { 10_000i64 } else if nlow.starts_with(query_low) { 7_000i64 } else { 5_000i64 }
+            }
+
+            if hits.len() >= max_hits {
+                truncated = true
+                break
+            }
+
+            extras.insert(full.clone(), SearchHitExtra {
+                duration_secs: 0u64,
+                is_screenshot: is_shot,
+                is_pdf,
+                modified_ns: mod_ns,
+                is_content_only: false,
+                is_app,
+                is_package: is_pkg,
+                tags: [],
+            })
+            hits.push(cp.core.SearchHit {
+                kind: hit_kind,
+                title: name.clone(),
+                subtitle: cp.core.path_parent(full),
+                path_or_url: full,
+                match_line: "",
+                match_start: 0u64,
+                match_len: 0u64,
+                date_str: cp.core.format_date_ns_in_tz(mod_ns, tz),
+                size_bytes,
+                score,
+                item_count: .None,
+                meta_badge: cp.core.FileCategory.badge(cat, ext),
+            })
+        }
+        if hits.len() >= max_hits && truncated { break }
+    }
+    hits.sort_by { a, b =>
+        if b.score != a.score {
+            if b.score > a.score { .Greater } else { .Less }
+        } else {
+            .Equal
+        }
+    }
+    (hits, extras, truncated)
+}
+
+pub fn search_run_fallback_pure(mut s: AppState, include_hidden: bool) needs { std.sys.Fs } {
+    let q = s.search_query.trim()
+    let roots = search_fallback_roots(s)
+    let cutoff = search_date_cutoff_ns(s.search.date_filter, s.now_ns)
+    let min_sz = search_size_min_bytes(s.search.size_filter)
+    let ws_hits = search_match_workspaces(s)
+    let out: Vec<cp.core.SearchHit> = []
+    let extras: Map<str, SearchHitExtra> = Map.new()
+    let cap = s.search.result_cap
+    let truncated = false
+
+    for wh in ws_hits {
+        out.push(wh.clone())
+    }
+
+    let want_hidden = include_hidden || s.settings.show_hidden || q.starts_with(".")
+    if s.search.match_mode == .Contents {
+        // In native mode, content search NEVER reads unindexed files on disk — Spotlight index only.
+        if s.search.native_ready {
+            s.search_hits = []
+            s.search.extras = Map.new()
+            s.search.gathering = false
+            s.search.used_fallback = true
+            s.search.truncated = false
+            search_apply_hits_to_pane(mut s)
+            return
+        }
+        // Headless test path only: search local non-cloud text files via crates/fs/search.blood.
+        if !q.is_empty() {
+            let raw = cp.fs.global_search(roots, q, [], [], cap + 1u64)
+            for h in raw {
+                if h.match_line.is_empty() { continue }
+                let cs = cloud_state_for(s, h.path_or_url)
+                if cs.status == .CloudOnly || cs.status == .Downloading { continue }
+                let ext = cp.core.file_extension(h.title)
+                let is_pdf = h.kind != .Folder && ext == "pdf"
+                let is_shot = search_name_looks_like_screenshot(h.title, h.kind == .Image)
+                if !search_matches_kind(s.search.kind_filter, h.kind, is_pdf, is_shot) { continue }
+                if min_sz > 0u64 && (h.kind == .Folder || h.size_bytes < min_sz) { continue }
+                let mod_ns: i64 = try {
+                    std.sys.Fs.stat(h.path_or_url)?.modified.ns
+                } catch {
+                    std.sys.IoError { .. } => 0i64
+                }
+                if cutoff > 0i64 && mod_ns < cutoff { continue }
+                if out.len() >= cap {
+                    truncated = true
+                    break
+                }
+                extras.insert(h.path_or_url.clone(), SearchHitExtra {
+                    duration_secs: 0u64,
+                    is_screenshot: is_shot,
+                    is_pdf,
+                    modified_ns: mod_ns,
+                    is_content_only: true,
+                    is_app: false,
+                    is_package: false,
+                    tags: [],
+                })
+                let hh = h.clone()
+                if mod_ns > 0i64 {
+                    hh.date_str = cp.core.format_date_ns_in_tz(mod_ns, s.local_tz)
+                }
+                out.push(hh)
+            }
+        }
+    } else {
+        // Name search fallback: filename-only stat walk (never reads file contents, never downloads cloud files).
+        let (walked_hits, walked_extras, walked_trunc) = search_walk_filtered_entries(
+            roots,
+            cp.core.ascii_lower(q),
+            want_hidden,
+            s.search.kind_filter,
+            cutoff,
+            min_sz,
+            cap,
+            s.local_tz,
+        )
+        truncated = walked_trunc
+        for h in walked_hits {
+            if walked_extras.lookup(h.path_or_url) is .Some(ex) {
+                extras.insert(h.path_or_url.clone(), ex)
+            }
+            out.push(h.clone())
+            if out.len() >= cap { break }
+        }
+    }
+
+    s.search_hits = out
+    s.search.extras = extras
+    s.search.gathering = false
+    s.search.used_fallback = true
+    s.search.truncated = truncated
+    if s.search_cursor >= s.search_hits.len() {
+        s.search_cursor = 0u64
+    }
+    search_apply_hits_to_pane(mut s)
+}
+
+priv fn search_enrich_fallback_native(mut s: AppState) needs { CpSearch } {
+    let filtered: Vec<cp.core.SearchHit> = []
+    for h in s.search_hits {
+        if h.kind == .Workspace || h.kind == .Bookmark {
+            filtered.push(h.clone())
+            continue
+        }
+        let ex = s.search.extras.lookup(h.path_or_url) ?? SearchHitExtra {}
+        if h.kind == .Image && !ex.is_screenshot {
+            let pb = std.bytes.of_str(h.path_or_url)
+            if CpSearch.is_screenshot(pb.view_of()) != 0 {
+                ex.is_screenshot = true
+            }
+        }
+        if h.kind == .Video && ex.duration_secs == 0u64 {
+            let pb = std.bytes.of_str(h.path_or_url)
+            ex.duration_secs = CpSearch.video_duration(pb.view_of())
+        }
+        s.search.extras.insert(h.path_or_url.clone(), ex.clone())
+        if search_matches_kind(s.search.kind_filter, h.kind, ex.is_pdf, ex.is_screenshot) {
+            filtered.push(h.clone())
+        }
+    }
+    s.search_hits = filtered
+    search_apply_hits_to_pane(mut s)
+}
+
+// ---------- TSV Parsing from Spotlight ----------
+
+priv fn search_hit_kind_from_code(code: i64) -> cp.core.SearchHitKind {
+    match code {
+        1i64 => .Folder
+        3i64 => .Image
+        4i64 => .Video
+        5i64 => .Audio
+        _ => .Document
+    }
+}
+
+pub fn search_parse_spotlight_tsv(raw: str) -> (Vec<cp.core.SearchHit>, Map<str, SearchHitExtra>) {
+    let hits: Vec<cp.core.SearchHit> = []
+    let extras: Map<str, SearchHitExtra> = Map.new()
+    if raw.is_empty() {
+        return (hits, extras)
+    }
+    let lines = raw.split("\n")
+    for line in lines {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 14u64 { continue }
+        let kind_code_opt: Option<i64> = try std.num.parse_i64(cols[0])
+        let kind_code = kind_code_opt ?? 2i64
+        let title = cols[1].clone()
+        let path = cols[2].clone()
+        let date_str = cols[3].clone()
+        let size_opt: Option<u64> = try std.num.parse_u64(cols[4])
+        let size_bytes = size_opt ?? 0u64
+        let dur_opt: Option<u64> = try std.num.parse_u64(cols[5])
+        let duration_secs = dur_opt ?? 0u64
+        let is_screenshot = cols[6] == "1"
+        let is_pdf = cols[7] == "1"
+        let is_content_only = cols[8] == "1"
+        let match_line = cols[9].clone()
+        let ms_opt: Option<u64> = try std.num.parse_u64(cols[10])
+        let match_start = ms_opt ?? 0u64
+        let ml_opt: Option<u64> = try std.num.parse_u64(cols[11])
+        let match_len = ml_opt ?? 0u64
+        let mn_opt: Option<i64> = try std.num.parse_i64(cols[12])
+        let modified_ns = mn_opt ?? 0i64
+        let sc_opt: Option<i64> = try std.num.parse_i64(cols[13])
+        let score = sc_opt ?? 0i64
+        let is_app = cols.len() >= 15u64 && cols[14] == "1"
+        let is_package = cols.len() >= 16u64 && cols[15] == "1"
+        let tags: Vec<str> = []
+        if cols.len() >= 17u64 && !cols[16].is_empty() {
+            for t in cols[16].split(",") {
+                let tt = t.trim()
+                if !tt.is_empty() && !tags.contains(tt) {
+                    tags.push(tt.clone())
+                }
+            }
+        }
+        if path.is_empty() { continue }
+
+        let kind = search_hit_kind_from_code(kind_code)
+        let ext = cp.core.file_extension(title)
+        let (cat, _) = cp.core.classify_file(title, kind == .Folder && !is_package)
+        let badge = if is_screenshot {
+            "SHOT"
+        } else if is_pdf {
+            "PDF"
+        } else {
+            cp.core.FileCategory.badge(cat, ext)
+        }
+
+        extras.insert(path.clone(), SearchHitExtra {
+            duration_secs,
+            is_screenshot,
+            is_pdf,
+            modified_ns,
+            is_content_only,
+            is_app,
+            is_package,
+            tags,
+        })
+        hits.push(cp.core.SearchHit {
+            kind,
+            title,
+            subtitle: cp.core.path_parent(path),
+            path_or_url: path,
+            match_line,
+            match_start,
+            match_len,
+            date_str,
+            size_bytes,
+            score,
+            item_count: .None,
+            meta_badge: badge,
+        })
+    }
+    (hits, extras)
+}
+
+// ---------- macOS Spotlight Tag Page Population (finder://tag/<name>) ----------
+
+pub fn search_cancel_tag_query(mut s: AppState) {
+    if !s.search.tag_gathering && s.search.pending_tag_start.is_none() {
+        return
+    }
+    s.search.tag_gen += 1u64
+    s.search.pending_tag_cancel_gen = s.search.tag_gen
+    s.search.pending_tag_start = .None
+    s.search.tag_gathering = false
+    s.search.tag_cache_name = ""
+    s.search.tag_cache_entries.clear()
+}
+
+pub fn search_sync_tag_pane(mut s: AppState, idx: u64, wanted_tag: str) {
+    if idx >= s.panes.len() { return }
+    let tag = wanted_tag.trim()
+    if s.search.fake_tag_results.lookup(tag) is .Some(fake_entries) {
+        let sorted = cp.fs.sort_entries_by(fake_entries.clone(), s.panes[idx].sort_key, s.panes[idx].sort_asc)
+        s.panes[idx].entries = sorted
+        s.panes[idx].entries_evicted = false
+        s.panes[idx].macos_meta_done = true
+        s.panes[idx].empty_notice = if s.panes[idx].entries.is_empty() {
+            "No items tagged '${tag}'. Right-click any item to apply a Finder color tag."
+        } else {
+            ""
+        }
+        return
+    }
+
+    if s.search.native_ready {
+        // Re-sorting an already-loaded tag page reuses the cached macOS results instantly.
+        if s.search.tag_cache_name == tag && !s.search.tag_gathering && !s.search.tag_cache_entries.is_empty() {
+            let sorted = cp.fs.sort_entries_by(s.search.tag_cache_entries.clone(), s.panes[idx].sort_key, s.panes[idx].sort_asc)
+            s.panes[idx].entries = sorted
+            s.panes[idx].entries_evicted = false
+            s.panes[idx].macos_meta_done = true
+            s.panes[idx].empty_notice = ""
+            return
+        }
+        s.search.tag_gen += 1u64
+        s.search.tag_name = tag.clone()
+        s.search.tag_pane_idx = idx
+        s.search.tag_gathering = true
+        s.search.tag_truncated = false
+        s.search.tag_cache_name = ""
+        s.search.tag_cache_entries.clear()
+        s.search.pending_tag_start = .Some((idx, tag.clone()))
+        s.panes[idx].entries.clear()
+        s.panes[idx].entries_evicted = false
+        s.panes[idx].macos_meta_done = true
+        s.panes[idx].empty_notice = "Searching macOS for items tagged '${tag}'…"
+        return
+    }
+
+    // Headless mode without fake tag index: never resurrect SQLite db_tags.
+    s.panes[idx].entries.clear()
+    s.panes[idx].entries_evicted = false
+    s.panes[idx].macos_meta_done = true
+    s.panes[idx].empty_notice = "No items tagged '${tag}'. Right-click any item to apply a Finder color tag."
+}
+
+// ---------- Async Runtime Pump (called from main.blood desktop loop) ----------
+
+pub fn flush_search_runtime(
+    mut s: AppState,
+) -> bool needs { std.sys.Fs, std.sys.Clock, CpSearch, CpCloud } {
+    let visual = false
+    let _ = CpSearch.poll_wake()
+
+    // 1. Apply pending search cancel
+    if s.search.pending_cancel_gen > 0u64 {
+        let cgen = s.search.pending_cancel_gen
+        s.search.pending_cancel_gen = 0u64
+        let _ = CpSearch.cancel(cgen)
+    }
+
+    // 2. Apply pending search start
+    if s.search.pending_start {
+        s.search.pending_start = false
+        let scope_dir = search_resolve_scope_dir(s)
+        let q_trim = s.search_query.trim()
+        let scope_bytes = std.bytes.of_str(scope_dir)
+        let is_everywhere = s.search.scope_filter == .Everywhere
+        let indexed = is_everywhere || CpSearch.scope_indexed(scope_bytes.view_of()) != 0
+        let dot_query = q_trim.starts_with(".")
+
+        if indexed && !dot_query && !scope_dir.is_empty() {
+            s.search.used_fallback = false
+            s.search.unindexed_location = false
+            s.search.gathering = true
+            let qb = std.bytes.of_str(q_trim)
+            let hb = std.bytes.of_str(s.home_dir)
+            let _ = CpSearch.start(
+                s.search.query_gen,
+                qb.view_of(),
+                scope_bytes.view_of(),
+                hb.view_of(),
+                if is_everywhere { 1 } else { 0 },
+                search_mode_code(s.search.match_mode),
+                search_kind_code(s.search.kind_filter),
+                search_date_code(s.search.date_filter),
+                search_size_code(s.search.size_filter),
+                if s.settings.show_hidden { 1 } else { 0 },
+            )
+            visual = true
+        } else {
+            // Unindexed scope (/tmp, hidden folder, network mount, .metadata_never_index) or dotfile query:
+            // Name search runs a safe local filename scan; Content search never reads unindexed files on disk.
+            let _ = CpSearch.cancel(s.search.query_gen)
+            s.search.unindexed_location = !indexed
+            let want_hidden = dot_query || s.settings.show_hidden || search_path_has_hidden_component(scope_dir)
+            search_run_fallback_pure(mut s, want_hidden)
+            if s.search.match_mode == .Name {
+                search_enrich_fallback_native(mut s)
+            }
+            let pidx = s.active_pane_idx
+            if pidx < s.panes.len() && s.panes[pidx].path == finder_search_uri() {
+                cloud_schedule_async_meta(mut s, pidx)
+            }
+            visual = true
+        }
+    }
+
+    // 3. Poll streaming Spotlight search snapshots
+    if s.search_open {
+        let out_gen: u64 = 0u64
+        let out_gathering: i32 = 0
+        let out_truncated: i32 = 0
+        let buf = std.Vec.zeroed_u8(262_144u64)
+        let n = CpSearch.poll(mut out_gen, mut out_gathering, mut out_truncated, mut buf.view_of_mut())
+        if n != 0 && out_gen == s.search.query_gen {
+            let ws_hits = search_match_workspaces(s)
+            let combined: Vec<cp.core.SearchHit> = []
+            for wh in ws_hits {
+                combined.push(wh.clone())
+            }
+            if n > 0 {
+                let raw = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+                let (spot_hits, spot_extras) = search_parse_spotlight_tsv(raw)
+                s.search.extras = spot_extras
+                for sh in spot_hits {
+                    combined.push(sh.clone())
+                }
+            } else {
+                s.search.extras = Map.new()
+            }
+            s.search_hits = combined
+            s.search.gathering = out_gathering != 0
+            s.search.truncated = out_truncated != 0
+            if s.search_hits.is_empty() {
+                s.search_cursor = 0u64
+            } else if s.search_cursor >= s.search_hits.len() {
+                s.search_cursor = s.search_hits.len() - 1u64
+            }
+            search_apply_hits_to_pane(mut s)
+            let pidx = if s.search.origin_pane_idx < s.panes.len() && s.panes[s.search.origin_pane_idx].path == finder_search_uri() {
+                s.search.origin_pane_idx
+            } else {
+                s.active_pane_idx
+            }
+            if pidx < s.panes.len() && s.panes[pidx].path == finder_search_uri() && (!s.search.gathering || !s.panes[pidx].entries.is_empty()) {
+                cloud_schedule_async_meta(mut s, pidx)
+            }
+            visual = true
+        }
+    }
+
+    // 4. Apply pending tag query cancel
+    if s.search.pending_tag_cancel_gen > 0u64 {
+        let tcgen = s.search.pending_tag_cancel_gen
+        s.search.pending_tag_cancel_gen = 0u64
+        let _ = CpSearch.tag_cancel(tcgen)
+    }
+
+    // 5. Apply pending tag query start
+    if std.mem.take(mut s.search.pending_tag_start) is .Some((_pidx, tag_name)) {
+        let tb = std.bytes.of_str(tag_name)
+        let hb = std.bytes.of_str(s.home_dir)
+        let _ = CpSearch.tag_start(
+            s.search.tag_gen,
+            tb.view_of(),
+            hb.view_of(),
+            if s.settings.show_hidden { 1 } else { 0 },
+        )
+        visual = true
+    }
+
+    // 6. Poll streaming Spotlight tag-page snapshots
+    if s.search.tag_gathering {
+        let t_gen: u64 = 0u64
+        let t_gath: i32 = 0
+        let t_trunc: i32 = 0
+        let tbuf = std.Vec.zeroed_u8(262_144u64)
+        let tn = CpSearch.tag_poll(mut t_gen, mut t_gath, mut t_trunc, mut tbuf.view_of_mut())
+        if tn != 0 && t_gen == s.search.tag_gen {
+            s.search.tag_gathering = t_gath != 0
+            s.search.tag_truncated = t_trunc != 0
+            let entries: Vec<cp.core.FsEntry> = []
+            if tn > 0 {
+                let raw = std.text.from_utf8_lossy(tbuf.view_of()[..tn.to_u64()])
+                let (thits, textras) = search_parse_spotlight_tsv(raw)
+                for h in thits {
+                    let ex = textras.lookup(h.path_or_url) ?? SearchHitExtra {}
+                    entries.push(search_hit_to_fs_entry(h, ex, s.local_tz))
+                }
+            }
+            let pidx = s.search.tag_pane_idx
+            let expected_uri = "${finder_tag_prefix()}${s.search.tag_name}"
+            if pidx < s.panes.len() && s.panes[pidx].path == expected_uri {
+                let sorted = cp.fs.sort_entries_by(move entries, s.panes[pidx].sort_key, s.panes[pidx].sort_asc)
+                s.search.tag_cache_name = s.search.tag_name.clone()
+                s.search.tag_cache_entries = sorted.clone()
+                s.panes[pidx].entries = sorted
+                s.panes[pidx].entries_evicted = false
+                s.panes[pidx].macos_meta_done = true
+                if s.panes[pidx].entries.is_empty() && !s.search.tag_gathering {
+                    s.panes[pidx].empty_notice = "No items tagged '${s.search.tag_name}'. Right-click any item to apply a Finder color tag."
+                } else {
+                    s.panes[pidx].empty_notice = ""
+                }
+                if !s.panes[pidx].entries.is_empty() {
+                    cloud_schedule_async_meta(mut s, pidx)
+                }
+            }
+            visual = true
+        }
+    }
+
+    visual
+}
+
+// ---------- Inline Pane Search Scope & Filter Bar ----------
+
+priv fn search_type(s: AppState, mut v: ui.View<AppMsg>, pt: f32, face: u8, ink: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(ink),
+        text_trim: .Cap,
+        font: ui.Font.sized(scaled_pt(pt, s.settings.text_scale), face),
+    })
+}
+
+priv fn search_chip_style(s: AppState, mut v: ui.View<AppMsg>, active: bool) -> ui.StyleId {
+    let th = s.theme
+    let bg = if active { th.accent_soft } else { th.card_alt_bg }
+    let fg = if active { th.accent_bright } else { th.text }
+    let border = if active { th.accent.with_alpha(0.36) } else { chrome_soft_divider(th) }
+    v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(if active { th.accent.with_alpha(0.22) } else { th.card_hover }),
+        pressed_bg: .Some(if active { th.accent.with_alpha(0.30) } else { th.text.with_alpha(0.16) }),
+        border: .Some(border),
+        border_w: 0.75,
+        color: .Some(fg),
+        corners: .Capsule,
+        pad: ui.Insets.xy(8.0, 3.0),
+        font: ui.Font.sized(scaled_pt(11.5, s.settings.text_scale), ui.FACE_MEDIUM),
+    })
+}
+
+priv fn search_segment_style(s: AppState, mut v: ui.View<AppMsg>, selected: bool, pad: f32) -> ui.StyleId {
+    let th = s.theme
+    v.style(ui.Style {
+        bg: .Some(if selected { th.accent_soft } else { ui.Color.clear() }),
+        hover_bg: .Some(if selected { th.accent.with_alpha(0.22) } else { th.card_hover }),
+        pressed_bg: .Some(th.accent.with_alpha(0.28)),
+        color: .Some(if selected { th.accent_bright } else { th.text_secondary }),
+        corners: .Capsule,
+        pad: ui.Insets.xy(pad, 2.5),
+        font: ui.Font.sized(scaled_pt(11.5, s.settings.text_scale), if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }),
+    })
+}
+
+pub fn search_bar_reserved_height(s: AppState, idx: u64) -> f32 {
+    if !s.search_open || idx >= s.panes.len() || s.panes[idx].path != finder_search_uri() {
+        return 0.0
+    }
+    let h: f32 = 38.0
+    if s.search.open_menu != 0u8 { h += 34.0 }
+    if s.search.truncated || s.search.unindexed_location { h += 28.0 }
+    h
+}
+
+pub fn draw_pane_search_bar(
+    s: AppState,
+    pane: PaneState,
+    idx: u64,
+    _width: f32,
+    mut v: ui.View<AppMsg>,
+) {
+    if !pane_is_in_search(s, pane) { return }
+    let th = s.theme
+    let rt = s.search
+
+    // Route Escape (and Enter when filter menu is open) when no modal/menu covers the file list.
+    if idx == s.active_pane_idx
+        && !s.peek_open
+        && !s.ctx_menu_open
+        && !s.layout_popover_open
+        && !any_modal_open(s)
+    {
+        let none = ui.Mods {}
+        v.key(.Escape, none, .Search(.EscapePressed))
+        if rt.open_menu != 0u8 {
+            v.key(.Enter, none, .Search(.EscapePressed))
+        }
+    }
+
+    let bar_bg = v.style(ui.Style { bg: .Some(th.toolbar_bg) })
+    let seg_wrap = v.style(ui.Style {
+        bg: .Some(th.card_alt_bg),
+        border: .Some(th.hairline),
+        border_w: 0.75,
+        corners: .Capsule,
+    })
+
+    v.col("pane_search_bar", ui.Box { style: bar_bg, gap: 0.0 }) { mut v =>
+        // Main Finder-style scope, mode, filter, and exit bar
+        v.row("search_bar_row", ui.Box { h: ui.Sizing.fixed(36.0), align: .Center, justify: .SpaceBetween, gap: 8.0, pad: ui.Insets.xy(12.0, 4.0) }) { mut v =>
+            v.row("search_bar_left", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 8.0 }) { mut v =>
+                let lbl_st = search_type(s, mut v, 11.5, ui.FACE_MEDIUM, th.text_muted)
+                v.text("search_lbl", "Search:", lbl_st)
+
+                // Scope segmented toggle: This Mac / <Current Folder Name>
+                v.row("scope_seg", ui.Box { style: seg_wrap, w: ui.Sizing.hug(), gap: 2.0, pad: ui.Insets.all(2.0), align: .Center }) { mut v =>
+                    let is_mac = rt.scope_filter == .Everywhere
+                    let mac_st = search_segment_style(s, mut v, is_mac, 8.0)
+                    let dir_st = search_segment_style(s, mut v, !is_mac, 8.0)
+                    let folder_lbl = search_origin_folder_label(s)
+                    v.button_styled("scope_mac", "This Mac", mac_st, .Search(.SetScope(.Everywhere)))
+                    v.describe_switch(is_mac)
+                    v.describe(if is_mac { ui.SELECTED } else { 0u8 }, "Search This Mac")
+
+                    v.button_styled("scope_here", folder_lbl, dir_st, .Search(.SetScope(.ThisFolder)))
+                    v.describe_switch(!is_mac)
+                    v.describe(if !is_mac { ui.SELECTED } else { 0u8 }, "Search in ${folder_lbl}")
+                }
+
+                // Match mode pill toggle: Name vs Contents
+                v.row("mode_seg", ui.Box { style: seg_wrap, w: ui.Sizing.hug(), gap: 2.0, pad: ui.Insets.all(2.0), align: .Center }) { mut v =>
+                    let is_name = rt.match_mode == .Name
+                    let nm_st = search_segment_style(s, mut v, is_name, 7.0)
+                    let ct_st = search_segment_style(s, mut v, !is_name, 7.0)
+                    v.button_styled("mode_name", "Name", nm_st, .Search(.SetMode(.Name)))
+                    v.describe_switch(is_name)
+                    v.describe(if is_name { ui.SELECTED } else { 0u8 }, "Match filenames")
+
+                    v.button_styled("mode_contents", "Contents", ct_st, .Search(.SetMode(.Contents)))
+                    v.describe_switch(!is_name)
+                    v.describe(if !is_name { ui.SELECTED } else { 0u8 }, "Match file contents via Spotlight index")
+                }
+
+                // Kind / Date / Size filters
+                let kind_active = rt.kind_filter != .Any || rt.open_menu == 1u8
+                let kind_lbl = if rt.kind_filter == .Any { "Kind ▾" } else { "Kind: ${search_kind_label(rt.kind_filter)} ▾" }
+                let kind_st = search_chip_style(s, mut v, kind_active)
+                v.button_styled("flt_kind", kind_lbl, kind_st, .Search(.ToggleMenu(1u8)))
+                v.describe(if rt.open_menu == 1u8 { ui.EXPANDED } else { 0u8 }, "Filter by kind: ${search_kind_label(rt.kind_filter)}")
+
+                let date_active = rt.date_filter != .Any || rt.open_menu == 2u8
+                let date_lbl = if rt.date_filter == .Any { "Date ▾" } else { "Date: ${search_date_label(rt.date_filter)} ▾" }
+                let date_st = search_chip_style(s, mut v, date_active)
+                v.button_styled("flt_date", date_lbl, date_st, .Search(.ToggleMenu(2u8)))
+                v.describe(if rt.open_menu == 2u8 { ui.EXPANDED } else { 0u8 }, "Filter by date modified: ${search_date_label(rt.date_filter)}")
+
+                let size_active = rt.size_filter != .Any || rt.open_menu == 3u8
+                let size_lbl = if rt.size_filter == .Any { "Size ▾" } else { "Size: ${search_size_label(rt.size_filter)} ▾" }
+                let size_st = search_chip_style(s, mut v, size_active)
+                v.button_styled("flt_size", size_lbl, size_st, .Search(.ToggleMenu(3u8)))
+                v.describe(if rt.open_menu == 3u8 { ui.EXPANDED } else { 0u8 }, "Filter by size: ${search_size_label(rt.size_filter)}")
+
+                if search_has_active_filters(rt) {
+                    let clr_st = v.style(ui.Style {
+                        hover_bg: .Some(th.card_hover),
+                        color: .Some(th.text_muted),
+                        pressed_bg: .Some(th.text.with_alpha(0.16)),
+                        corners: .Capsule,
+                        pad: ui.Insets.xy(6.0, 3.0),
+                        font: ui.Font.sized(scaled_pt(11.0, s.settings.text_scale), ui.FACE_MEDIUM),
+                    })
+                    v.button_styled("flt_reset", "Reset", clr_st, .Search(.ClearFilters))
+                    v.describe(0u8, "Clear all search filters")
+                }
+            }
+
+            // Right: result count + clear × button
+            v.row("search_bar_right", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 8.0 }) { mut v =>
+                let cnt = pane.entries.len()
+                let stat_txt = if rt.gathering {
+                    "Searching…"
+                } else if cnt == 1u64 {
+                    "1 item"
+                } else {
+                    "${cnt} items"
+                }
+                let stat_st = search_type(s, mut v, 11.0, ui.FACE_REGULAR, th.text_muted)
+                v.text("search_count", stat_txt, stat_st)
+
+                let exit_st = v.style(ui.Style {
+                    bg: .Some(th.card_alt_bg),
+                    hover_bg: .Some(th.card_hover),
+                    border: .Some(th.hairline),
+                    border_w: 0.75,
+                    color: .Some(th.text_secondary),
+                    pressed_bg: .Some(th.text.with_alpha(0.16)),
+                    corners: .Capsule,
+                    pad: ui.Insets.xy(7.0, 2.0),
+                    font: ui.Font.sized(scaled_pt(12.5, s.settings.text_scale), ui.FACE_MEDIUM),
+                })
+                v.button_styled("search_exit", "×", exit_st, .Search(.ExitSearch))
+                v.describe(0u8, "Exit search and return to folder")
+            }
+        }
+
+        // Expandable filter option strip (Kind / Date / Size)
+        if rt.open_menu != 0u8 {
+            let strip_bg = v.style(ui.Style { bg: .Some(th.card_alt_bg) })
+            v.row("filter_strip", ui.Box { style: strip_bg, h: ui.Sizing.fixed(32.0), gap: 5.0, pad: ui.Insets.xy(12.0, 4.0), align: .Center }) { mut v =>
+                if rt.open_menu == 1u8 {
+                    let kinds: Vec<SearchKindFilter> = [.Any, .Folder, .Document, .Pdf, .Image, .Video, .Audio, .Screenshot]
+                    for ki in 0u64..kinds.len() {
+                        let kf = kinds[ki]
+                        let sel = rt.kind_filter == kf
+                        let st = search_chip_style(s, mut v, sel)
+                        v.button_styled("kopt_${ki}", search_kind_label(kf), st, .Search(.SetKind(kf)))
+                        v.describe_switch(sel)
+                    }
+                } else if rt.open_menu == 2u8 {
+                    let dates: Vec<SearchDateFilter> = [.Any, .Today, .Last7Days, .Last30Days, .ThisYear]
+                    for di in 0u64..dates.len() {
+                        let df = dates[di]
+                        let sel = rt.date_filter == df
+                        let st = search_chip_style(s, mut v, sel)
+                        v.button_styled("dopt_${di}", search_date_label(df), st, .Search(.SetDate(df)))
+                        v.describe_switch(sel)
+                    }
+                } else if rt.open_menu == 3u8 {
+                    let sizes: Vec<SearchSizeFilter> = [.Any, .Over10MB, .Over100MB, .Over1GB]
+                    for si in 0u64..sizes.len() {
+                        let sf = sizes[si]
+                        let sel = rt.size_filter == sf
+                        let st = search_chip_style(s, mut v, sel)
+                        v.button_styled("sopt_${si}", search_size_label(sf), st, .Search(.SetSize(sf)))
+                        v.describe_switch(sel)
+                    }
+                }
+            }
+        }
+
+        // Honesty banner for unindexed location or capped results
+        if rt.unindexed_location || rt.truncated {
+            let banner_bg = v.style(ui.Style { bg: .Some(th.warning_soft) })
+            let msg_st = search_type(s, mut v, 11.0, ui.FACE_MEDIUM, th.warning)
+            v.row("search_notice", ui.Box { style: banner_bg, h: ui.Sizing.fixed(26.0), align: .Center, justify: .SpaceBetween, gap: 8.0, pad: ui.Insets.xy(12.0, 2.0) }) { mut v =>
+                let notice = if rt.unindexed_location {
+                    if rt.match_mode == .Contents {
+                        "This location isn't indexed by Spotlight — content search uses Spotlight's index only."
+                    } else {
+                        "This location isn't indexed by Spotlight — showing folder filename scan."
+                    }
+                } else {
+                    "Showing first ${rt.result_cap} results — refine your search."
+                }
+                v.text("notice_txt", notice, msg_st)
+                if rt.unindexed_location && rt.scope_filter == .ThisFolder {
+                    let sw_st = search_chip_style(s, mut v, true)
+                    v.button_styled("switch_this_mac", "Search This Mac", sw_st, .Search(.SetScope(.Everywhere)))
+                    v.describe(0u8, "Switch search scope to This Mac")
+                }
+            }
+        }
+
+        chrome_rule(mut v, th)
+    }
+}
+
+// Search results now render directly in the active pane's normal file list (no modal overlay sheet).
+pub fn draw_search_sheet(_s: AppState, mut _v: ui.View<AppMsg>) {}

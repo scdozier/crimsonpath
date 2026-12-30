@@ -1,0 +1,91 @@
+namespace cp.core
+
+test "file classification, extension parsing, and path helpers" {
+    assert file_extension("Launch plan.md") == "md"
+    assert file_extension("PhotoEditor-3.2.DMG") == "dmg"
+    assert file_extension(".gitignore") == ""
+    assert file_extension("Makefile") == ""
+
+    let (cat_md, desc_md) = classify_file("Launch plan.md", false)
+    assert cat_md == .Markdown
+    assert desc_md == "Markdown document"
+
+    let (cat_dir, _) = classify_file("website", true)
+    assert cat_dir == .Folder
+
+    assert is_in_progress_download("Unconfirmed 418235.crdownload")
+    assert !is_in_progress_download("Invoice-0923.pdf")
+
+    assert path_basename("/Users/sam/Downloads/") == "Downloads"
+    assert path_parent("/Users/sam/Downloads") == "/Users/sam"
+    assert join_path("/Users/sam", "Downloads") == "/Users/sam/Downloads"
+    assert compact_path("/Users/sam/Documents/Plan.md", "/Users/sam") == "~/Documents/Plan.md"
+}
+
+test "formatting helpers, markdown headings, task toggling, and URL domain" {
+    assert format_bytes(0u64) == "0 B"
+    assert format_bytes(4000u64) == "4 KB"
+    assert format_bytes(2_400_000u64) == "2.4 MB"
+    assert format_count(1204u64) == "1,204"
+    assert format_tokens_short(9_400_000u64) == "9.4M"
+
+    let md = "# Launch plan\n\n## This week\n- [ ] Release notes\n```sh\n# not heading\n```\n## Press kit\n"
+    let hs = extract_markdown_headings(md)
+    assert hs.len() == 3u64
+    assert hs[0].level == 1u8 && hs[0].title == "Launch plan"
+    assert hs[1].level == 2u8 && hs[1].title == "This week"
+    assert hs[2].level == 2u8 && hs[2].title == "Press kit"
+
+    let toggled = toggle_markdown_task_at(md, 3u64)
+    assert toggled.contains("- [x] Release notes")
+    assert url_domain("https://www.calmdesign.example.com/posts/1") == "calmdesign.example.com"
+}
+
+test "settings saved before sidebar folding still load" {
+    let old = std.json.decode<AppSettings>("{\"dark_theme\":false}") catch { _ => AppSettings {} }
+    assert !old.dark_theme && !old.sidebar_hidden && old.collapsed_sections.is_empty()
+}
+
+test "app and package classification, display names, natural sort, and finder dates" {
+    let (cat_app, desc_app) = classify_file("Safari.app", true)
+    assert cat_app == .Application && desc_app == "Application"
+    let (cat_app2, _) = classify_file("Safari.app", false)
+    assert cat_app2 == .Application
+
+    let (cat_pkg, desc_pkg) = classify_file("Demo.xcodeproj", true)
+    assert cat_pkg == .Code && desc_pkg == "Xcode Project"
+    assert is_known_package_ext("app")
+    assert is_known_package_ext("rtfd")
+    assert is_known_package_ext("pages")
+    assert !is_known_package_ext("txt")
+    assert !is_known_package_ext("")
+
+    assert display_name_for("Safari.app", true) == "Safari"
+    assert display_name_for("Notes.APP", true) == "Notes"
+    assert display_name_for("Safari.app", false) == "Safari.app"
+    assert display_name_for(".app", true) == ".app"
+
+    assert natural_cmp_str("Item 2", "Item 10") == .Less
+    assert natural_cmp_str("item 10", "Item 2") == .Greater
+    assert natural_cmp_str("Alpha", "alpha") == .Less
+    assert natural_cmp_str("Same", "Same") == .Equal
+
+    let day_ns: i64 = 86400i64 * 1_000_000_000i64
+    let base_day: i64 = 20815i64 * day_ns
+    let now_ns = base_day + 15i64 * 3600i64 * 1_000_000_000i64
+    let today_ts = base_day + 14i64 * 3600i64 * 1_000_000_000i64 + 51i64 * 60i64 * 1_000_000_000i64
+    let yest_ts = base_day - day_ns + 9i64 * 3600i64 * 1_000_000_000i64 + 5i64 * 60i64 * 1_000_000_000i64
+    let older_ts = base_day - 5i64 * day_ns + 0i64
+    assert format_finder_date_ns(today_ts, now_ns) == "Today at 2:51 PM"
+    assert format_finder_date_ns(yest_ts, now_ns) == "Yesterday at 9:05 AM"
+    assert format_finder_date_ns(older_ts, now_ns).contains("at 12:00 AM")
+    assert format_finder_date_ns(0i64, now_ns) == "--"
+
+    assert format_count(0u64) == "0"
+    assert format_count(999u64) == "999"
+    assert format_count(1_000u64) == "1,000"
+    assert format_count(10_000u64) == "10,000"
+    assert format_count(12_345u64) == "12,345"
+    assert format_count(100_000u64) == "100,000"
+    assert format_count(1_234_567u64) == "1,234,567"
+}

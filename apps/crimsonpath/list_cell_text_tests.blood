@@ -1,0 +1,146 @@
+namespace crimsonpath
+
+priv fn scalar_test_width(mut _ctx: u8, move text: str) -> f32 {
+    let n: f32 = 0.0
+    for _ in text.chars() { n += 1.0 }
+    n
+}
+
+test "measured date tiers keep complete times and expose the absolute timestamp on hover" {
+    let tz = cp.core.LocalTimeZone.from_fixed_offset(0i64)
+    let today = 1_798_583_280_000_000_000i64
+    let tomorrow = today + 86_400_000_000_000i64
+    let old = 1_797_410_160_000_000_000i64
+    let ctx: u8 = 0
+    let full = list_date_to_width(today, today, tz, 17.0, mut ctx, scalar_test_width)
+    assert full.text == "Today at 10:28 PM"
+    assert full.tooltip.is_empty()
+    let rel = list_date_to_width(today, today, tz, 16.0, mut ctx, scalar_test_width)
+    assert rel.text == "Today"
+    assert rel.tooltip == "Dec 29, 2026 at 10:28 PM"
+    let yesterday = list_date_to_width(today, tomorrow, tz, 40.0, mut ctx, scalar_test_width)
+    assert yesterday.text == "Yesterday at 10:28 PM"
+    assert yesterday.tooltip.is_empty()
+    let yesterday_short = list_date_to_width(today, tomorrow, tz, 9.0, mut ctx, scalar_test_width)
+    assert yesterday_short.text == "Yesterday"
+    assert yesterday_short.tooltip == rel.tooltip
+    let full_date = list_date_to_width(old, today, tz, 40.0, mut ctx, scalar_test_width)
+    assert full_date.text == "Dec 16, 2026 at 8:36 AM"
+    let day = list_date_to_width(old, today, tz, 18.0, mut ctx, scalar_test_width)
+    assert day.text == "Dec 16, 2026"
+    assert day.tooltip == full_date.text
+    let short = list_date_to_width(old, today, tz, 8.0, mut ctx, scalar_test_width)
+    assert short.text == "12/16/26"
+    assert short.tooltip == full_date.text
+    let tiny = list_date_to_width(old, today, tz, 3.0, mut ctx, scalar_test_width)
+    assert tiny.text == "--"
+    assert tiny.tooltip == full_date.text
+    let missing = list_date_to_width(0i64, today, tz, 40.0, mut ctx, scalar_test_width)
+    assert missing.text == "--"
+    assert missing.tooltip.is_empty()
+}
+
+test "measured list ellipsis preserves extensions and whole UTF-8 scalars" {
+    let ctx: u8 = 0
+    assert middle_truncate_to_width("report.pdf", 10.0, mut ctx, scalar_test_width) == "report.pdf"
+    assert middle_truncate_to_width("very-long-report-name-2026.pdf", 13.0, mut ctx, scalar_test_width) == "very…2026.pdf"
+    assert middle_truncate_to_width("🚀中日résumé血.blood", 11.0, mut ctx, scalar_test_width) == "🚀中…é血.blood"
+    assert middle_truncate_to_width("archive.longextension", 15.0, mut ctx, scalar_test_width) == "….longextension"
+    assert middle_truncate_to_width("archive.longextension", 14.0, mut ctx, scalar_test_width) == "…"
+    assert middle_truncate_to_width(".hidden", 4.0, mut ctx, scalar_test_width) == ".h…n"
+    assert middle_truncate_to_width("file.pdf", 0.0, mut ctx, scalar_test_width) == ""
+}
+
+test "Date Added prefers the directory-added timestamp, including lazily fetched metadata" {
+    provide { std.sys.Host } {
+        let s = open_app_state("", "/", 1_798_583_280_000_000_000i64, true)
+        let e = cp.core.FsEntry { path: "/cp2test-date-added.pdf", modified_ns: 100i64, created_ns: 200i64, added_ns: 300i64 }
+        list_cols_meta_put(mut s, e.path, LazyColMeta { added_ns: 400i64, last_opened_ns: 500i64 })
+        assert list_cols_date_timestamp(s, e, .DateAdded) == 300i64
+        let no_added = cp.core.FsEntry { added_ns: 0i64, ..e }
+        assert list_cols_date_timestamp(s, no_added, .DateAdded) == 400i64
+        assert list_cols_date_timestamp(s, no_added, .DateModified) == 100i64
+        assert list_cols_date_timestamp(s, no_added, .DateCreated) == 200i64
+        assert list_cols_date_timestamp(s, no_added, .DateLastOpened) == 500i64
+        assert list_cols_date_timestamp(s, cp.core.FsEntry { modified_ns: 100i64 }, .DateAdded) == 0i64
+    }
+}
+
+test "visible local list items are eligible for bounded thumbnails, excluding cloud-only and downloading files" {
+    let local = CloudItemState {}
+    let pdf = cp.core.FsEntry { category: .Pdf, size_bytes: 4096u64 }
+    assert cloud_thumbnail_eligible(pdf, local)
+    assert cloud_list_thumbnail_eligible(pdf, local)
+    assert cloud_thumbnail_eligible(cp.core.FsEntry { category: .Video, ..pdf.clone() }, local)
+    assert cloud_list_thumbnail_eligible(cp.core.FsEntry { category: .Video, ..pdf.clone() }, local)
+    assert cloud_thumbnail_eligible(cp.core.FsEntry { category: .Document, ..pdf.clone() }, local)
+    assert !cloud_list_thumbnail_eligible(cp.core.FsEntry { category: .Document, ..pdf.clone() }, local)
+    assert !cloud_list_thumbnail_eligible(cp.core.FsEntry { category: .Code, ..pdf.clone() }, local)
+    assert !cloud_thumbnail_eligible(pdf, CloudItemState { status: .CloudOnly })
+    assert !cloud_thumbnail_eligible(pdf, CloudItemState { status: .Downloading })
+    assert !cloud_art_may_request(CloudItemState { status: .CloudOnly })
+    assert !cloud_art_may_request(CloudItemState { status: .Downloading })
+    assert !cloud_thumbnail_eligible(pdf, CloudItemState { has_custom_icon: true })
+    assert !cloud_thumbnail_eligible(cp.core.FsEntry { is_symlink: true, ..pdf.clone() }, local)
+    assert !cloud_thumbnail_eligible(cp.core.FsEntry { is_dir: true, ..pdf.clone() }, local)
+    assert !cloud_thumbnail_eligible(cp.core.FsEntry { size_bytes: 40u64 * 1024u64 * 1024u64 + 1u64, ..pdf }, local)
+}
+
+test "a shortened cell shows hover text without changing its row context menu" {
+    let path = "/cp2test-long-filename.pdf"
+    let ev = ui.InputEvent {
+        kind: .Down { button: .Right, clicks: 1u32 }, x: 5.0, y: 7.0,
+        rect: ui.Rect { x: 30.0, y: 40.0, w: 60.0, h: 21.0 }, mods: ui.Mods {}, time_ns: 0u64,
+    }
+    let down = list_cols_tooltip_reply("Full text", 1u64, path, false, ev)
+    assert down is .Send(.FocusPane(1u64))
+    let up = list_cols_tooltip_reply("Full text", 1u64, path, false, ui.InputEvent { kind: .Up { button: .Right }, ..ev })
+    let .Send(.OpenContextMenuFor { path: target, x, y }) = up else { assert false; return }
+    assert target == path && x == 35.0 && y == 47.0
+    let hover = list_cols_tooltip_reply("Full text", 1u64, path, false, ui.InputEvent { kind: .Move, ..ev })
+    let .Send(.Cloud(.ShowTooltip { text, .. })) = hover else { assert false; return }
+    assert text == "Full text"
+}
+
+test "header Name, date and right-aligned Size use the same inset and padding as list rows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-list-layout")?
+        defer { tmp.close_quiet() }
+        let s = open_app_state_with_root("", tmp.path(), 1_798_583_280_000_000_000i64, true, .Some(tmp.path()))
+        s.win_w = 1100.0
+        s.win_h = 700.0
+        s.settings.sidebar_hidden = true
+        s.panes[0u64].view_mode = .List
+        let path = "${tmp.path()}/cp2test-geometry.pdf"
+        s.panes[0u64].entries = [cp.core.FsEntry { path: path.clone(), name: "cp2test-geometry.pdf", modified_ns: s.now_ns }]
+        let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let outline = ui.OutlineText {}
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, outline, draw_app)
+        let browser = ui.Id.root().child("cp_root").child("shell_row").child("content_col").child("body_row")
+            .child("main_panel_${active_tab_uid(s)}").child("browser")
+        let pane = pane_container_id(browser, s.layout_kind, 0u64)
+        let row = pane.child("items").child(path)
+        let headers = pane.child("headers")
+        let layout = list_cols_layout(s, s.win_w, LIST_COL_INSET)
+        let .Some(name_header) = sess.scene.rect_of(headers.child("col_name").child("inner_name").child("title")) else { assert false; return }
+        let .Some(name) = sess.scene.rect_of(row.child("identity").child("name")) else { assert false; return }
+        assert std.f32.abs(name_header.x - name.x) < 1.0
+        let .Some(date_header) = sess.scene.rect_of(headers.child("col_date_modified").child("inner_date_modified").child("title")) else { assert false; return }
+        let .Some(date_cell) = sess.scene.rect_of(row.child("date_modified")) else { assert false; return }
+        assert std.f32.abs(date_header.x - (date_cell.x + list_cols_cell_insets(layout, 1u64).left)) < 1.0
+        let .Some(size_header) = sess.scene.rect_of(headers.child("col_size").child("inner_size").child("title")) else { assert false; return }
+        let .Some(size_cell) = sess.scene.rect_of(row.child("size")) else { assert false; return }
+        assert std.f32.abs((size_header.x + size_header.w) - (size_cell.x + size_cell.w - list_cols_cell_insets(layout, 2u64).right)) < 1.0
+        let .Some(stripe) = sess.scene.rect_of(row) else { assert false; return }
+        assert std.f32.abs(stripe.x - LIST_COL_INSET) < 1.0
+        for width in [140.0f32, 360.0, 1100.0] {
+            let narrow = list_cols_layout(s, width, LIST_COL_INSET)
+            let sum: f32 = 0.0
+            for w in narrow.widths { sum += w }
+            assert std.f32.abs(sum - (width - 2.0 * LIST_COL_INSET)) < 0.01
+        }
+    }
+}

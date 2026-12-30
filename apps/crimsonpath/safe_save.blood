@@ -1,0 +1,372 @@
+/// Safe, atomic, metadata-preserving file saves for CrimsonPath's built-in editor.
+///
+/// Carried over from Aorta (`core/disk.blood`) and adapted for macOS with Blood 0.0.26:
+/// - Opens existing targets with `OpenHow.ReadWriteNoFollow` so symlinks and non-regular files
+///   are refused without following links or truncating anything in place.
+/// - Compares live disk file identity (`FileId`) and exact content bytes before staging and
+///   again before publishing, catching external edits even when filesystem mtime resolution matches.
+/// - Stages replacement bytes in a private sibling temporary file (`AtomicFile.create`), copies
+///   macOS extended attributes (`_kMDItemUserTags`, `where_froms`, custom xattrs) and ACLs via
+///   `fcopyfile(3)` plus POSIX `0777` permission bits, syncs file data (`.Stable`), atomically
+///   swaps via `rename_os`, and syncs the parent directory.
+/// - Cleans up staged temporary files on every failure path via `errdefer`.
+namespace crimsonpath
+
+extern service CpSafeSave {
+    fn copy_metadata(src_fd: i32, dst_fd: i32) -> i32 = "cp_safesave_copy_metadata"
+    fn set_xattr(path: [u8], name: [u8], val: [u8]) -> i32 = "cp_safesave_set_xattr"
+    fn get_xattr(path: [u8], name: [u8], mut out: [u8]) -> i32 = "cp_safesave_get_xattr"
+}
+
+@derive(Eq, Show)
+pub enum PendingEditorSave {
+    WriteExisting { path: str, force_overwrite: bool }
+    SaveAs { dest_path: str }
+    SaveCopyUtf8 { dest_path: str }
+}
+
+@derive(Eq, Show)
+pub enum SafeSaveError {
+    /// Target bytes or file identity changed on disk since last load/save.
+    Conflict
+    /// Target does not exist (returned by `safe_save_existing`, which never creates files).
+    Missing
+    /// Expected original bytes were not valid UTF-8.
+    NotUtf8
+    /// Target is a symbolic link, directory, or other non-regular file.
+    NotRegular
+    /// Target has no write permission bits set.
+    ReadOnly
+    Io { error: std.sys.IoError }
+}
+
+@derive(Eq, Show, Copy)
+pub struct SafeSaved {
+    /// True when the parent directory was also synced after atomic rename.
+    pub durable: bool
+}
+
+@derive(Copy)
+priv struct SafeSaveTarget {
+    id: Option<std.sys.FileId>
+    mode: u16
+}
+
+priv struct SafeSaveStaged {
+    tmp: std.path.OsPath
+    target: SafeSaveTarget
+}
+
+priv fn safe_save_io_error(error: std.sys.IoError) -> SafeSaveError {
+    if error.kind is .NotFound { return .Missing }
+    if error.kind is .IsDir { return .NotRegular }
+    .Io { error: error.clone() }
+}
+
+priv fn safe_save_remove_quiet(path: std.path.OsPath) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_os(path)
+}
+
+priv fn safe_save_sync_parent(target: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    let .Some(dir) = target.parent_in(std.path.host_flavor()) else { return false }
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_bytes(dir))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Copies macOS xattrs (Finder `_kMDItemUserTags`, `where_froms`, etc.) and ACLs when both
+/// descriptors are real host descriptors (`std.sys.Fs.native_fd` is `Some`). No-op on `MemFs`.
+priv fn safe_save_copy_metadata_fds(src_fd: std.os.Fd, dst_fd: std.os.Fd) needs { std.sys.Fs, CpSafeSave } {
+    if !(std.os.target() is .MacOs) { return }
+    if std.sys.Fs.native_fd(src_fd).is_none() || std.sys.Fs.native_fd(dst_fd).is_none() {
+        return
+    }
+    let src_raw = src_fd.borrow().raw_fd()
+    let dst_raw = dst_fd.borrow().raw_fd()
+    let _ = CpSafeSave.copy_metadata(src_raw, dst_raw)
+}
+
+priv fn safe_save_read_target_open(path: str, expected_len: u64) -> (SafeSaveTarget, std.bytes.Bytes, std.os.Fd) needs { std.sys.Fs } fails { SafeSaveError } {
+    let named = try { std.sys.Fs.stat(path)? } catch { e => fail safe_save_io_error(e) }
+    if !(named.kind is .File) { fail SafeSaveError.NotRegular }
+    if named.mode != 0u16 && (named.mode & 146u16) == 0u16 { fail SafeSaveError.ReadOnly }
+    let fd = try { std.sys.Fs.open(path, .ReadWriteNoFollow)? } catch { e => fail safe_save_io_error(e) }
+    errdefer std.sys.close_quiet(move fd)
+    let opened = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail safe_save_io_error(e.with_path(path)) }
+    if !(opened.kind is .File) { fail SafeSaveError.NotRegular }
+    if opened.file_id() != named.file_id() || opened.len != expected_len {
+        fail SafeSaveError.Conflict
+    }
+    let found = try {
+        std.sys.Fs.read_regular_bounded_fd(fd, expected_len)?
+    } catch {
+        e => {
+            if e.kind is .Invalid { fail SafeSaveError.Conflict }
+            fail safe_save_io_error(e.with_path(path))
+        }
+    }
+    (SafeSaveTarget { id: opened.file_id(), mode: opened.mode }, move found, move fd)
+}
+
+priv fn safe_save_check_open(path: str, expected: [u8]) -> (SafeSaveTarget, std.os.Fd) needs { std.sys.Fs } fails { SafeSaveError } {
+    let (target, found, fd) = safe_save_read_target_open(path, expected.len)?
+    errdefer std.sys.close_quiet(move fd)
+    if found.view_of() != expected { fail SafeSaveError.Conflict }
+    (target, move fd)
+}
+
+priv fn safe_save_check(path: str, expected: [u8]) -> SafeSaveTarget needs { std.sys.Fs } fails { SafeSaveError } {
+    let (target, fd) = safe_save_check_open(path, expected)?
+    std.sys.close_quiet(move fd)
+    target
+}
+
+priv fn safe_save_write_beside(path: str, target: SafeSaveTarget, src_fd: std.os.Fd, bytes: [u8]) -> SafeSaveStaged needs { std.sys.Fs, CpSafeSave } fails { SafeSaveError } {
+    let permissions = (target.mode & 511u16).to_u32()
+    // Stage privately (0600) until the original file's permissions and metadata are applied.
+    let file = try { std.sys.AtomicFile.create(path, 384u32)? } catch { e => fail safe_save_io_error(e) }
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move file)
+    errdefer safe_save_remove_quiet(tmp)
+    let written: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        safe_save_copy_metadata_fds(src_fd, fd)
+        if permissions != 0u32 {
+            std.sys.set_file_mode(fd, permissions)?
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+        .None
+    } catch { e => .Some(e.with_path(path)) }
+    if written is .Some(e) {
+        std.sys.close_quiet(move fd)
+        fail safe_save_io_error(e)
+    }
+    try { std.sys.Fs.close(move fd)? } catch { e => fail safe_save_io_error(e.with_path(path)) }
+    SafeSaveStaged { tmp, target }
+}
+
+priv fn safe_save_write_beside_fs(path: str, target: SafeSaveTarget, bytes: [u8]) -> SafeSaveStaged needs { std.sys.Fs } fails { SafeSaveError } {
+    let permissions = (target.mode & 511u16).to_u32()
+    let file = try { std.sys.AtomicFile.create(path, 384u32)? } catch { e => fail safe_save_io_error(e) }
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move file)
+    errdefer safe_save_remove_quiet(tmp)
+    let written: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        if permissions != 0u32 {
+            std.sys.set_file_mode(fd, permissions)?
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+        .None
+    } catch { e => .Some(e.with_path(path)) }
+    if written is .Some(e) {
+        std.sys.close_quiet(move fd)
+        fail safe_save_io_error(e)
+    }
+    try { std.sys.Fs.close(move fd)? } catch { e => fail safe_save_io_error(e.with_path(path)) }
+    SafeSaveStaged { tmp, target }
+}
+
+priv fn safe_save_stage(path: str, expected: [u8], text: str) -> SafeSaveStaged needs { std.sys.Fs, CpSafeSave } fails { SafeSaveError } {
+    try { std.bytes.validate_utf8(expected)? } catch { std.Malformed { .. } => fail SafeSaveError.NotUtf8 }
+    let (target, src_fd) = safe_save_check_open(path, expected)?
+    defer std.sys.close_quiet(move src_fd)
+    safe_save_write_beside(path, target, src_fd, std.bytes.of_str(text))?
+}
+
+priv fn safe_save_stage_fs(path: str, expected: [u8], text: str) -> SafeSaveStaged needs { std.sys.Fs } fails { SafeSaveError } {
+    try { std.bytes.validate_utf8(expected)? } catch { std.Malformed { .. } => fail SafeSaveError.NotUtf8 }
+    let (target, src_fd) = safe_save_check_open(path, expected)?
+    defer std.sys.close_quiet(move src_fd)
+    safe_save_write_beside_fs(path, target, std.bytes.of_str(text))?
+}
+
+priv fn safe_save_publish(path: str, expected: [u8], staged: SafeSaveStaged) -> SafeSaved needs { std.sys.Fs } fails { SafeSaveError } {
+    let target = std.path.OsPath.from_str(path)
+    {
+        errdefer safe_save_remove_quiet(staged.tmp)
+        let now = safe_save_check(path, expected)?
+        if now.id != staged.target.id || now.mode != staged.target.mode {
+            fail SafeSaveError.Conflict
+        }
+        try { std.sys.Fs.rename_os(staged.tmp, target)? } catch { e => fail safe_save_io_error(e.with_path(path)) }
+    }
+    SafeSaved { durable: safe_save_sync_parent(target) }
+}
+
+/// Atomically replaces an existing regular UTF-8 file at `path` with `text` ONLY if its live
+/// disk contents still match `expected` byte-for-byte and its file identity did not change.
+/// Preserves macOS xattrs (`_kMDItemUserTags`, etc.), ACLs, and POSIX permissions.
+pub fn safe_save_existing(path: str, expected: [u8], text: str) -> SafeSaved needs { std.sys.Fs, CpSafeSave } fails { SafeSaveError } {
+    let staged = safe_save_stage(path, expected, text)?
+    safe_save_publish(path, expected, staged)?
+}
+
+/// Pure `std.sys.Fs` variant for headless unit tests without `CpSafeSave`.
+pub fn safe_save_existing_fs(path: str, expected: [u8], text: str) -> SafeSaved needs { std.sys.Fs } fails { SafeSaveError } {
+    let staged = safe_save_stage_fs(path, expected, text)?
+    safe_save_publish(path, expected, staged)?
+}
+
+/// Atomically writes `bytes` to `path`, creating the file when missing or replacing an existing
+/// regular file while preserving macOS xattrs, ACLs, and POSIX permissions.
+/// Always refuses symbolic links, directories, special files, and read-only existing targets.
+pub fn safe_save_or_create(path: str, bytes: [u8]) -> SafeSaved needs { std.sys.Fs, CpSafeSave } fails { SafeSaveError } {
+    let existing: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch { e => {
+        if e.kind is .NotFound { .None } else { fail safe_save_io_error(e) }
+    } }
+    let has_target = false
+    let permissions: u32 = 0u32
+    if existing is .Some(st) {
+        if !(st.kind is .File) { fail SafeSaveError.NotRegular }
+        if st.mode != 0u16 && (st.mode & 146u16) == 0u16 { fail SafeSaveError.ReadOnly }
+        has_target = true
+        permissions = (st.mode & 511u16).to_u32()
+    }
+    let src_fd_opt: Option<std.os.Fd> = if has_target {
+        let sfd = try { std.sys.Fs.open(path, .ReadWriteNoFollow)? } catch { e => fail safe_save_io_error(e) }
+        errdefer std.sys.close_quiet(move sfd)
+        let opened = try { std.sys.Fs.stat_fd(sfd)? } catch { e => fail safe_save_io_error(e.with_path(path)) }
+        if !(opened.kind is .File) { fail SafeSaveError.NotRegular }
+        permissions = (opened.mode & 511u16).to_u32()
+        .Some(move sfd)
+    } else {
+        .None
+    }
+    defer {
+        if move src_fd_opt is .Some(sfd) {
+            std.sys.close_quiet(move sfd)
+        }
+    }
+
+    let create_mode: u32 = if has_target { 384u32 } else { 420u32 }
+    let file = try { std.sys.AtomicFile.create(path, create_mode)? } catch { e => fail safe_save_io_error(e) }
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move file)
+    errdefer safe_save_remove_quiet(tmp)
+    let written: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        if src_fd_opt is .Some(sfd) {
+            safe_save_copy_metadata_fds(sfd, fd)
+        }
+        if permissions != 0u32 {
+            std.sys.set_file_mode(fd, permissions)?
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+        .None
+    } catch { e => .Some(e.with_path(path)) }
+    if written is .Some(e) {
+        std.sys.close_quiet(move fd)
+        fail safe_save_io_error(e)
+    }
+    try { std.sys.Fs.close(move fd)? } catch { e => fail safe_save_io_error(e.with_path(path)) }
+    let target = std.path.OsPath.from_str(path)
+    try { std.sys.Fs.rename_os(tmp, target)? } catch { e => fail safe_save_io_error(e.with_path(path)) }
+    SafeSaved { durable: safe_save_sync_parent(target) }
+}
+
+/// Pure `std.sys.Fs` variant for headless unit tests without `CpSafeSave`.
+pub fn safe_save_or_create_fs(path: str, bytes: [u8]) -> SafeSaved needs { std.sys.Fs } fails { SafeSaveError } {
+    let existing: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch { e => {
+        if e.kind is .NotFound { .None } else { fail safe_save_io_error(e) }
+    } }
+    let has_target = false
+    let permissions: u32 = 0u32
+    if existing is .Some(st) {
+        if !(st.kind is .File) { fail SafeSaveError.NotRegular }
+        if st.mode != 0u16 && (st.mode & 146u16) == 0u16 { fail SafeSaveError.ReadOnly }
+        has_target = true
+        permissions = (st.mode & 511u16).to_u32()
+    }
+    if has_target {
+        let sfd = try { std.sys.Fs.open(path, .ReadWriteNoFollow)? } catch { e => fail safe_save_io_error(e) }
+        defer std.sys.close_quiet(move sfd)
+        let opened = try { std.sys.Fs.stat_fd(sfd)? } catch { e => fail safe_save_io_error(e.with_path(path)) }
+        if !(opened.kind is .File) { fail SafeSaveError.NotRegular }
+        permissions = (opened.mode & 511u16).to_u32()
+    }
+
+    let create_mode: u32 = if has_target { 384u32 } else { 420u32 }
+    let file = try { std.sys.AtomicFile.create(path, create_mode)? } catch { e => fail safe_save_io_error(e) }
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move file)
+    errdefer safe_save_remove_quiet(tmp)
+    let written: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        if permissions != 0u32 {
+            std.sys.set_file_mode(fd, permissions)?
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+        .None
+    } catch { e => .Some(e.with_path(path)) }
+    if written is .Some(e) {
+        std.sys.close_quiet(move fd)
+        fail safe_save_io_error(e)
+    }
+    try { std.sys.Fs.close(move fd)? } catch { e => fail safe_save_io_error(e.with_path(path)) }
+    let target = std.path.OsPath.from_str(path)
+    try { std.sys.Fs.rename_os(tmp, target)? } catch { e => fail safe_save_io_error(e.with_path(path)) }
+    SafeSaved { durable: safe_save_sync_parent(target) }
+}
+
+/// Executes any deferred native metadata-preserving editor save queued during `update`.
+/// Called from `flush_editor_macos_ops` on the exact same main-loop turn so Finder tags
+/// (`_kMDItemUserTags`) and all other macOS xattrs/ACLs are copied atomically via `fcopyfile`.
+pub fn editor_flush_pending_safe_save(mut s: AppState) -> bool needs { std.sys.Fs, CpSafeSave } {
+    let .Some(job) = std.mem.take(mut s.editor.pending_disk_save) else { return false }
+    match move job {
+        .WriteExisting { path, force_overwrite } => {
+            if s.editor.encoding_lossy || s.editor.read_only {
+                push_toast(mut s, "File is read-only (non-UTF-8). Use Save Copy as UTF-8…", false)
+                return true
+            }
+            let prev = std.bytes.of_str(s.md_saved_text)
+            let save_err: Option<SafeSaveError> = try {
+                if force_overwrite {
+                    let _ = safe_save_or_create(path, std.bytes.of_str(s.md_text))?
+                } else {
+                    let _ = safe_save_existing(path, prev.view_of(), s.md_text)?
+                }
+                .None
+            } catch { e => .Some(e) }
+            if save_err is .Some(err) {
+                editor_handle_safe_save_error(mut s, path, err)
+                return true
+            }
+            editor_finish_write_disk_state(mut s, path, move prev)
+            let next = std.mem.replace(mut s.editor.pending_after_save, .None)
+            if next != .None {
+                editor_run_pending_action(mut s, move next)
+            }
+            true
+        }
+        .SaveAs { dest_path } => {
+            let old_draft = s.editor.draft_path.clone()
+            let save_err: Option<SafeSaveError> = try {
+                let _ = safe_save_or_create(dest_path, std.bytes.of_str(s.md_text))?
+                .None
+            } catch { e => .Some(e) }
+            if save_err is .Some(err) {
+                editor_handle_save_as_error(mut s, "Save As", err)
+                return true
+            }
+            editor_finish_save_as_state(mut s, dest_path, old_draft)
+            true
+        }
+        .SaveCopyUtf8 { dest_path } => {
+            let save_err: Option<SafeSaveError> = try {
+                let _ = safe_save_or_create(dest_path, std.bytes.of_str(s.md_text))?
+                .None
+            } catch { e => .Some(e) }
+            if save_err is .Some(err) {
+                editor_handle_save_as_error(mut s, "Save Copy", err)
+                return true
+            }
+            editor_open_file_unchecked(mut s, dest_path)
+            refresh_all_panes(mut s)
+            push_toast(mut s, "Saved UTF-8 copy: ${s.md_title}", false)
+            true
+        }
+    }
+}

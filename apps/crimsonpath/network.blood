@@ -1,0 +1,1379 @@
+namespace crimsonpath
+
+pub const NETWORK_EVT_NONE: i32 = 0
+pub const NETWORK_EVT_SERVICES_CHANGED: i32 = 1
+pub const NETWORK_EVT_MOUNT_DONE: i32 = 2
+pub const NETWORK_EVT_STATE_CHANGED: i32 = 3
+
+pub const NETWORK_MAX_RECENT: u64 = 20u64
+
+extern service CpNetwork {
+    fn init() -> i32 = "cp_network_init"
+    fn poll_event(mut out_kind: i32) -> i32 = "cp_network_poll_event"
+    fn start_browse(gen: u64) -> i32 = "cp_network_start_browse"
+    fn stop_browse() -> i32 = "cp_network_stop_browse"
+    fn is_browsing() -> i32 = "cp_network_is_browsing"
+    fn browse_status(mut out_buf: [u8]) -> i32 = "cp_network_browse_status"
+    fn list_services(mut out_buf: [u8]) -> i32 = "cp_network_list_services"
+    fn list_mounts(mut out_buf: [u8]) -> i32 = "cp_network_list_mounts"
+    fn connect_async(url: [u8], qa_mode: i32) -> i32 = "cp_network_connect_async"
+    fn cancel_connect() -> i32 = "cp_network_cancel_connect"
+    fn take_mount_result(mut out_ok: i32, mut out_canceled: i32, mut out_buf: [u8]) -> i32 = "cp_network_take_mount_result"
+}
+
+@derive(Eq, Show)
+pub struct NetworkService {
+    pub name: str = ""
+    pub service_type: str = ""
+    pub domain: str = "local."
+    pub scheme: str = "smb"
+    pub connect_url: str = ""
+}
+
+@derive(Eq, Show)
+pub struct NetworkMount {
+    pub name: str = ""
+    pub mount_path: str = ""
+    pub remote_url: str = ""
+    pub fs_type: str = ""
+    pub host: str = ""
+    pub ejectable: bool = true
+}
+
+@derive(Eq, Show)
+pub struct NetworkHostGroup {
+    pub name: str = ""
+    pub primary_scheme: str = "smb"
+    pub primary_url: str = ""
+    pub protocols_label: str = ""
+    pub screen_share_url: Option<str> = .None
+    pub mounted_path: Option<str> = .None
+}
+
+pub struct NetworkState {
+    pub wake_fd: Option<i32> = .None
+    pub native_ready: bool = false
+    pub browsing_active: bool = false
+    pub browse_gen: u64 = 0u64
+    pub browse_status: str = ""
+    pub browse_error: str = ""
+
+    pub services: Vec<NetworkService> = []
+    pub mounts: Vec<NetworkMount> = []
+    pub selected_key: str = ""
+
+    // Connect to Server (Cmd+K) dialog state
+    pub connect_open: bool = false
+    pub connect_input: str = ""
+    pub connect_selected_fav: Option<u64> = .None
+    pub connect_error: str = ""
+    pub connecting: bool = false
+    pub connecting_url: str = ""
+
+    // Deferred native actions processed in main loop
+    pub pending_connect_url: Option<str> = .None
+    pub pending_cancel_connect: bool = false
+    pub pending_refresh_mounts: bool = false
+}
+
+pub enum NetworkMsg {
+    OpenConnectDialog
+    CloseConnectDialog
+    SetConnectInput(str)
+    SubmitConnect
+    CancelConnect
+    ConnectToUrl(str)
+    SelectFavoriteServer(u64)
+    AddCurrentToFavorites
+    RemoveSelectedFavorite
+    RemoveFavoriteUrl(str)
+    PickRecentServer(str)
+    RemoveRecentServer(str)
+    ClearRecentServers
+    SelectNetworkItem(str)
+    ActivateMount(str)
+    ActivateHost(str)
+    EjectMount(str)
+    RefreshNetwork
+}
+
+// ---------- URL Validation & Password-Safe Sanitization ----------
+
+pub fn network_is_supported_scheme(scheme_lower: str) -> bool {
+    scheme_lower == "smb"
+        || scheme_lower == "afp"
+        || scheme_lower == "nfs"
+        || scheme_lower == "cifs"
+        || scheme_lower == "vnc"
+        || scheme_lower == "rfb"
+}
+
+/// Validates a server URL and strips any embedded `:password` from userinfo so CrimsonPath
+/// NEVER stores, logs, or forwards network passwords. Returns `(ok, sanitized_url, error_msg)`.
+pub fn network_validate_and_sanitize_url(raw: str) -> (bool, str, str) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return (false, "", "Enter a server address such as smb://server.local/share")
+    }
+    if trimmed.contains(" ") || trimmed.contains("\t") || trimmed.contains("\n") || trimmed.contains("\r") {
+        return (false, "", "Server address cannot contain spaces or line breaks.")
+    }
+    let sep_idx = trimmed.find("://") catch {
+        NotFound { .. } => return (false, "", "Include a protocol prefix: smb://, afp://, nfs://, cifs://, or vnc://")
+    }
+    if sep_idx == 0u64 {
+        return (false, "", "Missing protocol prefix before ://")
+    }
+    let scheme = cp.core.ascii_lower(trimmed[0u64..sep_idx].clone())
+    if !network_is_supported_scheme(scheme) {
+        return (false, "", "Unsupported protocol '${scheme}://'. Use smb://, afp://, nfs://, cifs://, or vnc://")
+    }
+    let rest = trimmed[(sep_idx + 3u64)..].clone()
+    if rest.is_empty() {
+        return (false, "", "Enter a server hostname or IP address after ${scheme}://")
+    }
+
+    // Split authority and path
+    let slash_pos = rest.find("/") catch { NotFound { .. } => rest.len() }
+    let authority = rest[0u64..slash_pos].clone()
+    let path_part = if slash_pos < rest.len() { rest[slash_pos..].clone() } else { "" }
+    if authority.is_empty() {
+        return (false, "", "Enter a server hostname or IP address after ${scheme}://")
+    }
+
+    // Strip any password in `user:password@host` (preserve optional username only).
+    let clean_authority = authority.clone()
+    let at_pos_opt = (try authority.find("@")).ok()
+    if at_pos_opt is .Some(at_idx) {
+        let userinfo = authority[0u64..at_idx].clone()
+        let hostport = authority[(at_idx + 1u64)..].clone()
+        if hostport.is_empty() {
+            return (false, "", "Enter a server hostname after '@'")
+        }
+        let colon_opt = (try userinfo.find(":")).ok()
+        let clean_user = match colon_opt {
+            .Some(ci) => userinfo[0u64..ci].clone()
+            .None => userinfo
+        }
+        clean_authority = if clean_user.is_empty() {
+            hostport
+        } else {
+            "${clean_user}@${hostport}"
+        }
+    }
+
+    // Check host is non-empty (not just ":445")
+    let host_check = clean_authority.clone()
+    if host_check.contains("@") {
+        let ai = host_check.find("@") catch { NotFound { .. } => 0u64 }
+        host_check = host_check[(ai + 1u64)..].clone()
+    }
+    if host_check.is_empty() || host_check.starts_with(":") {
+        return (false, "", "Enter a valid server hostname or IP address.")
+    }
+
+    (true, "${scheme}://${clean_authority}${path_part}", "")
+}
+
+pub fn network_extract_host(url: str) -> str {
+    let sep_idx = url.find("://") catch { NotFound { .. } => return "" }
+    let rest = url[(sep_idx + 3u64)..].clone()
+    let slash_pos = rest.find("/") catch { NotFound { .. } => rest.len() }
+    let auth = rest[0u64..slash_pos].clone()
+    let hostport = match (try auth.find("@")).ok() {
+        .Some(ai) => auth[(ai + 1u64)..].clone()
+        .None => auth
+    }
+    if hostport.starts_with("[") {
+        let rb = hostport.find("]") catch { NotFound { .. } => hostport.len() }
+        return hostport[0u64..std.num.min(rb + 1u64, hostport.len())].clone()
+    }
+    let cp = hostport.find(":") catch { NotFound { .. } => hostport.len() }
+    hostport[0u64..cp].clone()
+}
+
+pub fn network_protocol_label(scheme_or_fs: str) -> str {
+    let low = cp.core.ascii_lower(scheme_or_fs.trim())
+    if low == "smb" || low == "smbfs" || low == "cifs" { return "SMB" }
+    if low == "afp" || low == "afpfs" { return "AFP" }
+    if low == "nfs" || low == "nfs4" { return "NFS" }
+    if low == "vnc" || low == "rfb" { return "Screen Sharing" }
+    if low == "webdav" { return "WebDAV" }
+    if low.is_empty() { "Network" } else { low }
+}
+
+priv fn network_scheme_priority(scheme: str) -> u8 {
+    let low = cp.core.ascii_lower(scheme)
+    if low == "smb" || low == "cifs" { 0u8 }
+    else if low == "afp" { 1u8 }
+    else if low == "nfs" { 2u8 }
+    else { 3u8 }
+}
+
+// ---------- Parsing Native TSV Snapshots ----------
+
+pub fn parse_network_services_tsv(raw: str) -> Vec<NetworkService> {
+    let out: Vec<NetworkService> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let cols = trimmed.split("\t")
+        if cols.len() < 5u64 { continue }
+        let name = cols[0u64].trim()
+        let service_type = cols[1u64].trim()
+        let domain = cols[2u64].trim()
+        let scheme = cp.core.ascii_lower(cols[3u64].trim())
+        let connect_url = cols[4u64].trim()
+        if name.is_empty() || connect_url.is_empty() { continue }
+        out.push(NetworkService { name, service_type, domain, scheme, connect_url })
+    }
+    out
+}
+
+pub fn parse_network_mounts_tsv(raw: str) -> Vec<NetworkMount> {
+    let out: Vec<NetworkMount> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let cols = trimmed.split("\t")
+        if cols.len() < 6u64 { continue }
+        let name = cols[0u64].trim()
+        let mount_path = places_clean_path(cols[1u64])
+        let remote_url = cols[2u64].trim()
+        let fs_type = cols[3u64].trim()
+        let host = cols[4u64].trim()
+        let ejectable = cols[5u64].trim() != "0"
+        if name.is_empty() || mount_path.is_empty() { continue }
+        out.push(NetworkMount { name, mount_path, remote_url, fs_type, host, ejectable })
+    }
+    out
+}
+
+priv fn network_host_stem(raw: str) -> str {
+    let low = cp.core.ascii_lower(raw.trim())
+    let no_local = if low.ends_with(".local.") {
+        low[0u64..(low.len() - 7u64)].clone()
+    } else if low.ends_with(".local") {
+        low[0u64..(low.len() - 6u64)].clone()
+    } else {
+        low
+    }
+    no_local.replace(" ", "-")
+}
+
+/// Finds a mounted network volume whose host or share name matches a discovered Bonjour host.
+pub fn network_find_mount_for_host(mounts: Vec<NetworkMount>, host_name: str) -> Option<str> {
+    let target_raw = cp.core.ascii_lower(host_name.trim())
+    let target_stem = network_host_stem(host_name)
+    if target_raw.is_empty() { return .None }
+    for m in mounts {
+        let mh = network_host_stem(m.host)
+        let mn = cp.core.ascii_lower(m.name.trim())
+        if (!mh.is_empty() && (mh == target_stem || mh == target_raw))
+            || (!mn.is_empty() && mn == target_raw)
+        {
+            return .Some(m.mount_path.clone())
+        }
+    }
+    .None
+}
+
+/// Groups discovered Bonjour services by host name (preferring SMB > AFP > Screen Sharing).
+pub fn network_group_services(services: Vec<NetworkService>, mounts: Vec<NetworkMount>) -> Vec<NetworkHostGroup> {
+    let groups: Vec<NetworkHostGroup> = []
+    for svc in services {
+        let key = cp.core.ascii_lower(svc.name.trim())
+        let found_idx: Option<u64> = .None
+        for gi in 0u64..groups.len() {
+            if cp.core.ascii_lower(groups[gi].name.trim()) == key {
+                found_idx = .Some(gi)
+                break
+            }
+        }
+        let lbl = network_protocol_label(svc.scheme)
+        if found_idx is .Some(gi) {
+            if !groups[gi].protocols_label.contains(lbl) {
+                groups[gi].protocols_label = "${groups[gi].protocols_label} · ${lbl}"
+            }
+            if svc.scheme == "vnc" || svc.scheme == "rfb" {
+                if groups[gi].screen_share_url.is_none() {
+                    groups[gi].screen_share_url = .Some(svc.connect_url.clone())
+                }
+            }
+            if network_scheme_priority(svc.scheme) < network_scheme_priority(groups[gi].primary_scheme) {
+                groups[gi].primary_scheme = svc.scheme.clone()
+                groups[gi].primary_url = svc.connect_url.clone()
+            }
+        } else {
+            let ss_url: Option<str> = if svc.scheme == "vnc" || svc.scheme == "rfb" {
+                .Some(svc.connect_url.clone())
+            } else {
+                .None
+            }
+            let mounted = network_find_mount_for_host(mounts, svc.name)
+            groups.push(NetworkHostGroup {
+                name: svc.name.clone(),
+                primary_scheme: svc.scheme.clone(),
+                primary_url: svc.connect_url.clone(),
+                protocols_label: lbl,
+                screen_share_url: ss_url,
+                mounted_path: mounted,
+            })
+        }
+    }
+    groups
+}
+
+/// Keeps `s.network.mounts` coordinated with `s.places.volumes` without duplicating entries.
+pub fn network_sync_mounts_from_places(mut s: AppState) {
+    // Keep any mount whose path is still in places.volumes (if places has volumes) or was explicitly set
+    let existing_by_path: Map<str, NetworkMount> = Map.new()
+    for m in s.network.mounts {
+        existing_by_path.insert(places_clean_path(m.mount_path), m.clone())
+    }
+    let merged: Vec<NetworkMount> = []
+    let seen: Vec<str> = []
+    for vol in s.places.volumes {
+        if !vol.is_network { continue }
+        let vp = places_clean_path(vol.path)
+        if vp.is_empty() || seen.contains(vp) { continue }
+        seen.push(vp.clone())
+        match existing_by_path.lookup(vp) {
+            .Some(m) => {
+                let updated = m.clone()
+                updated.name = vol.name.clone()
+                updated.ejectable = vol.ejectable
+                merged.push(updated)
+            }
+            .None => {
+                merged.push(NetworkMount {
+                    name: vol.name.clone(),
+                    mount_path: vp,
+                    remote_url: "",
+                    fs_type: "",
+                    host: "",
+                    ejectable: vol.ejectable,
+                })
+            }
+        }
+    }
+    // Preserve native mounts that haven't appeared in places.volumes yet (deduplicated by mount_path).
+    for m in s.network.mounts {
+        let mp = places_clean_path(m.mount_path)
+        if !mp.is_empty() && !seen.contains(mp) && !s.places.native_ready {
+            seen.push(mp)
+            merged.push(m.clone())
+        }
+    }
+    s.network.mounts = merged
+}
+
+// ---------- Recent & Favorite Server Persistence ----------
+
+pub fn network_record_recent_server(mut s: AppState, raw_url: str) needs { std.sys.Fs } {
+    let (ok, clean, _) = network_validate_and_sanitize_url(raw_url)
+    if !ok { return }
+    let low = cp.core.ascii_lower(clean)
+    let next: Vec<str> = [clean.clone()]
+    for item in s.settings.recent_servers {
+        if cp.core.ascii_lower(item) != low && next.len() < NETWORK_MAX_RECENT {
+            next.push(item.clone())
+        }
+    }
+    s.settings.recent_servers = next
+    persist_settings(s)
+}
+
+pub fn network_remove_recent_server(mut s: AppState, url: str) needs { std.sys.Fs } {
+    let low = cp.core.ascii_lower(url.trim())
+    let next: Vec<str> = []
+    for item in s.settings.recent_servers {
+        if cp.core.ascii_lower(item) != low {
+            next.push(item.clone())
+        }
+    }
+    if next.len() != s.settings.recent_servers.len() {
+        s.settings.recent_servers = next
+        persist_settings(s)
+    }
+}
+
+pub fn network_clear_recent_servers(mut s: AppState) needs { std.sys.Fs } {
+    if !s.settings.recent_servers.is_empty() {
+        s.settings.recent_servers = []
+        persist_settings(s)
+    }
+}
+
+pub fn network_add_favorite_server(mut s: AppState, raw_url: str) -> bool needs { std.sys.Fs } {
+    let (ok, clean, err) = network_validate_and_sanitize_url(raw_url)
+    if !ok {
+        s.network.connect_error = err
+        return false
+    }
+    let low = cp.core.ascii_lower(clean)
+    for fi in 0u64..s.settings.favorite_servers.len() {
+        if cp.core.ascii_lower(s.settings.favorite_servers[fi]) == low {
+            s.network.connect_selected_fav = .Some(fi)
+            s.network.connect_error = ""
+            return true
+        }
+    }
+    s.settings.favorite_servers.push(clean.clone())
+    s.network.connect_selected_fav = .Some(s.settings.favorite_servers.len() - 1u64)
+    s.network.connect_error = ""
+    persist_settings(s)
+    true
+}
+
+pub fn network_remove_favorite_at(mut s: AppState, idx: u64) needs { std.sys.Fs } {
+    if idx >= s.settings.favorite_servers.len() { return }
+    let next: Vec<str> = []
+    for i in 0u64..s.settings.favorite_servers.len() {
+        if i != idx {
+            next.push(s.settings.favorite_servers[i].clone())
+        }
+    }
+    s.settings.favorite_servers = next
+    if s.settings.favorite_servers.is_empty() {
+        s.network.connect_selected_fav = .None
+    } else if idx >= s.settings.favorite_servers.len() {
+        s.network.connect_selected_fav = .Some(s.settings.favorite_servers.len() - 1u64)
+    } else {
+        s.network.connect_selected_fav = .Some(idx)
+    }
+    persist_settings(s)
+}
+
+pub fn network_remove_favorite_url(mut s: AppState, url: str) needs { std.sys.Fs } {
+    let low = cp.core.ascii_lower(url.trim())
+    for i in 0u64..s.settings.favorite_servers.len() {
+        if cp.core.ascii_lower(s.settings.favorite_servers[i]) == low {
+            network_remove_favorite_at(mut s, i)
+            return
+        }
+    }
+}
+
+// ---------- Discovery Lifecycle & Window Visibility ----------
+
+/// True iff at least one open window is currently displaying `finder://network` in its active tab.
+pub fn network_any_pane_open(s: AppState) -> bool {
+    if s.active_tab == .Folder {
+        for pane in s.panes {
+            if pane.path == finder_network_uri() {
+                return true
+            }
+        }
+    }
+    for w in s.win_mgr.windows {
+        if w.id == s.win_mgr.active_win { continue }
+        if w.active_tab_idx < w.tabs.len() {
+            let tab = w.tabs[w.active_tab_idx]
+            if tab.active_tab == .Folder {
+                for pane in tab.panes {
+                    if pane.path == finder_network_uri() {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub enum NetworkMountOutcome {
+    Connected(str)
+    Canceled
+    Failed(str)
+}
+
+/// Applies the result of a mount / connect attempt cleanly (used by both native callbacks and unit tests).
+pub fn network_handle_mount_result(
+    mut s: AppState,
+    url: str,
+    outcome: NetworkMountOutcome,
+) needs { std.sys.Fs } {
+    s.network.connecting = false
+    s.network.connecting_url = ""
+    match outcome {
+        .Canceled => {
+            s.network.connect_error = ""
+        }
+        .Connected(mount_path) => {
+            s.network.connect_error = ""
+            s.network.connect_open = false
+            let clean_mp = places_clean_path(mount_path)
+            if !clean_mp.is_empty() && dir_exists(clean_mp) {
+                navigate_pane_to(mut s, s.active_pane_idx, clean_mp)
+                push_toast(mut s, "Connected to ${cp.core.path_basename(clean_mp)}", false)
+            } else {
+                let host = network_extract_host(url)
+                let lbl = if host.is_empty() { url } else { host }
+                if cp.core.ascii_lower(url).starts_with("vnc://") || cp.core.ascii_lower(url).starts_with("rfb://") {
+                    push_toast(mut s, "Opened Screen Sharing for ${lbl}", false)
+                } else {
+                    push_toast(mut s, "Connected to ${lbl}", false)
+                }
+            }
+            s.places.pending_refresh_volumes = true
+            s.network.pending_refresh_mounts = true
+        }
+        .Failed(err_msg) => {
+            let msg = if err_msg.trim().is_empty() {
+                "Could not connect to ${url}."
+            } else {
+                err_msg.trim()
+            }
+            s.network.connect_error = msg.clone()
+            push_toast(mut s, msg, false)
+        }
+    }
+}
+
+pub fn network_close_overlays(mut s: AppState) {
+    if s.network.connecting {
+        s.network.pending_cancel_connect = true
+        s.network.connecting = false
+        s.network.connecting_url = ""
+    }
+    s.network.connect_open = false
+    s.network.connect_error = ""
+}
+
+// ---------- TEA Message Handling ----------
+
+pub fn handle_network_msg(mut s: AppState, move msg: NetworkMsg) needs { std.sys.Fs } {
+    match move msg {
+        .OpenConnectDialog => {
+            close_transient_menus(mut s)
+            s.network.connect_open = true
+            s.network.connect_error = ""
+            if s.network.connect_input.trim().is_empty() {
+                if !s.settings.recent_servers.is_empty() {
+                    s.network.connect_input = s.settings.recent_servers[0u64].clone()
+                } else if !s.settings.favorite_servers.is_empty() {
+                    s.network.connect_input = s.settings.favorite_servers[0u64].clone()
+                }
+            }
+        }
+        .CloseConnectDialog => {
+            network_close_overlays(mut s)
+        }
+        .SetConnectInput(text) => {
+            s.network.connect_input = text
+            s.network.connect_error = ""
+        }
+        .SubmitConnect => {
+            let (ok, clean, err) = network_validate_and_sanitize_url(s.network.connect_input)
+            if !ok {
+                s.network.connect_error = err
+                return
+            }
+            s.network.connect_input = clean.clone()
+            s.network.connect_error = ""
+            network_record_recent_server(mut s, clean)
+            s.network.connecting = true
+            s.network.connecting_url = clean.clone()
+            s.network.pending_connect_url = .Some(clean)
+        }
+        .CancelConnect => {
+            s.network.connecting = false
+            s.network.connecting_url = ""
+            s.network.pending_connect_url = .None
+            s.network.pending_cancel_connect = true
+        }
+        .ConnectToUrl(raw_url) => {
+            let (ok, clean, err) = network_validate_and_sanitize_url(raw_url)
+            if !ok {
+                s.network.connect_error = err.clone()
+                push_toast(mut s, err, false)
+                return
+            }
+            network_record_recent_server(mut s, clean)
+            s.network.connecting = true
+            s.network.connecting_url = clean.clone()
+            s.network.connect_error = ""
+            s.network.pending_connect_url = .Some(clean)
+        }
+        .SelectFavoriteServer(idx) => {
+            if idx < s.settings.favorite_servers.len() {
+                s.network.connect_selected_fav = .Some(idx)
+                s.network.connect_input = s.settings.favorite_servers[idx].clone()
+                s.network.connect_error = ""
+            }
+        }
+        .AddCurrentToFavorites => {
+            let _ = network_add_favorite_server(mut s, s.network.connect_input)
+        }
+        .RemoveSelectedFavorite => {
+            if s.network.connect_selected_fav is .Some(idx) {
+                network_remove_favorite_at(mut s, idx)
+            } else if !s.network.connect_input.trim().is_empty() {
+                network_remove_favorite_url(mut s, s.network.connect_input)
+            }
+        }
+        .RemoveFavoriteUrl(url) => {
+            network_remove_favorite_url(mut s, url)
+        }
+        .PickRecentServer(url) => {
+            s.network.connect_input = url
+            s.network.connect_error = ""
+        }
+        .RemoveRecentServer(url) => {
+            network_remove_recent_server(mut s, url)
+        }
+        .ClearRecentServers => {
+            network_clear_recent_servers(mut s)
+        }
+        .SelectNetworkItem(key) => {
+            s.network.selected_key = key
+        }
+        .ActivateMount(mount_path) => {
+            let clean = places_clean_path(mount_path)
+            if !clean.is_empty() && dir_exists(clean) {
+                navigate_pane_to(mut s, s.active_pane_idx, clean)
+            } else {
+                push_toast(mut s, "Share is no longer mounted: ${clean}", false)
+                s.places.pending_refresh_volumes = true
+                s.network.pending_refresh_mounts = true
+            }
+        }
+        .ActivateHost(host_name) => {
+            let groups = network_group_services(s.network.services, s.network.mounts)
+            let low = cp.core.ascii_lower(host_name.trim())
+            for g in groups {
+                if cp.core.ascii_lower(g.name.trim()) == low {
+                    if g.mounted_path is .Some(mp) && dir_exists(mp) {
+                        navigate_pane_to(mut s, s.active_pane_idx, mp)
+                        return
+                    }
+                    let (ok, clean, err) = network_validate_and_sanitize_url(g.primary_url)
+                    if ok {
+                        network_record_recent_server(mut s, clean)
+                        s.network.connecting = true
+                        s.network.connecting_url = clean.clone()
+                        s.network.pending_connect_url = .Some(clean)
+                    } else if !err.is_empty() {
+                        push_toast(mut s, err, false)
+                    }
+                    return
+                }
+            }
+        }
+        .EjectMount(mount_path) => {
+            let clean = places_clean_path(mount_path)
+            if clean.is_empty() { return }
+            if s.places.ejecting_paths.contains(clean) { return }
+            if !s.places.pending_eject_paths.contains(clean) {
+                s.places.pending_eject_paths.push(clean)
+            }
+        }
+        .RefreshNetwork => {
+            s.places.pending_refresh_volumes = true
+            s.network.pending_refresh_mounts = true
+            if s.network.browsing_active {
+                s.network.browse_gen += 1u64
+                s.network.browsing_active = false
+            }
+        }
+    }
+}
+
+// ---------- Native Runtime Flush & Event Drain ----------
+
+pub fn network_refresh_services_now(mut s: AppState) needs { CpNetwork } {
+    if !s.network.native_ready { return }
+    let buf = std.Vec.zeroed_u8(65536u64)
+    let n = CpNetwork.list_services(mut buf.view_of_mut())
+    if n > 0 {
+        let raw = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        s.network.services = parse_network_services_tsv(raw)
+    } else {
+        s.network.services = []
+    }
+    let sbuf = std.Vec.zeroed_u8(1024u64)
+    let sn = CpNetwork.browse_status(mut sbuf.view_of_mut())
+    if sn > 0 {
+        let raw_st = std.text.from_utf8_lossy(sbuf.view_of()[..sn.to_u64()])
+        let cols = raw_st.split("\t")
+        s.network.browse_status = if cols.len() >= 1u64 { cols[0u64].trim() } else { "" }
+        s.network.browse_error = if cols.len() >= 2u64 { cols[1u64].trim() } else { "" }
+    }
+}
+
+pub fn network_refresh_mounts_now(mut s: AppState) needs { CpNetwork } {
+    if !s.network.native_ready {
+        network_sync_mounts_from_places(mut s)
+        return
+    }
+    let buf = std.Vec.zeroed_u8(65536u64)
+    let n = CpNetwork.list_mounts(mut buf.view_of_mut())
+    if n > 0 {
+        let raw = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        s.network.mounts = parse_network_mounts_tsv(raw)
+    } else {
+        s.network.mounts = []
+    }
+    // Also pull any network volumes reported by CpPlaces that weren't in list_mounts
+    for vol in s.places.volumes {
+        if !vol.is_network { continue }
+        let vp = places_clean_path(vol.path)
+        let present = for m in s.network.mounts {
+            if places_clean_path(m.mount_path) == vp { break true }
+        } else {
+            false
+        }
+        if !present && !vp.is_empty() {
+            s.network.mounts.push(NetworkMount {
+                name: vol.name.clone(),
+                mount_path: vp,
+                remote_url: "",
+                fs_type: "",
+                host: "",
+                ejectable: vol.ejectable,
+            })
+        }
+    }
+}
+
+pub fn drain_network_bridge_events(
+    mut s: AppState,
+    mut r: ui.app.Runner<WinId, AppMsg>,
+) needs { std.sys.Fs, CpNetwork } {
+    if !s.network.native_ready { return }
+    let kind: i32 = 0
+    let changed = false
+
+    while CpNetwork.poll_event(mut kind) != 0 {
+        if kind == NETWORK_EVT_SERVICES_CHANGED || kind == NETWORK_EVT_STATE_CHANGED {
+            if s.network.browsing_active {
+                network_refresh_services_now(mut s)
+                changed = true
+            }
+        } else if kind == NETWORK_EVT_MOUNT_DONE {
+            let ok_i: i32 = 0
+            let can_i: i32 = 0
+            let buf = std.Vec.zeroed_u8(4096u64)
+            while true {
+                let n = CpNetwork.take_mount_result(mut ok_i, mut can_i, mut buf.view_of_mut())
+                if n <= 0 { break }
+                let raw = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+                let cols = raw.split("\t")
+                let url = if cols.len() >= 1u64 { cols[0u64].trim() } else { "" }
+                let mp = if cols.len() >= 2u64 { cols[1u64].trim() } else { "" }
+                let err = if cols.len() >= 3u64 { cols[2u64].trim() } else { "" }
+                let outcome: NetworkMountOutcome = if can_i != 0 {
+                    .Canceled
+                } else if ok_i != 0 {
+                    .Connected(mp)
+                } else {
+                    .Failed(err)
+                }
+                network_handle_mount_result(mut s, url, outcome)
+                changed = true
+            }
+        }
+    }
+
+    if changed {
+        r.invalidate_all()
+    }
+}
+
+/// Synchronizes Bonjour browsing lifecycle (starts ONLY when `finder://network` is open,
+/// stops and frees browsers immediately when navigating away or closing the window)
+/// and dispatches pending connect/cancel/mount-refresh operations.
+pub fn flush_network_runtime(mut s: AppState) -> bool needs { CpNetwork } {
+    if !s.network.native_ready { return false }
+    let changed = false
+
+    let want_browse = network_any_pane_open(s)
+    if want_browse && !s.network.browsing_active {
+        s.network.browse_gen += 1u64
+        let rc = CpNetwork.start_browse(s.network.browse_gen)
+        s.network.browsing_active = rc > 0
+        s.network.browse_status = if rc > 0 { "scanning" } else { "error" }
+        s.network.browse_error = ""
+        network_refresh_mounts_now(mut s)
+        changed = true
+    } else if !want_browse && s.network.browsing_active {
+        let _ = CpNetwork.stop_browse()
+        s.network.browsing_active = false
+        s.network.browse_status = ""
+        s.network.browse_error = ""
+        s.network.services.clear()
+        changed = true
+    }
+
+    if s.network.pending_refresh_mounts {
+        s.network.pending_refresh_mounts = false
+        if want_browse || !s.network.mounts.is_empty() {
+            network_refresh_mounts_now(mut s)
+            changed = true
+        }
+    }
+
+    if s.network.pending_cancel_connect {
+        s.network.pending_cancel_connect = false
+        let _ = CpNetwork.cancel_connect()
+        changed = true
+    }
+
+    if std.mem.take(mut s.network.pending_connect_url) is .Some(url) {
+        let ub = std.bytes.of_str(url)
+        let qa_i: i32 = if s.qa_audit_mode { 1 } else { 0 }
+        let rc = CpNetwork.connect_async(ub.view_of(), qa_i)
+        if rc == -2 {
+            // QA mode intentionally refuses to contact real LAN hosts.
+            s.network.connecting = false
+            s.network.connecting_url = ""
+            s.network.connect_error = "Network connections are disabled in QA audit mode."
+        } else if rc < 0 {
+            s.network.connecting = false
+            s.network.connecting_url = ""
+            s.network.connect_error = "Invalid server address: ${url}"
+        }
+        changed = true
+    }
+
+    changed
+}
+
+// ---------- UI: Network Page (`finder://network`) ----------
+
+priv fn net_pill_badge(mut v: ui.View<AppMsg>, key: str, label: str, bg: ui.Color, fg: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        color: .Some(fg),
+        corners: .Capsule,
+        pad: ui.Insets.xy(8.0, 2.0),
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+    })
+    v.row(key, ui.Box { style: st, w: ui.Sizing.hug(), h: ui.Sizing.hug(), align: .Center }) { mut v =>
+        v.text("lbl", label, st)
+    }
+}
+
+priv fn net_action_btn(mut v: ui.View<AppMsg>, th: Theme, key: str, label: str, primary: bool, move msg: AppMsg) {
+    let bg = if primary { th.primary_fill } else { th.card_alt_bg }
+    let hov = if primary { th.accent_bright } else { th.card_hover }
+    let prs = if primary { th.primary_fill } else { th.text.with_alpha(0.16) }
+    let fg = if primary { th.on_accent } else { th.text }
+    let bdr = if primary { th.on_accent.with_alpha(0.18) } else { th.text.with_alpha(0.13) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(hov),
+        pressed_bg: .Some(prs),
+        color: .Some(fg),
+        border: .Some(bdr),
+        border_w: 0.75,
+        corners: .Capsule,
+        pad: ui.Insets.xy(11.0, 5.0),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+pub fn draw_network_pane(
+    s: AppState,
+    _pane: PaneState,
+    _idx: u64,
+    _width: f32,
+    mut v: ui.View<AppMsg>,
+) {
+    let th = s.theme
+    let mounts = s.network.mounts
+    let groups = network_group_services(s.network.services, mounts)
+
+    // Header bar
+    let bar_bg = v.style(ui.Style { bg: .Some(th.card_alt_bg) })
+    v.col("net_header_wrap", ui.Box { style: bar_bg }) { mut v =>
+        v.row("net_header", ui.Box { h: ui.Sizing.fixed(44.0), align: .Center, justify: .SpaceBetween, gap: 10.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            v.row("net_title_group", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.system_symbol("globe", "network", 18.0, 15.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: th.accent })
+                chrome_text_cap(mut v, "heading", "Network", ui.Sizing.hug(), th.text, 14.0, ui.FACE_SEMIBOLD)
+                let status_lbl = if s.network.browse_status == "denied" {
+                    "Permission Needed"
+                } else if s.network.browse_status == "waiting" {
+                    "Waiting for Network…"
+                } else if s.network.browsing_active && s.network.browse_status == "scanning" && groups.is_empty() {
+                    "Scanning local network…"
+                } else if s.network.browsing_active {
+                    "Bonjour Active"
+                } else {
+                    "Local Network"
+                }
+                let pill_bg = if s.network.browse_status == "denied" {
+                    th.danger.with_alpha(0.16)
+                } else if s.network.browsing_active {
+                    th.accent_soft
+                } else {
+                    th.card_bg
+                }
+                let pill_fg = if s.network.browse_status == "denied" {
+                    th.danger
+                } else if s.network.browsing_active {
+                    th.accent_bright
+                } else {
+                    th.text_muted
+                }
+                net_pill_badge(mut v, "browse_pill", status_lbl, pill_bg, pill_fg)
+            }
+            v.row("net_actions", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 8.0 }) { mut v =>
+                net_action_btn(mut v, th, "refresh_net", "Refresh", false, .Network(.RefreshNetwork))
+                net_action_btn(mut v, th, "connect_server_btn", "Connect to Server… (⌘K)", true, .Network(.OpenConnectDialog))
+            }
+        }
+        chrome_rule(mut v, th)
+    }
+
+    // Active connection progress banner
+    if s.network.connecting {
+        let prog_bg = v.style(ui.Style { bg: .Some(th.accent_soft) })
+        v.col("net_connecting_wrap", ui.Box { style: prog_bg }) { mut v =>
+            v.row("net_connecting_row", ui.Box { h: ui.Sizing.fixed(36.0), align: .Center, justify: .SpaceBetween, gap: 10.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                chrome_text_cap(mut v, "msg", "Connecting to ${s.network.connecting_url}…", ui.Sizing.fill(), th.text, 12.5, ui.FACE_MEDIUM)
+                net_action_btn(mut v, th, "cancel_connect", "Cancel", false, .Network(.CancelConnect))
+            }
+            chrome_rule(mut v, th)
+        }
+    }
+
+    // Permission / browse error notice
+    if !s.network.browse_error.is_empty() {
+        let err_bg = v.style(ui.Style { bg: .Some(th.danger.with_alpha(0.10)) })
+        v.col("net_err_wrap", ui.Box { style: err_bg }) { mut v =>
+            v.row("net_err_row", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+                v.system_symbol("warn", "exclamationmark.triangle.fill", 15.0, 13.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: th.danger })
+                chrome_text_cap(mut v, "err_txt", s.network.browse_error.clone(), ui.Sizing.fill(), th.text, 12.0, ui.FACE_REGULAR)
+            }
+            chrome_rule(mut v, th)
+        }
+    }
+
+    // Main scrollable body
+    v.scroll("network_body", ui.Box { h: ui.Sizing.fill(), gap: 18.0, pad: ui.Insets.all(18.0) }) { mut v =>
+        // 1. Connected Network Shares (Mounted /Volumes)
+        v.col("connected_section", ui.Box { gap: 8.0 }) { mut v =>
+            v.row("connected_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                chrome_text_cap(mut v, "lbl", "CONNECTED SERVERS (${mounts.len()})", ui.Sizing.hug(), th.text_muted, 11.0, ui.FACE_SEMIBOLD)
+                if !mounts.is_empty() {
+                    chrome_text_cap(mut v, "hint", "Double-click to open", ui.Sizing.hug(), th.text_muted, 11.0, ui.FACE_REGULAR)
+                }
+            }
+            if mounts.is_empty() {
+                let empty_st = v.style(ui.Style {
+                    bg: .Some(th.card_bg),
+                    border: .Some(chrome_soft_divider(th)),
+                    border_w: 0.75,
+                    corners: .Squircle,
+                    radius: 10.0,
+                })
+                v.row("no_mounts", ui.Box { style: empty_st, align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+                    v.system_symbol("ic", "externaldrive.badge.wifi", 18.0, 15.0, ui.FACE_REGULAR, ui.IconTint.Color { color: th.text_muted })
+                    chrome_text_cap(mut v, "txt", "No network volumes are currently mounted. Connect to a nearby server below or press ⌘K.", ui.Sizing.fill(), th.text_secondary, 12.5, ui.FACE_REGULAR)
+                }
+            } else {
+                let card_st = v.style(ui.Style {
+                    bg: .Some(th.card_bg),
+                    border: .Some(chrome_soft_divider(th)),
+                    border_w: 0.75,
+                    corners: .Squircle,
+                    radius: 10.0,
+                    clip_children: true,
+                })
+                v.col("mounts_list", ui.Box { style: card_st, gap: 0.0 }) { mut v =>
+                    for mi in 0u64..mounts.len() {
+                        let m = mounts[mi]
+                        let row_key = "mount:${m.mount_path}"
+                        let selected = s.network.selected_key == row_key
+                        let ejecting = s.places.ejecting_paths.contains(places_clean_path(m.mount_path))
+                        let row_bg = if selected { th.selected_content_bg } else { ui.Color.clear() }
+                        let row_hov = if selected { th.selected_content_bg } else { th.sidebar_hover }
+                        let row_st = v.style(ui.Style { bg: .Some(row_bg), hover_bg: .Some(row_hov) })
+                        if mi > 0u64 {
+                            chrome_rule(mut v, th)
+                        }
+                        v.row("mount_row_${mi}", ui.Box { style: row_st, h: ui.Sizing.fixed(54.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 6.0) }) { mut v =>
+                            let ic_col = if selected { th.on_accent } else { th.accent }
+                            let title_col = if selected { th.on_accent } else { th.text }
+                            let sub_col = if selected { th.on_accent.with_alpha(0.82) } else { th.text_secondary }
+                            v.system_symbol("ic", "externaldrive.connected.to.line.below", 24.0, 20.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: ic_col })
+                            v.col("info", ui.Box { w: ui.Sizing.fill(), gap: 2.0 }) { mut v =>
+                                v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                                    chrome_text_cap(mut v, "name", m.name.clone(), ui.Sizing.hug(), title_col, 13.0, ui.FACE_SEMIBOLD)
+                                    let badge_bg = if selected { ui.Color.from_rgb(0xffffffu32, 0.22) } else { th.green.with_alpha(0.16) }
+                                    let badge_fg = if selected { th.on_accent } else { th.green }
+                                    net_pill_badge(mut v, "conn", "Connected", badge_bg, badge_fg)
+                                }
+                                let proto = network_protocol_label(m.fs_type)
+                                let sub = if !m.remote_url.is_empty() {
+                                    "${proto} · ${m.remote_url} · ${m.mount_path}"
+                                } else {
+                                    "${proto} · ${m.mount_path}"
+                                }
+                                chrome_text_cap(mut v, "sub", sub, ui.Sizing.fill(), sub_col, 11.5, ui.FACE_REGULAR)
+                            }
+                            v.row("btns", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 6.0 }) { mut v =>
+                                net_action_btn(mut v, th, "open_m_${mi}", "Open", false, .Network(.ActivateMount(m.mount_path.clone())))
+                                if m.ejectable {
+                                    let ej_hov = if th.dark { ui.Color.from_rgb(0xffffffu32, 0.16) } else { ui.Color.from_rgb(0x000000u32, 0.10) }
+                                    let ej_bg = if th.dark { ui.Color.from_rgb(0xffffffu32, 0.08) } else { ui.Color.from_rgb(0x000000u32, 0.05) }
+                                    let ej_st = v.style(ui.Style {
+                                        bg: .Some(ej_bg),
+                                        hover_bg: .Some(ej_hov),
+                                        border: .Some(chrome_soft_divider(th)),
+                                        border_w: 0.75,
+                                        corners: .Squircle,
+                                        radius: 7.0,
+                                        pad: ui.Insets.zero(),
+                                        font: ui.Font.sized(0.0, 0u8),
+                                    })
+                                    let ej_ink = if ejecting { th.text_muted.with_alpha(0.45) } else { th.text_secondary }
+                                    v.stack("eject_m_${mi}", ui.Box { w: ui.Sizing.fixed(30.0), h: ui.Sizing.fixed(28.0) }) { mut v =>
+                                        v.button_box("action", "Eject ${m.name}", ui.Sizing.fill(), ui.Sizing.fill(), ej_st, .Network(.EjectMount(m.mount_path.clone())))
+                                        v.col("glyph", ui.Box { h: ui.Sizing.fill(), align: .Center, justify: .Center }) { mut v =>
+                                            v.decorative()
+                                            v.system_symbol("sym", "eject.fill", 14.0, 11.5, ui.FACE_MEDIUM, ui.IconTint.Color { color: ej_ink })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let rk_click = row_key.clone()
+                        let mp_dbl = m.mount_path.clone()
+                        v.on_input { move ev =>
+                            match ev.kind {
+                                .Down { button: .Left, clicks: 2u32 } => .Send(.Network(.ActivateMount(mp_dbl.clone()))),
+                                .Down { button: .Left, .. } => .Send(.Network(.SelectNetworkItem(rk_click.clone()))),
+                                _ => .Pass,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Discovered Computers & Servers on Local Network (Bonjour)
+        v.col("discovered_section", ui.Box { gap: 8.0 }) { mut v =>
+            v.row("discovered_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                chrome_text_cap(mut v, "lbl", "NEARBY COMPUTERS & SERVERS (${groups.len()})", ui.Sizing.hug(), th.text_muted, 11.0, ui.FACE_SEMIBOLD)
+                chrome_text_cap(mut v, "hint", "SMB · AFP · Screen Sharing", ui.Sizing.hug(), th.text_muted, 11.0, ui.FACE_REGULAR)
+            }
+            if groups.is_empty() {
+                let empty_st = v.style(ui.Style {
+                    bg: .Some(th.card_bg),
+                    border: .Some(chrome_soft_divider(th)),
+                    border_w: 0.75,
+                    corners: .Squircle,
+                    radius: 10.0,
+                })
+                v.col("no_services", ui.Box { style: empty_st, align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 28.0) }) { mut v =>
+                    v.system_symbol("ic", "bonjour", 28.0, 24.0, ui.FACE_REGULAR, ui.IconTint.Color { color: th.text_muted })
+                    let empty_title = if s.network.browsing_active {
+                        "Looking for computers and file servers on your local network…"
+                    } else {
+                        "No local network servers found"
+                    }
+                    chrome_text_cap(mut v, "t", empty_title, ui.Sizing.hug(), th.text, 13.0, ui.FACE_MEDIUM)
+                    chrome_text_cap(mut v, "sub", "Macs, NAS devices, and shared computers advertising SMB, AFP, or Screen Sharing appear here automatically.", ui.Sizing.hug(), th.text_secondary, 12.0, ui.FACE_REGULAR)
+                    net_action_btn(mut v, th, "empty_connect", "Connect to Server… (⌘K)", false, .Network(.OpenConnectDialog))
+                }
+            } else {
+                let card_st = v.style(ui.Style {
+                    bg: .Some(th.card_bg),
+                    border: .Some(chrome_soft_divider(th)),
+                    border_w: 0.75,
+                    corners: .Squircle,
+                    radius: 10.0,
+                    clip_children: true,
+                })
+                v.col("services_list", ui.Box { style: card_st, gap: 0.0 }) { mut v =>
+                    for gi in 0u64..groups.len() {
+                        let g = groups[gi]
+                        let row_key = "host:${g.name}"
+                        let selected = s.network.selected_key == row_key
+                        let is_mounted = g.mounted_path.is_some()
+                        let row_bg = if selected { th.selected_content_bg } else { ui.Color.clear() }
+                        let row_hov = if selected { th.selected_content_bg } else { th.sidebar_hover }
+                        let row_st = v.style(ui.Style { bg: .Some(row_bg), hover_bg: .Some(row_hov) })
+                        if gi > 0u64 {
+                            chrome_rule(mut v, th)
+                        }
+                        let sym = if g.primary_scheme == "vnc" || g.primary_scheme == "rfb" {
+                            "display"
+                        } else {
+                            "desktopcomputer"
+                        }
+                        v.row("host_row_${gi}", ui.Box { style: row_st, h: ui.Sizing.fixed(54.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 6.0) }) { mut v =>
+                            let ic_col = if selected { th.on_accent } else { th.accent }
+                            let title_col = if selected { th.on_accent } else { th.text }
+                            let sub_col = if selected { th.on_accent.with_alpha(0.82) } else { th.text_secondary }
+                            v.system_symbol("ic", sym, 24.0, 20.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: ic_col })
+                            v.col("info", ui.Box { w: ui.Sizing.fill(), gap: 2.0 }) { mut v =>
+                                v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                                    chrome_text_cap(mut v, "name", g.name.clone(), ui.Sizing.hug(), title_col, 13.0, ui.FACE_SEMIBOLD)
+                                    if is_mounted {
+                                        let b_bg = if selected { ui.Color.from_rgb(0xffffffu32, 0.22) } else { th.green.with_alpha(0.16) }
+                                        let b_fg = if selected { th.on_accent } else { th.green }
+                                        net_pill_badge(mut v, "mounted", "Connected", b_bg, b_fg)
+                                    }
+                                }
+                                let sub = "${g.protocols_label} · Local Network"
+                                chrome_text_cap(mut v, "sub", sub, ui.Sizing.fill(), sub_col, 11.5, ui.FACE_REGULAR)
+                            }
+                            v.row("btns", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 6.0 }) { mut v =>
+                                if g.screen_share_url is .Some(ss_url) && g.primary_scheme != "vnc" && g.primary_scheme != "rfb" {
+                                    net_action_btn(mut v, th, "ss_${gi}", "Screen Sharing", false, .Network(.ConnectToUrl(ss_url.clone())))
+                                }
+                                if g.mounted_path is .Some(mp) {
+                                    net_action_btn(mut v, th, "open_h_${gi}", "Open", false, .Network(.ActivateMount(mp.clone())))
+                                } else {
+                                    let cta = if g.primary_scheme == "vnc" || g.primary_scheme == "rfb" {
+                                        "Share Screen…"
+                                    } else {
+                                        "Connect…"
+                                    }
+                                    net_action_btn(mut v, th, "conn_h_${gi}", cta, false, .Network(.ActivateHost(g.name.clone())))
+                                }
+                            }
+                        }
+                        let rk_click = row_key.clone()
+                        let hn_dbl = g.name.clone()
+                        v.on_input { move ev =>
+                            match ev.kind {
+                                .Down { button: .Left, clicks: 2u32 } => .Send(.Network(.ActivateHost(hn_dbl.clone()))),
+                                .Down { button: .Left, .. } => .Send(.Network(.SelectNetworkItem(rk_click.clone()))),
+                                _ => .Pass,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- UI: Connect to Server Dialog (`⌘K`) ----------
+
+pub fn draw_network_overlays(s: AppState, mut v: ui.View<AppMsg>) {
+    if !s.network.connect_open { return }
+    let th = s.theme
+    let scrim_a = if th.dark { 0.44 } else { 0.24 }
+    let veil = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x080810u32, scrim_a)) })
+    let panel_bg = if th.dark { ui.Color.from_rgb(0x222228u32, 0.97) } else { ui.Color.from_rgb(0xfcfcfdu32, 0.98) }
+    let panel = v.style(ui.Style {
+        bg: .Some(panel_bg),
+        border: .Some(chrome_outer_contour(th)),
+        border_w: 1.0,
+        corners: .Squircle,
+        radius: 14.0,
+        clip_children: true,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: if th.dark { 0.42 } else { 0.18 },
+    })
+    let w = std.num.min(488.0, std.num.max(300.0, s.win_w - 48.0))
+    let field_st = v.style(ui.Style {
+        bg: .Some(th.field_bg),
+        border: .Some(th.field_border),
+        border_w: 1.0,
+        color: .Some(th.text),
+        caret_ink: .Some(th.accent),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        font: ui.Font.sized(scaled_pt(13.0, s.settings.text_scale), ui.FACE_REGULAR),
+    })
+    let list_box_st = v.style(ui.Style {
+        bg: .Some(th.canvas_bg),
+        border: .Some(chrome_soft_divider(th)),
+        border_w: 1.0,
+        corners: .Squircle,
+        radius: 8.0,
+        clip_children: true,
+    })
+
+    v.stack("connect_server_modal", ui.Box { style: veil, h: ui.Sizing.fill() }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Network(.CloseConnectDialog))
+        v.key(.Enter, ui.Mods {}, .Network(.SubmitConnect))
+        v.rect("backdrop", ui.Box { h: ui.Sizing.fill() })
+        v.on_click(.Network(.CloseConnectDialog))
+        v.col("placement", ui.Box { h: ui.Sizing.fill(), align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: ui.Sizing.fixed(w), h: ui.Sizing.hug(), gap: 12.0, pad: ui.Insets.all(18.0) }) { mut v =>
+                // Header
+                v.row("header", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                    v.row("title_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.system_symbol("ic", "network", 17.0, 14.5, ui.FACE_MEDIUM, ui.IconTint.Color { color: th.accent })
+                        chrome_text_cap(mut v, "title", "Connect to Server", ui.Sizing.hug(), th.text, 15.0, ui.FACE_SEMIBOLD)
+                    }
+                    chrome_icon(mut v, th, "dismiss", .X, "", .Network(.CloseConnectDialog))
+                }
+
+                // Server Address Input + Add Favorite `+` button
+                v.col("addr_group", ui.Box { gap: 5.0 }) { mut v =>
+                    chrome_text_cap(mut v, "lbl", "Server Address", ui.Sizing.fill(), th.text_secondary, 11.5, ui.FACE_SEMIBOLD)
+                    v.row("addr_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                        v.field(
+                            "server_url",
+                            "smb://server.local/share",
+                            s.network.connect_input,
+                            ui.FieldSpec { style: field_st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(32.0) },
+                            { move text => AppMsg.Network(.SetConnectInput(move text)) },
+                        )
+                        let plus_st = v.style(ui.Style {
+                            bg: .Some(th.card_alt_bg),
+                            hover_bg: .Some(th.sidebar_hover),
+                            border: .Some(chrome_soft_divider(th)),
+                            border_w: 1.0,
+                            color: .Some(th.text),
+                            corners: .Squircle,
+                            radius: 7.0,
+                            font: ui.Font.sized(15.0, ui.FACE_MEDIUM),
+                        })
+                        v.button_box("add_fav_inline", "+", ui.Sizing.fixed(32.0), ui.Sizing.fixed(32.0), plus_st, .Network(.AddCurrentToFavorites))
+                    }
+                    if !s.network.connect_error.is_empty() {
+                        chrome_text_cap(mut v, "err", s.network.connect_error.clone(), ui.Sizing.fill(), th.danger, 11.5, ui.FACE_MEDIUM)
+                    } else {
+                        chrome_text_cap(mut v, "hint", "Supports smb://, afp://, nfs://, cifs://, and vnc:// · Credentials handled by macOS", ui.Sizing.fill(), th.text_muted, 11.0, ui.FACE_REGULAR)
+                    }
+                }
+
+                // Favorite Servers (+ / -)
+                v.col("fav_section", ui.Box { gap: 5.0 }) { mut v =>
+                    v.row("fav_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        chrome_text_cap(mut v, "lbl", "Favorite Servers", ui.Sizing.hug(), th.text_secondary, 11.5, ui.FACE_SEMIBOLD)
+                        v.row("fav_pm", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 4.0 }) { mut v =>
+                            let pm_st = v.style(ui.Style {
+                                bg: .Some(th.card_alt_bg),
+                                hover_bg: .Some(th.sidebar_hover),
+                                border: .Some(chrome_soft_divider(th)),
+                                border_w: 0.75,
+                                color: .Some(th.text),
+                                corners: .Squircle,
+                                radius: 5.0,
+                                font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+                            })
+                            v.button_box("fav_plus", "+", ui.Sizing.fixed(24.0), ui.Sizing.fixed(22.0), pm_st, .Network(.AddCurrentToFavorites))
+                            v.button_box("fav_minus", "−", ui.Sizing.fixed(24.0), ui.Sizing.fixed(22.0), pm_st, .Network(.RemoveSelectedFavorite))
+                        }
+                    }
+                    v.scroll("fav_list", ui.Box { style: list_box_st, h: ui.Sizing.fixed(112.0), gap: 1.0, pad: ui.Insets.all(4.0) }) { mut v =>
+                        if s.settings.favorite_servers.is_empty() {
+                            v.row("empty_fav", ui.Box { h: ui.Sizing.fixed(30.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                                chrome_text_cap(mut v, "txt", "No favorite servers. Click + to save the address above.", ui.Sizing.fill(), th.text_muted, 12.0, ui.FACE_REGULAR)
+                            }
+                        } else {
+                            for fi in 0u64..s.settings.favorite_servers.len() {
+                                let fav_url = s.settings.favorite_servers[fi]
+                                let sel = s.network.connect_selected_fav == .Some(fi)
+                                let row_st = v.style(ui.Style {
+                                    bg: .Some(if sel { th.selected_content_bg } else { ui.Color.clear() }),
+                                    hover_bg: .Some(if sel { th.selected_content_bg } else { th.sidebar_hover }),
+                                    corners: .Squircle,
+                                    radius: 6.0,
+                                })
+                                let fg = if sel { th.on_accent } else { th.text }
+                                v.row("fav_${fi}", ui.Box { style: row_st, h: ui.Sizing.fixed(28.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                                    v.system_symbol("star", "star.fill", 13.0, 11.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: if sel { th.on_accent } else { th.accent } })
+                                    chrome_text_cap(mut v, "url", fav_url.clone(), ui.Sizing.fill(), fg, 12.5, ui.FACE_REGULAR)
+                                }
+                                let u_dbl = fav_url.clone()
+                                v.on_input { move ev =>
+                                    match ev.kind {
+                                        .Down { button: .Left, clicks: 2u32 } => .Send(.Network(.ConnectToUrl(u_dbl.clone()))),
+                                        .Down { button: .Left, .. } => .Send(.Network(.SelectFavoriteServer(fi))),
+                                        _ => .Pass,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Recent Servers (with per-row Remove and Clear)
+                v.col("recent_section", ui.Box { gap: 5.0 }) { mut v =>
+                    v.row("recent_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        chrome_text_cap(mut v, "lbl", "Recent Servers", ui.Sizing.hug(), th.text_secondary, 11.5, ui.FACE_SEMIBOLD)
+                        if !s.settings.recent_servers.is_empty() {
+                            let clr_st = v.style(ui.Style {
+                                bg: .Some(ui.Color.clear()),
+                                hover_bg: .Some(th.sidebar_hover),
+                                color: .Some(th.text_secondary),
+                                corners: .Squircle,
+                                radius: 5.0,
+                                pad: ui.Insets.xy(6.0, 2.0),
+                                font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+                            })
+                            v.button_styled("clear_recent", "Clear", clr_st, .Network(.ClearRecentServers))
+                        }
+                    }
+                    v.scroll("recent_list", ui.Box { style: list_box_st, h: ui.Sizing.fixed(104.0), gap: 1.0, pad: ui.Insets.all(4.0) }) { mut v =>
+                        if s.settings.recent_servers.is_empty() {
+                            v.row("empty_recent", ui.Box { h: ui.Sizing.fixed(30.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                                chrome_text_cap(mut v, "txt", "No recent servers.", ui.Sizing.fill(), th.text_muted, 12.0, ui.FACE_REGULAR)
+                            }
+                        } else {
+                            for ri in 0u64..s.settings.recent_servers.len() {
+                                let rec_url = s.settings.recent_servers[ri]
+                                let row_st = v.style(ui.Style {
+                                    bg: .Some(ui.Color.clear()),
+                                    hover_bg: .Some(th.sidebar_hover),
+                                    corners: .Squircle,
+                                    radius: 6.0,
+                                })
+                                v.row("rec_${ri}", ui.Box { style: row_st, h: ui.Sizing.fixed(28.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                                    v.row("pick", ui.Box { w: ui.Sizing.fill(), h: ui.Sizing.fill(), align: .Center, gap: 7.0 }) { mut v =>
+                                        v.system_symbol("clk", "clock", 13.0, 11.0, ui.FACE_REGULAR, ui.IconTint.Color { color: th.text_muted })
+                                        chrome_text_cap(mut v, "url", rec_url.clone(), ui.Sizing.fill(), th.text, 12.5, ui.FACE_REGULAR)
+                                    }
+                                    let r_pick = rec_url.clone()
+                                    let r_dbl = rec_url.clone()
+                                    v.on_input { move ev =>
+                                        match ev.kind {
+                                            .Down { button: .Left, clicks: 2u32 } => .Send(.Network(.ConnectToUrl(r_dbl.clone()))),
+                                            .Down { button: .Left, .. } => .Send(.Network(.PickRecentServer(r_pick.clone()))),
+                                            _ => .Pass,
+                                        }
+                                    }
+                                    let rm_st = v.style(ui.Style {
+                                        bg: .Some(ui.Color.clear()),
+                                        hover_bg: .Some(th.sidebar_hover),
+                                        color: .Some(th.text_muted),
+                                        corners: .Circle,
+                                        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+                                    })
+                                    v.button_box("rm_${ri}", "×", ui.Sizing.fixed(20.0), ui.Sizing.fixed(20.0), rm_st, .Network(.RemoveRecentServer(rec_url.clone())))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Connecting progress line
+                if s.network.connecting {
+                    v.row("conn_status", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        chrome_text_cap(mut v, "lbl", "Connecting to ${s.network.connecting_url}…", ui.Sizing.fill(), th.accent_bright, 12.0, ui.FACE_MEDIUM)
+                    }
+                }
+
+                // Footer
+                v.row("footer", ui.Box { justify: .End, align: .Center, gap: 8.0 }) { mut v =>
+                    net_action_btn(mut v, th, "cancel", "Cancel", false, .Network(.CloseConnectDialog))
+                    let connect_lbl = if s.network.connecting { "Connecting…" } else { "Connect" }
+                    net_action_btn(mut v, th, "connect", connect_lbl, true, .Network(.SubmitConnect))
+                }
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Key { key: .Escape, .. } => ui.Reply.Send(.Network(.CloseConnectDialog)),
+                    .Key { key: .Enter, .. } => ui.Reply.Send(.Network(.SubmitConnect)),
+                    .Down { button: .Left, .. } => ui.Reply.Take,
+                    _ => ui.Reply.Pass,
+                }
+            }
+        }
+    }
+}

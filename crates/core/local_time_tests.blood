@@ -1,0 +1,66 @@
+namespace cp.core
+
+test "local time formatting handles offsets, midnight rollover, and DST transitions" {
+    // 2026-12-29 03:30:00 UTC:
+    //   in UTC: Dec 29, 2026 at 3:30 AM
+    //   in EST (-5h): Dec 28, 2026 at 10:30 PM (previous calendar day!)
+    let winter_utc_s = std.time.days_from_civil(std.time.date(2026, 12u8, 29u8)?) * 86400i64 + 3i64 * 3600i64 + 30i64 * 60i64
+    let winter_ns = winter_utc_s * 1_000_000_000i64
+    let now_utc_s = std.time.days_from_civil(std.time.date(2026, 12u8, 29u8)?) * 86400i64 + 17i64 * 3600i64
+    let now_ns = now_utc_s * 1_000_000_000i64
+
+    assert format_date_ns_with_offset(winter_ns, 0i64) == "Dec 29, 2026"
+    assert format_date_ns_with_offset(winter_ns, -5i64 * 3600i64) == "Dec 28, 2026"
+    assert format_finder_date_ns_with_offset(winter_ns, now_ns, -5i64 * 3600i64, -5i64 * 3600i64) == "Yesterday at 10:30 PM"
+
+    // POSIX TZ rule for US Eastern (EST5EDT,M3.2.0,M11.1.0):
+    // 2026 DST starts Sun Mar 8 at 2:00 AM EST (07:00 UTC), ends Sun Nov 1 at 2:00 AM EDT (06:00 UTC)
+    let tz = LocalTimeZone {
+        transitions: [],
+        trans_offsets: [],
+        initial_offset_s: -5i64 * 3600i64,
+        posix_tz: "EST5EDT,M3.2.0,M11.1.0",
+        valid: true,
+    }
+    let before_spring_s = std.time.days_from_civil(std.time.date(2026, 3u8, 8u8)?) * 86400i64 + 6i64 * 3600i64 + 30i64 * 60i64
+    let after_spring_s = std.time.days_from_civil(std.time.date(2026, 3u8, 8u8)?) * 86400i64 + 7i64 * 3600i64 + 30i64 * 60i64
+    let summer_s = std.time.days_from_civil(std.time.date(2026, 7u8, 15u8)?) * 86400i64 + 16i64 * 3600i64
+    let after_fall_s = std.time.days_from_civil(std.time.date(2026, 11u8, 1u8)?) * 86400i64 + 7i64 * 3600i64
+
+    assert tz.offset_at(before_spring_s * 1_000_000_000i64) == -5i64 * 3600i64
+    assert tz.offset_at(after_spring_s * 1_000_000_000i64) == -4i64 * 3600i64
+    assert tz.offset_at(summer_s * 1_000_000_000i64) == -4i64 * 3600i64
+    assert tz.offset_at(after_fall_s * 1_000_000_000i64) == -5i64 * 3600i64
+
+    assert format_finder_date_ns_in_tz(before_spring_s * 1_000_000_000i64, now_ns, tz) == "Mar 8, 2026 at 1:30 AM"
+    assert format_finder_date_ns_in_tz(after_spring_s * 1_000_000_000i64, now_ns, tz) == "Mar 8, 2026 at 3:30 AM"
+    assert format_finder_date_ns_in_tz(summer_s * 1_000_000_000i64, now_ns, tz) == "Jul 15, 2026 at 12:00 PM"
+}
+
+test "system LocalTimeZone matches std.time.local across winter and summer" {
+    provide { std.sys.Host } {
+        let tz = LocalTimeZone.load_system()
+        assert tz.valid
+        let winter_ns = (std.time.days_from_civil(std.time.date(2026, 1u8, 15u8)?) * 86400i64 + 2i64 * 3600i64) * 1_000_000_000i64
+        let summer_ns = (std.time.days_from_civil(std.time.date(2026, 7u8, 15u8)?) * 86400i64 + 2i64 * 3600i64) * 1_000_000_000i64
+        let now_ns = (std.time.days_from_civil(std.time.date(2026, 12u8, 29u8)?) * 86400i64 + 12i64 * 3600i64) * 1_000_000_000i64
+
+        assert format_date_ns_in_tz(winter_ns, tz) == format_date_ns_local(winter_ns)
+        assert format_date_ns_in_tz(summer_ns, tz) == format_date_ns_local(summer_ns)
+        assert format_finder_date_ns_in_tz(winter_ns, now_ns, tz) == format_finder_date_ns_local(winter_ns, now_ns)
+        assert format_finder_date_ns_in_tz(summer_ns, now_ns, tz) == format_finder_date_ns_local(summer_ns, now_ns)
+    }
+}
+
+test "old AppSettings JSON loads with default_view = Grid and new values round-trip" {
+    let old = std.json.decode<AppSettings>("{\"dark_theme\":false,\"show_hidden\":true}")?
+    assert old.default_view == .Grid
+    assert !old.dark_theme && old.show_hidden
+
+    let modes: Vec<ViewMode> = [.Grid, .List, .GroupByKind, .GroupByDate]
+    for m in modes {
+        let cfg = AppSettings { default_view: m }
+        let decoded = std.json.decode<AppSettings>(std.json.encode(cfg))?
+        assert decoded.default_view == m
+    }
+}

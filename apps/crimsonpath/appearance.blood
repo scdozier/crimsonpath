@@ -1,0 +1,268 @@
+namespace crimsonpath
+
+// Pure light/dark & focused/unfocused appearance tokens tuned to macOS 27 Finder.
+// Kept in a dedicated module so edits to browser_views.blood and glass.blood remain minimal.
+
+pub fn appearance_sidebar_selection_bg(th: Theme, focused: bool) -> ui.Color {
+    if !focused {
+        if th.dark {
+            return ui.Color.from_rgb(0xffffffu32, if th.increase_contrast { 0.16 } else { 0.09 })
+        }
+        return ui.Color.from_rgb(0x000000u32, if th.increase_contrast { 0.12 } else { 0.06 })
+    }
+    // Finder uses a neutral translucent grey pill for the active sidebar location (with an accent-tinted icon).
+    if th.dark {
+        ui.Color.from_rgb(0xffffffu32, if th.increase_contrast { 0.22 } else { 0.14 })
+    } else {
+        ui.Color.from_rgb(0x000000u32, if th.increase_contrast { 0.14 } else { 0.085 })
+    }
+}
+
+pub fn appearance_sidebar_hover_bg(th: Theme, selected: bool, focused: bool) -> ui.Color {
+    let sel_bg = appearance_sidebar_selection_bg(th, focused)
+    if selected {
+        return sel_bg
+    }
+    // Never show hover fills on unfocused windows (prevents stuck/phantom sidebar highlights).
+    if !focused {
+        return ui.Color.clear()
+    }
+    if th.dark {
+        ui.Color.from_rgb(0xffffffu32, 0.065)
+    } else {
+        ui.Color.from_rgb(0x000000u32, 0.045)
+    }
+}
+
+pub fn appearance_sidebar_header_ink(th: Theme, focused: bool) -> ui.Color {
+    if th.dark {
+        if !focused {
+            ui.Color.from_rgb(0x96969au32, 1.0)
+        } else if th.increase_contrast {
+            ui.Color.from_rgb(0xc8c8ccu32, 1.0)
+        } else {
+            ui.Color.from_rgb(0xa2a2a7u32, 1.0)
+        }
+    } else {
+        if !focused {
+            ui.Color.from_rgb(0x868583u32, 1.0)
+        } else if th.increase_contrast {
+            ui.Color.from_rgb(0x3a3a3cu32, 1.0)
+        } else {
+            ui.Color.from_rgb(0x838280u32, 1.0)
+        }
+    }
+}
+
+pub fn appearance_sidebar_row_ink(th: Theme, selected: bool, focused: bool) -> ui.Color {
+    if focused {
+        return th.text
+    }
+    if th.dark {
+        if selected { ui.Color.from_rgb(0xcacaceu32, 1.0) } else { ui.Color.from_rgb(0xb4b4b8u32, 1.0) }
+    } else {
+        if selected { ui.Color.from_rgb(0x3a3a3cu32, 1.0) } else { ui.Color.from_rgb(0x4c4c50u32, 1.0) }
+    }
+}
+
+pub fn appearance_sidebar_icon_ink(th: Theme, tint: ui.Color, focused: bool) -> ui.Color {
+    if focused {
+        return tint
+    }
+    if tint != th.accent {
+        return tint.with_alpha(0.82)
+    }
+    if th.dark {
+        ui.Color.from_rgb(0x9a9a9eu32, 1.0)
+    } else {
+        ui.Color.from_rgb(0x737271u32, 1.0)
+    }
+}
+
+pub fn appearance_sidebar_location_tint(th: Theme) -> ui.Color {
+    if th.dark { th.text_secondary } else { ui.Color.from_rgb(0x858585u32, 1.0) }
+}
+
+pub fn appearance_sidebar_tool_tint(th: Theme) -> ui.Color {
+    ui.Color.from_rgb(if th.dark { 0xa2a2a7u32 } else { 0x636366u32 }, 1.0)
+}
+
+pub fn appearance_footer_inks(th: Theme, focused: bool) -> (ui.Color, ui.Color, ui.Color) {
+    if focused {
+        if th.dark {
+            return (th.text, ui.Color.from_rgb(0xaeaeb2u32, 1.0), ui.Color.from_rgb(0xaeaeb2u32, 1.0))
+        }
+        return (th.text, ui.Color.from_rgb(0x525256u32, 1.0), ui.Color.from_rgb(0x525256u32, 1.0))
+    }
+    if th.dark {
+        (ui.Color.from_rgb(0xb6b6bau32, 1.0), ui.Color.from_rgb(0x9a9a9eu32, 1.0), ui.Color.from_rgb(0x9e9ea2u32, 1.0))
+    } else {
+        (ui.Color.from_rgb(0x4c4c50u32, 1.0), ui.Color.from_rgb(0x6c6c70u32, 1.0), ui.Color.from_rgb(0x5a5a5eu32, 1.0))
+    }
+}
+
+pub fn appearance_storage_bar_fill(th: Theme, level: StorageLevel, focused: bool) -> ui.Color {
+    if !focused {
+        return if th.dark {
+            ui.Color.from_rgb(0x828287u32, 1.0)
+        } else {
+            ui.Color.from_rgb(0x8e8e93u32, 1.0)
+        }
+    }
+    let base = match level {
+        .Critical => th.danger
+        .Low => th.warning
+        .Normal => th.accent
+    }
+    base.with_alpha(0.95)
+}
+
+pub fn appearance_list_row_bg(th: Theme, selected: bool, striped: bool, focused: bool) -> ui.Color {
+    if selected {
+        return if focused { th.selected_content_bg } else { th.inactive_selection_bg }
+    }
+    if striped {
+        return th.alt_row_bg
+    }
+    ui.Color.clear()
+}
+
+pub fn appearance_list_row_hover_bg(th: Theme, selected: bool, striped: bool, focused: bool) -> ui.Color {
+    if selected || !focused {
+        return appearance_list_row_bg(th, selected, striped, focused)
+    }
+    th.card_hover
+}
+
+pub fn appearance_list_row_style(
+    mut v: ui.View<AppMsg>,
+    th: Theme,
+    selected: bool,
+    striped: bool,
+    focused: bool,
+) -> ui.StyleId {
+    let bg = appearance_list_row_bg(th, selected, striped, focused)
+    let hov = appearance_list_row_hover_bg(th, selected, striped, focused)
+    v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(hov),
+        corners: .Squircle,
+        radius: 6.0,
+        clip_children: true,
+    })
+}
+
+pub fn appearance_disclosure_hover_bg(_th: Theme, _sel_active: bool, _focused: bool) -> ui.Color {
+    ui.Color.clear()
+}
+
+pub fn appearance_header_ink(th: Theme, active: bool) -> ui.Color {
+    if th.dark {
+        if active { th.text } else { th.text_secondary }
+    } else {
+        if th.increase_contrast {
+            if active { ui.Color.from_rgb(0x272727u32, 1.0) } else { ui.Color.from_rgb(0x48484au32, 1.0) }
+        } else {
+            if active { ui.Color.from_rgb(0x505050u32, 1.0) } else { th.text_secondary }
+        }
+    }
+}
+
+pub fn appearance_grid_card_colors(th: Theme, selected: bool, is_folder_card: bool, focused: bool) -> (ui.Color, ui.Color) {
+    if selected {
+        if focused {
+            return (th.card_selected, th.selected_content_bg)
+        }
+        let b = if th.dark { ui.Color.from_rgb(0x5c5c60u32, 1.0) } else { ui.Color.from_rgb(0xc7c7ccu32, 1.0) }
+        return (th.inactive_selection_bg.with_alpha(if th.dark { 0.65 } else { 0.55 }), b)
+    }
+    if is_folder_card {
+        (th.card_bg, th.hairline)
+    } else {
+        (ui.Color.clear(), ui.Color.clear())
+    }
+}
+
+pub fn appearance_folder_art_colors(dark: bool) -> (ui.Color, ui.Color, ui.Color) {
+    if dark {
+        (
+            ui.Color.from_rgb(0x378ec2u32, 1.0),
+            ui.Color.from_rgb(0x3f9ad0u32, 1.0),
+            ui.Color.from_rgb(0x56b4e6u32, 1.0),
+        )
+    } else {
+        // Matched to AppKit NSWorkspace iconForContentType:UTTypeFolder in Light Aqua sRGB.
+        (
+            ui.Color.from_rgb(0x3ba7dbu32, 1.0),
+            ui.Color.from_rgb(0x4db5e5u32, 1.0),
+            ui.Color.from_rgb(0x62c4f0u32, 1.0),
+        )
+    }
+}
+
+priv fn appearance_contrast_ratio(fg: ui.Color, bg: ui.Color) -> f32 {
+    let a = std.num.clamp(fg.a, 0.0, 1.0)
+    // ui.Color fields are already linear sRGB, so relative luminance is exact WCAG luminance.
+    let r = std.num.clamp(fg.r * a + bg.r * (1.0 - a), 0.0, 1.0)
+    let g = std.num.clamp(fg.g * a + bg.g * (1.0 - a), 0.0, 1.0)
+    let b = std.num.clamp(fg.b * a + bg.b * (1.0 - a), 0.0, 1.0)
+    let l1 = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    let l2 = 0.2126 * std.num.clamp(bg.r, 0.0, 1.0) + 0.7152 * std.num.clamp(bg.g, 0.0, 1.0) + 0.0722 * std.num.clamp(bg.b, 0.0, 1.0)
+    let hi = if l1 >= l2 { l1 } else { l2 }
+    let lo = if l1 < l2 { l1 } else { l2 }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+test "unfocused sidebar text, headers, icons, and footer maintain strong contrast in light and dark modes" {
+    let light = Theme.light()
+    let light_sb = ui.Color.from_rgb(0xedeceau32, 1.0)
+    assert appearance_contrast_ratio(appearance_sidebar_row_ink(light, false, false), light_sb) >= 5.0
+    assert appearance_contrast_ratio(appearance_sidebar_header_ink(light, false), light_sb) >= 3.0
+    assert appearance_contrast_ratio(appearance_sidebar_header_ink(light, true), light_sb) >= 3.0
+    assert appearance_contrast_ratio(appearance_sidebar_icon_ink(light, light.accent, false), light_sb) >= 3.5
+    let (lm, li, ls) = appearance_footer_inks(light, false)
+    assert appearance_contrast_ratio(lm, light_sb) >= 5.0
+    assert appearance_contrast_ratio(li, light_sb) >= 3.5
+    assert appearance_contrast_ratio(ls, light_sb) >= 4.5
+
+    // Verify light-mode Finder color targets and dark-mode invariance.
+    assert appearance_sidebar_header_ink(light, true) == ui.Color.from_rgb(0x838280u32, 1.0)
+    assert appearance_sidebar_icon_ink(light, light.accent, true) == ui.Color.from_rgb(0x0670eau32, 1.0)
+    assert light.text_secondary == ui.Color.from_rgb(0x808080u32, 1.0)
+
+    let dark = Theme.dark()
+    let dark_sb = ui.Color.from_rgb(0x323130u32, 1.0)
+    assert appearance_contrast_ratio(appearance_sidebar_row_ink(dark, false, false), dark_sb) >= 5.0
+    assert appearance_contrast_ratio(appearance_sidebar_header_ink(dark, false), dark_sb) >= 3.5
+    assert appearance_contrast_ratio(appearance_sidebar_icon_ink(dark, dark.accent, false), dark_sb) >= 3.5
+    assert appearance_sidebar_header_ink(dark, true) == ui.Color.from_rgb(0xa2a2a7u32, 1.0)
+    assert dark.accent == ui.Color.from_rgb(0x0a84ffu32, 1.0)
+    let (dm, di, ds) = appearance_footer_inks(dark, false)
+    assert appearance_contrast_ratio(dm, dark_sb) >= 5.0
+    assert appearance_contrast_ratio(di, dark_sb) >= 3.5
+    assert appearance_contrast_ratio(ds, dark_sb) >= 3.8
+}
+
+test "unfocused windows suppress hover pills and use neutral grey for sidebar selection, list selection, and storage bar" {
+    let light = Theme.light()
+    // Focused sidebar selection pill is neutral grey (Finder parity), not blue.
+    let fsel = appearance_sidebar_selection_bg(light, true)
+    assert fsel.r == fsel.g && fsel.g == fsel.b
+
+    // Unfocused unselected sidebar row hover is completely transparent (prevents stuck Trash highlight).
+    assert appearance_sidebar_hover_bg(light, false, false).a == 0.0
+
+    // List row selection uses selected_content_bg focused and inactive_selection_bg unfocused.
+    let l_foc = appearance_list_row_bg(light, true, false, true)
+    assert l_foc == light.selected_content_bg
+    let l_unf = appearance_list_row_bg(light, true, false, false)
+    assert l_unf == light.inactive_selection_bg
+    assert l_unf.r == l_unf.g && l_unf.g == l_unf.b
+
+    // Unfocused disclosure hover is clear.
+    assert appearance_disclosure_hover_bg(light, false, false).a == 0.0
+
+    // Unfocused storage bar goes neutral grey rather than washed-out baby blue.
+    let bar_unf = appearance_storage_bar_fill(light, .Normal, false)
+    assert (bar_unf.b - bar_unf.r) <= 0.05
+}

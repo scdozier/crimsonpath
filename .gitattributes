@@ -1,0 +1,28 @@
+# Normalize source files to LF in the Git index.
+.gitattributes text eol=lf
+*.blood text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.mjs text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.plist text eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.m text eol=lf
+
+# Binary assets.
+*.icns binary
+*.png binary
+
+# Hide GitHub Linguist's Languages bar until Linguist supports .blood natively
+# (otherwise Objective-C bridge files and helper scripts skew repository language stats).
+* linguist-detectable=false
+
+# Mark Objective-C / C platform bridges and documentation cleanly for PR diff collapsing.
+apps/crimsonpath/csrc/** linguist-vendored
+crates/fs/csrc/** linguist-vendored
+docs/** linguist-documentation
+qa/artifacts/spec/** linguist-documentation

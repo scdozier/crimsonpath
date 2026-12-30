@@ -1,0 +1,640 @@
+namespace crimsonpath
+
+pub const PREVIEW_EVT_CLOSE: i32 = 1
+pub const PREVIEW_EVT_STEP_PREV: i32 = 2
+pub const PREVIEW_EVT_STEP_NEXT: i32 = 3
+pub const PREVIEW_EVT_OPENWITH_LAUNCHED: i32 = 4
+pub const PREVIEW_EVT_COMPRESS_DONE: i32 = 5
+pub const PREVIEW_EVT_OPEN_IN_EDITOR: i32 = 6
+
+pub const QL_SLOT_PEEK: i32 = 0
+pub const QL_SLOT_INSPECTOR: i32 = 1
+
+extern service CpPreview {
+    fn init() -> i32 = "cp_preview_init"
+    fn set_qa_mode(enabled: i32) -> i32 = "cp_preview_set_qa_mode"
+    fn poll_event(mut out_kind: i32, mut out_job_id: i32, mut out_ok: i32, mut out_buf: [u8]) -> i32 = "cp_preview_poll_event"
+    fn ql_show(slot: i32, cg_wid: i32, path: [u8], x: f32, y: f32, w: f32, h: f32, dark: i32) -> i32 = "cp_preview_ql_show"
+    fn ql_hide(slot: i32) -> i32 = "cp_preview_ql_hide"
+    fn ql_debug_state(mut out_buf: [u8]) -> i32 = "cp_preview_ql_debug_state"
+    fn openwith_sync_file_menu(paths: [u8], enabled: i32) -> i32 = "cp_preview_openwith_sync_file_menu"
+    fn openwith_popup(cg_wid: i32, paths: [u8], x: f32, y: f32) -> i32 = "cp_preview_openwith_popup"
+    fn openwith_model_json(paths: [u8], mut out_buf: [u8]) -> i32 = "cp_preview_openwith_model_json"
+    fn openwith_launch(paths: [u8], app_spec: [u8], kind: i32) -> i32 = "cp_preview_openwith_launch"
+    fn openwith_last_launch_json(mut out_buf: [u8]) -> i32 = "cp_preview_openwith_last_launch_json"
+    fn compress_start(job_id: i32, paths: [u8], dest_zip: [u8]) -> i32 = "cp_preview_compress_start"
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PreviewMode {
+    QuickLook
+    Markdown
+    CodeText
+    FolderListing
+    ArchiveListing
+    ImageNative
+    CloudOnly
+}
+
+pub enum PreviewMsg {
+    QlKeyClose
+    QlKeyStep(i8)
+}
+
+pub struct PreviewState {
+    pub peek_mode: PreviewMode = .CodeText
+    pub peek_folder_total: u64 = 0u64
+    pub native_ready: bool = false
+    pub wake_fd: Option<i32> = .None
+    pub ql_peek_active: bool = false
+    pub ql_inspector_active: bool = false
+    pub ql_inspector_path: str = ""
+    pub pending_openwith_popup: Option<(Vec<str>, f32, f32)> = .None
+    pub openwith_cache_key: str = ""
+    pub openwith_cache_apps: Vec<(str, str, bool)> = []
+    pub pending_openwith_launch: Option<(Vec<str>, str, i32)> = .None
+    pub pending_compress_starts: Vec<(i32, Vec<str>, str)> = []
+    pub next_compress_job_id: i32 = 1
+    pub compress_jobs: Map<i32, str> = Map.new()
+    pub last_compress_zip: str = ""
+    pub last_compress_ok: bool = false
+    pub last_compress_err: str = ""
+    pub file_menu_last_key: str = ""
+}
+
+priv fn is_plain_text_ext(ext: str) -> bool {
+    match ext {
+        "txt" | "log" | "ini" | "conf" | "cfg" | "env" | "gitignore" | "xml" | "diff" | "patch" => true
+        _ => false
+    }
+}
+
+priv fn is_native_decoded_image_ext(ext: str) -> bool {
+    match ext {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "svg" => true
+        _ => false
+    }
+}
+
+/// Decides whether a file should use macOS Quick Look (`QLPreviewView`) or keep Blood's
+/// richer built-in preview (Markdown viewer, folder listing, zip/tar archive listing,
+/// syntax-highlighted code/text, or decoded raster/SVG image).
+pub fn preview_mode_for_file(
+    _path: str,
+    is_dir: bool,
+    cat: cp.core.FileCategory,
+    ext: str,
+    cloud_only: bool,
+) -> PreviewMode {
+    let low_ext = cp.core.ascii_lower(ext)
+    let is_pkg = cp.core.is_known_package_ext(low_ext)
+    if is_dir && !is_pkg {
+        return .FolderListing
+    }
+    if cloud_only {
+        return .CloudOnly
+    }
+    if cat == .Markdown {
+        return .Markdown
+    }
+    if cat == .Archive && (low_ext == "zip" || low_ext == "tar" || low_ext == "tgz" || low_ext == "gz") {
+        return .ArchiveListing
+    }
+    if !is_dir && (cat == .Code || is_plain_text_ext(low_ext)) {
+        return .CodeText
+    }
+    if !is_dir && cat == .Image && is_native_decoded_image_ext(low_ext) {
+        return .ImageNative
+    }
+    // Office (docx/xlsx/pptx), iWork (pages/numbers/key), PDF, video, audio, HEIC/GIF/TIFF,
+    // RTF/RTFD, CSV/TSV, and other document/media formats use native macOS Quick Look.
+    .QuickLook
+}
+
+pub fn preview_uses_ql(s: AppState) -> bool {
+    if !s.peek_open || s.peek_path.is_empty() { return false }
+    if s.preview.peek_mode == .QuickLook { return true }
+    if s.preview.peek_mode == .ImageNative {
+        let key = "peek:${s.peek_path}"
+        if s.image_failed.contains_str(key) { return true }
+    }
+    false
+}
+
+pub fn preview_mode_name(mode: PreviewMode) -> str {
+    match mode {
+        .QuickLook => "quicklook"
+        .Markdown => "markdown"
+        .CodeText => "code_text"
+        .FolderListing => "folder_listing"
+        .ArchiveListing => "archive_listing"
+        .ImageNative => "image_native"
+        .CloudOnly => "cloud_only"
+    }
+}
+
+/// Exact modal panel geometry (x, y, w, h) for Quick Look Peek, positioned cleanly below the native toolbar.
+pub fn preview_peek_panel_rect(s: AppState) -> (f32, f32, f32, f32) {
+    let w = std.num.min(920.0, std.num.max(220.0, s.win_w - 48.0))
+    let top_min = TOOLBAR_HEIGHT + 12.0
+    let avail_h = std.num.max(200.0, s.win_h - top_min - 24.0)
+    let h = std.num.min(640.0, avail_h)
+    let px = std.num.max(16.0, (s.win_w - w) / 2.0)
+    let py = top_min + std.num.max(0.0, (avail_h - h) / 2.0)
+    (px, py, w, h)
+}
+
+/// Exact logical rect (x, y, w, h) inside the Peek modal where the hosted `QLPreviewView` sits.
+pub fn preview_peek_ql_rect(s: AppState) -> (f32, f32, f32, f32) {
+    let (px, py, w, h) = preview_peek_panel_rect(s)
+    let info_w: f32 = if s.peek_info_expanded { 222.0 } else { 0.0 }
+    let x = px + 16.0
+    let y = py + 69.0
+    let rw = std.num.max(80.0, w - 32.0 - info_w)
+    let rh = std.num.max(80.0, h - 85.0)
+    (x, y, rw, rh)
+}
+
+priv fn any_overlay_covers_inspector(s: AppState) -> bool {
+    if s.peek_open || s.ctx_menu_open || s.layout_popover_open || s.tidy_open
+        || s.about_mac_open || s.settings_open || s.new_folder_open || s.ws_modal_open
+        || s.bm_modal_open || s.layout_save_modal_open || s.undo.batch_rename_open
+        || s.clean_confirm_open || s.ai_add_project_open || s.ai_confirm_stop_pid.is_some()
+    {
+        return true
+    }
+    if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) {
+        if s.win_mgr.windows[wi].tab_ctx_open || s.win_mgr.windows[wi].show_all_tabs {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the selected local file path when the Inspector preview box should host a native `QLPreviewView`.
+pub fn preview_inspector_should_host_ql(s: AppState) -> Option<str> {
+    if any_overlay_covers_inspector(s) { return .None }
+    if !s.inspector_open || s.active_tab != .Folder || s.layout_kind != .OnePane {
+        return .None
+    }
+    let .Some(pane) = active_pane_view(s) else { return .None }
+    if pane.selected_paths.len() != 1u64 { return .None }
+    let sel_path = pane.selected_paths[0]
+    for ent in pane.entries {
+        if ent.path == sel_path {
+            if cloud_is_item_cloud_only(s, ent.path) { return .None }
+            let mode = preview_mode_for_file(ent.path, ent.is_dir, ent.category, ent.ext, false)
+            if mode == .QuickLook {
+                return .Some(ent.path.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Exact logical rect (x, y, w, h) inside the Inspector's `preview_box` for the hosted `QLPreviewView`.
+pub fn preview_inspector_ql_rect(s: AppState) -> (f32, f32, f32, f32) {
+    let insp_w = cloud_inspector_width(s)
+    let tab_h: f32 = if is_tab_bar_visible(s) { TAB_BAR_H } else { 0.0 }
+    let x = s.win_w - insp_w + 3.0 + 13.0 + 1.0
+    let y = TOOLBAR_HEIGHT + tab_h + 13.0 + 26.0 + 12.0 + 1.0
+    let w = std.num.max(80.0, insp_w - 3.0 - 26.0 - 2.0)
+    let h: f32 = 162.0
+    (x, y, w, h)
+}
+
+/// Loads peek state using `preview_mode_for_file`: Office/iWork/PDF/video/audio go to native Quick Look
+/// without reading binary bytes as text; Markdown, code, folders, zip/tar archives, and standard
+/// images keep Blood's built-in viewers.
+pub fn preview_open_peek(mut s: AppState, path: str) needs { std.sys.Fs } {
+    let name = cp.core.path_basename(path)
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let is_dir = if st_opt is .Some(st) { st.kind == .Dir } else { false }
+    let ext = cp.core.file_extension(name)
+    let is_pkg = cp.core.is_known_package_ext(ext)
+    let is_plain_dir = is_dir && !is_pkg
+    let size_bytes = if st_opt is .Some(st) && !is_plain_dir { st.len } else { 0u64 }
+    let mod_ns = if st_opt is .Some(st) { st.modified.ns } else { 0i64 }
+    let (cat, desc) = cp.core.classify_file(name, is_dir)
+    let item_count: Option<u64> = if is_plain_dir {
+        let (cnt, sub_b) = cp.fs.dir_stats_bounded(path, 800u64)
+        size_bytes = sub_b
+        .Some(cnt)
+    } else {
+        .None
+    }
+
+    let ent = cp.core.FsEntry {
+        name,
+        path: path.clone(),
+        is_dir: is_plain_dir,
+        is_package: is_pkg,
+        category: cat,
+        ext: ext.clone(),
+        kind_desc: desc,
+        size_bytes,
+        item_count,
+        modified_ns: mod_ns,
+    }
+
+    let cloud_only = !is_plain_dir && cloud_is_item_cloud_only(s, path)
+    let mode = preview_mode_for_file(path, is_dir, cat, ext, cloud_only)
+
+    s.peek_open = true
+    s.peek_path = path.clone()
+    s.peek_entry = .Some(ent)
+    s.peek_text = ""
+    s.peek_archive_entries = []
+    s.preview.peek_folder_total = 0u64
+    s.peek_pdf_pages = 0u64
+    s.peek_pdf_text = ""
+    s.peek_img_w = 0u32
+    s.peek_img_h = 0u32
+    s.preview.peek_mode = mode
+    close_transient_menus(mut s)
+
+    match mode {
+        .FolderListing => {
+            let subs = cp.fs.list_directory(path, s.settings.show_hidden, .Name, true, "")
+            s.preview.peek_folder_total = subs.len()
+            let lim = std.num.min(subs.len(), 60u64)
+            for i in 0u64..lim {
+                let suffix = if subs[i].is_dir { "/" } else { "  (${cp.core.format_bytes(subs[i].size_bytes)})" }
+                s.peek_archive_entries.push("${subs[i].name}${suffix}")
+            }
+        }
+        .CloudOnly => {
+            s.peek_text = "This file is stored in iCloud. Choose Download Now to load its contents."
+        }
+        .ImageNative => {
+            if size_bytes > 0u64 && size_bytes <= 25u64 * 1024u64 * 1024u64 {
+                let pkey = "peek:${path}"
+                queue_image_file_decode(mut s, pkey, path, PEEK_MAX_DIM)
+                if s.image_dims.lookup(pkey) is .Some((w, h)) {
+                    s.peek_img_w = w
+                    s.peek_img_h = h
+                }
+            }
+        }
+        .ArchiveListing => {
+            if size_bytes > 0u64 && size_bytes <= 24u64 * 1024u64 * 1024u64 {
+                if (try std.sys.Fs.read_regular_bounded(path, 24u64 * 1024u64 * 1024u64)) is .Ok(raw) {
+                    let low = cp.core.ascii_lower(ext)
+                    if low == "zip" {
+                        s.peek_archive_entries = format_zip_entries(raw.view_of())
+                    } else if low == "tar" {
+                        s.peek_archive_entries = format_tar_entries(raw.view_of())
+                    } else if low == "tgz" || low == "gz" {
+                        if (try std.compress.gzip.decompress(raw.view_of(), 24u64 * 1024u64 * 1024u64)) is .Ok(unpacked) {
+                            s.peek_archive_entries = format_tar_entries(unpacked.view_of())
+                        }
+                    }
+                }
+            }
+        }
+        .Markdown | .CodeText => {
+            if size_bytes > 0u64 {
+                if (try std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64)) is .Ok(raw) {
+                    s.peek_text = cp.core.clip_str(std.text.from_utf8_lossy(raw.view_of()), PEEK_TEXT_LIMIT)
+                }
+            }
+        }
+        .QuickLook => {
+            // Native QLPreviewView loads the file lazily off the Blood UI thread.
+            ()
+        }
+    }
+}
+
+/// Renders Markdown nicely inside the Peek modal using CrimsonPath's built-in Markdown block renderer.
+pub fn draw_peek_markdown(s: AppState, mut v: ui.View<AppMsg>) {
+    let doc = parse_markdown_doc(s.peek_text)
+    let (_, _, pw, _) = preview_peek_panel_rect(s)
+    let info_w: f32 = if s.peek_info_expanded { 222.0 } else { 0.0 }
+    let col_w = std.num.max(200.0, pw - 56.0 - info_w)
+    v.col("peek_md_doc", ui.Box { w: ui.Sizing.fixed(col_w), gap: 10.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+        if doc.blocks.is_empty() {
+            ov_copy(s, mut v, "empty_md", if s.peek_text.is_empty() { "Empty Markdown document." } else { s.peek_text.clone() })
+        }
+        for i in 0u64..doc.blocks.len() {
+            let centered = i < doc.centered.len() && doc.centered[i]
+            v.col("pmd_${i}", ui.Box {}) { mut v => md_block(s, doc.blocks[i], i, mut v, centered, col_w) }
+        }
+    }
+}
+
+/// Draws the Peek modal when hosted by native `QLPreviewView`: drawn on the main Metal layer
+/// (without `overlay: true`) so the hosted `QLPreviewView` sibling renders cleanly on top and
+/// receives pointer, scroll, and playback events directly via `hosted_sibling`.
+pub fn draw_ql_peek_modal(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let (px, py, pw, ph) = preview_peek_panel_rect(s)
+    let scrim_a: f32 = if th.dark { 0.44 } else { 0.24 }
+    let veil = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x080810u32, scrim_a)) })
+    let panel_bg = if th.dark { ui.Color.from_rgb(0x222228u32, 0.98) } else { ui.Color.from_rgb(0xfcfcfdu32, 0.98) }
+    let panel = v.style(ui.Style {
+        bg: .Some(panel_bg),
+        border: .Some(chrome_outer_contour(th)),
+        border_w: 1.0,
+        corners: .Squircle,
+        radius: 14.0,
+        clip_children: true,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: if th.dark { 0.42 } else { 0.18 },
+    })
+    let host_bg = v.style(ui.Style {
+        bg: .Some(th.card_alt_bg),
+        border: .Some(chrome_soft_divider(th)),
+        border_w: 0.75,
+        radius: 8.0,
+    })
+
+    v.stack("peek_ql_modal", ui.Box { style: veil, h: ui.Sizing.fill() }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .ClosePeek)
+        bind_peek_keys(mut v)
+        v.rect("backdrop", ui.Box { h: ui.Sizing.fill() })
+        v.on_click(.ClosePeek)
+        v.col("placement", ui.Box { h: ui.Sizing.fill(), pad: ui.Insets { left: px, top: py, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: ui.Sizing.fixed(pw), h: ui.Sizing.fixed(ph), gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                v.row("peek_header", ui.Box { h: ui.Sizing.fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+                    ov_text(s, mut v, "filename", cp.core.path_basename(s.peek_path), 15.0, th.text, ui.FACE_SEMIBOLD)
+                    chrome_icon(mut v, th, "previous", .ChevronLeft, "", .PeekStep(-1i8))
+                    chrome_icon(mut v, th, "next", .ChevronRight, "", .PeekStep(1i8))
+                    ov_button(s, mut v, "info", "Info", s.peek_info_expanded, .PeekToggleInfo)
+                    ov_button(s, mut v, "external", "Open Externally", false, .OpenExternally(s.peek_path.clone()))
+                    chrome_icon(mut v, th, "close", .X, "", .ClosePeek)
+                }
+                md_rule(s, mut v, "separator")
+                v.row("peek_body", ui.Box { h: ui.Sizing.fill(), gap: 12.0 }) { mut v =>
+                    v.col("ql_host_slot", ui.Box { style: host_bg, w: ui.Sizing.fill(), h: ui.Sizing.fill(), align: .Center, justify: .Center }) { mut v =>
+                        let note_st = md_type(s, mut v, 12.5, ui.FACE_REGULAR, th.text_muted)
+                        v.text("ql_label", "Quick Look Preview", note_st)
+                    }
+                    if s.peek_info_expanded {
+                        let surface = v.style(ui.Style { bg: .Some(th.card_alt_bg), radius: 9.0, clip_children: true })
+                        v.col("metadata_col", ui.Box { w: ui.Sizing.fixed(210.0), h: ui.Sizing.fill() }) { mut v =>
+                            v.scroll("metadata", ui.Box { style: surface, w: ui.Sizing.fill(), h: ui.Sizing.fill(), gap: 9.0, pad: ui.Insets.all(11.0) }) { mut v =>
+                                if s.peek_entry is .Some(entry) {
+                                    ov_fact(s, mut v, "size", "Size", cp.core.format_bytes(entry.size_bytes))
+                                    ov_fact(s, mut v, "kind", "Kind", if entry.kind_desc.is_empty() { cp.core.FileCategory.label(entry.category) } else { entry.kind_desc.clone() })
+                                    ov_fact(s, mut v, "modified", "Modified", cp.core.format_date_ns_in_tz(entry.modified_ns, s.local_tz))
+                                }
+                                let loc = cp.core.compact_path(cp.core.path_parent(s.peek_path), s.home_dir)
+                                let display_loc = if loc == "~" { "Home" } else if loc.starts_with("~/") { "Home › ${loc[2u64..]}" } else { loc }
+                                ov_fact(s, mut v, "location", "Location", display_loc)
+                                ov_button(s, mut v, "copy_path", "Copy Full Path", false, .CopySelectedPath)
+                            }
+                        }
+                    }
+                }
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Key { key: .Escape, .. } => ui.Reply.Send(.ClosePeek),
+                    .Down { button: .Left, .. } => ui.Reply.Take,
+                    _ => ui.Reply.Pass,
+                }
+            }
+        }
+    }
+}
+
+pub fn update_preview_msg(mut s: AppState, move msg: PreviewMsg) needs { std.sys.Fs } {
+    match msg {
+        .QlKeyClose => {
+            s.peek_open = false
+            mem_release_overlay_buffers(mut s)
+        }
+        .QlKeyStep(delta) => {
+            if s.peek_open {
+                step_peek(mut s, delta)
+            }
+        }
+    }
+}
+
+/// Synchronizes native Quick Look views (Space Peek & Inspector), File menu Open With,
+/// pending native Open With popups, and pending background compress jobs.
+pub fn preview_sync_native(
+    mut s: AppState,
+    mut r: ui.app.Runner<WinId, AppMsg>,
+) needs { CpPreview } {
+    if !s.preview.native_ready { return }
+    let _ = CpPreview.set_qa_mode(if s.qa_audit_mode { 1 } else { 0 })
+
+    // 1. Resolve active window CGWindowID
+    let cg_wid = s.mac_cg_wid
+    if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) {
+        if s.win_mgr.windows[wi].cg_wid > 0 {
+            cg_wid = s.win_mgr.windows[wi].cg_wid
+        }
+    }
+    let dark_flag: i32 = match settings_effective_appearance_mode(s) {
+        .System => -1
+        .Light => 0
+        .Dark => 1
+    }
+
+    // 2. Sync Space Peek Quick Look (slot 0)
+    if preview_uses_ql(s) && cg_wid > 0 {
+        let (qx, qy, qw, qh) = preview_peek_ql_rect(s)
+        let pb = std.bytes.of_str(s.peek_path)
+        let ok = CpPreview.ql_show(QL_SLOT_PEEK, cg_wid, pb.view_of(), qx, qy, qw, qh, dark_flag)
+        s.preview.ql_peek_active = ok != 0
+    } else if s.preview.ql_peek_active {
+        let _ = CpPreview.ql_hide(QL_SLOT_PEEK)
+        s.preview.ql_peek_active = false
+    }
+
+    // 3. Sync Inspector Quick Look (slot 1)
+    if !s.preview.ql_peek_active && preview_inspector_should_host_ql(s) is .Some(ipath) && cg_wid > 0 {
+        let (ix, iy, iw, ih) = preview_inspector_ql_rect(s)
+        let pb = std.bytes.of_str(ipath)
+        let ok = CpPreview.ql_show(QL_SLOT_INSPECTOR, cg_wid, pb.view_of(), ix, iy, iw, ih, dark_flag)
+        s.preview.ql_inspector_active = ok != 0
+        s.preview.ql_inspector_path = if ok != 0 { ipath } else { "" }
+    } else if s.preview.ql_inspector_active {
+        let _ = CpPreview.ql_hide(QL_SLOT_INSPECTOR)
+        s.preview.ql_inspector_active = false
+        s.preview.ql_inspector_path = ""
+    }
+
+    // 4. Sync File menu "Open With" submenu
+    let fm_paths = openwith_file_menu_targets(s)
+    let fm_joined = std.text.join(fm_paths, "\n")
+    let fm_enabled: i32 = if !fm_paths.is_empty() { 1 } else { 0 }
+    let fm_key = "${fm_enabled}:${fm_joined}"
+    if fm_key != s.preview.file_menu_last_key {
+        let fmb = std.bytes.of_str(fm_joined)
+        if CpPreview.openwith_sync_file_menu(fmb.view_of(), fm_enabled) != 0 {
+            s.preview.file_menu_last_key = fm_key
+        }
+    }
+
+    // 5. Launch any queued background compress jobs off the UI thread
+    if !s.preview.pending_compress_starts.is_empty() {
+        let starts = std.mem.take(mut s.preview.pending_compress_starts)
+        for (job_id, paths, dest_zip) in starts {
+            let pb = std.bytes.of_str(std.text.join(paths, "\n"))
+            let db = std.bytes.of_str(dest_zip)
+            let _ = CpPreview.compress_start(job_id, pb.view_of(), db.view_of())
+        }
+    }
+
+    // 6. Show native Open With popup NSMenu if requested from right-click menu
+    if std.mem.take(mut s.preview.pending_openwith_popup) is .Some((paths, x, y)) {
+        if !paths.is_empty() {
+            let pb = std.bytes.of_str(std.text.join(paths, "\n"))
+            let _ = CpPreview.openwith_popup(cg_wid, pb.view_of(), x, y)
+            r.invalidate(s.win_mgr.active_win)
+        }
+    }
+
+    // 7. Refresh cached Open With app choices while the toolbar More popover is open
+    if s.layout_popover_open && !fm_paths.is_empty() && fm_joined != s.preview.openwith_cache_key {
+        let fmb = std.bytes.of_str(fm_joined)
+        let buf = std.Vec.zeroed_u8(32768u64)
+        let n = CpPreview.openwith_model_json(fmb.view_of(), mut buf.view_of_mut())
+        let parsed_apps: Vec<(str, str, bool)> = []
+        if n > 0 {
+            let raw_json = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+            if (try std.json.Value.parse(raw_json)) is .Ok(obj) {
+                if obj.get_view("apps") is .Some(arr) && arr.is_array() {
+                    for i in 0u64..arr.len() {
+                        if arr.at_view(i) is .Some(item) {
+                            let lbl = match item.get_view("label") {
+                                .Some(v) => v.as_str() ?? ""
+                                .None => ""
+                            }
+                            let ap = match item.get_view("path") {
+                                .Some(v) => v.as_str() ?? ""
+                                .None => ""
+                            }
+                            let is_def = match item.get_view("is_default") {
+                                .Some(v) => v.as_bool() ?? false
+                                .None => false
+                            }
+                            if !lbl.is_empty() && !ap.is_empty() {
+                                parsed_apps.push((lbl, ap, is_def))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s.preview.openwith_cache_key = fm_joined.clone()
+        s.preview.openwith_cache_apps = parsed_apps
+        r.invalidate(s.win_mgr.active_win)
+    }
+
+    // 8. Dispatch any queued Open With launch from the cascading submenu
+    if std.mem.take(mut s.preview.pending_openwith_launch) is .Some((paths, app_spec, kind)) {
+        if !paths.is_empty() {
+            let pb = std.bytes.of_str(std.text.join(paths, "\n"))
+            let ab = std.bytes.of_str(app_spec)
+            let _ = CpPreview.openwith_launch(pb.view_of(), ab.view_of(), kind)
+            r.invalidate(s.win_mgr.active_win)
+        }
+    }
+}
+
+/// Drains events emitted by `cp_preview.m` (Quick Look keyboard events, Open With feedback,
+/// background Compress completions).
+pub fn drain_preview_bridge_events(
+    mut s: AppState,
+    mut r: ui.app.Runner<WinId, AppMsg>,
+) needs { std.sys.Fs, std.sys.Clock, CpPreview } {
+    if !s.preview.native_ready { return }
+    let buf = std.Vec.zeroed_u8(4096u64)
+    let kind: i32 = 0
+    let job_id: i32 = 0
+    let ok: i32 = 0
+    let dirty = false
+
+    while true {
+        let n = CpPreview.poll_event(mut kind, mut job_id, mut ok, mut buf.view_of_mut())
+        if n < 0 { break }
+        let payload = if n > 0 {
+            std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        } else {
+            ""
+        }
+        if kind == PREVIEW_EVT_CLOSE {
+            if s.peek_open {
+                s.peek_open = false
+                mem_release_overlay_buffers(mut s)
+                dirty = true
+            }
+        } else if kind == PREVIEW_EVT_STEP_PREV {
+            if s.peek_open {
+                step_peek(mut s, -1i8)
+                dirty = true
+            }
+        } else if kind == PREVIEW_EVT_STEP_NEXT {
+            if s.peek_open {
+                step_peek(mut s, 1i8)
+                dirty = true
+            }
+        } else if kind == PREVIEW_EVT_OPENWITH_LAUNCHED {
+            if !payload.is_empty() {
+                push_toast(mut s, payload, false)
+                dirty = true
+            }
+        } else if kind == PREVIEW_EVT_COMPRESS_DONE {
+            s.now_ns = std.time.wall_ns()
+            handle_compress_done(mut s, job_id, ok != 0, payload)
+            dirty = true
+        } else if kind == PREVIEW_EVT_OPEN_IN_EDITOR {
+            if !payload.is_empty() {
+                open_markdown_file(mut s, payload)
+                dirty = true
+            }
+        }
+    }
+
+    if dirty {
+        r.invalidate_all()
+    }
+}
+
+test "preview_mode_for_file routes office, pages, video, pdf to QuickLook and keeps markdown, zip, folder, code" {
+    // Must use Quick Look
+    assert preview_mode_for_file("/a/report.docx", false, .Document, "docx", false) == .QuickLook
+    assert preview_mode_for_file("/a/budget.xlsx", false, .Spreadsheet, "xlsx", false) == .QuickLook
+    assert preview_mode_for_file("/a/deck.pptx", false, .Presentation, "pptx", false) == .QuickLook
+    assert preview_mode_for_file("/a/notes.pages", true, .Document, "pages", false) == .QuickLook
+    assert preview_mode_for_file("/a/notes.pages", false, .Document, "pages", false) == .QuickLook
+    assert preview_mode_for_file("/a/clip.mp4", false, .Video, "mp4", false) == .QuickLook
+    assert preview_mode_for_file("/a/clip.mov", false, .Video, "mov", false) == .QuickLook
+    assert preview_mode_for_file("/a/spec.pdf", false, .Pdf, "pdf", false) == .QuickLook
+    assert preview_mode_for_file("/a/song.m4a", false, .Audio, "m4a", false) == .QuickLook
+    assert preview_mode_for_file("/a/photo.heic", false, .Image, "heic", false) == .QuickLook
+
+    // Keep what is better than Quick Look today
+    assert preview_mode_for_file("/a/README.md", false, .Markdown, "md", false) == .Markdown
+    assert preview_mode_for_file("/a/Docs", true, .Folder, "", false) == .FolderListing
+    assert preview_mode_for_file("/a/PressKit.zip", false, .Archive, "zip", false) == .ArchiveListing
+    assert preview_mode_for_file("/a/main.blood", false, .Code, "blood", false) == .CodeText
+    assert preview_mode_for_file("/a/app.py", false, .Code, "py", false) == .CodeText
+    assert preview_mode_for_file("/a/hero.png", false, .Image, "png", false) == .ImageNative
+
+    // Cloud-only never triggers downloads
+    assert preview_mode_for_file("/a/report.docx", false, .Document, "docx", true) == .CloudOnly
+}
+
+test "preview_peek_ql_rect stays below native toolbar and adapts to info sidebar" {
+    let s = AppState { win_w: 1360.0, win_h: 860.0, peek_info_expanded: true }
+    let (x1, y1, w1, h1) = preview_peek_ql_rect(s)
+    assert y1 > TOOLBAR_HEIGHT
+    assert w1 > 400.0 && h1 > 400.0
+    s.peek_info_expanded = false
+    let (x2, y2, w2, h2) = preview_peek_ql_rect(s)
+    assert x1 == x2 && y1 == y2 && h1 == h2
+    assert w2 > w1 + 200.0
+}

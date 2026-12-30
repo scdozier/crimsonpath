@@ -1,0 +1,739 @@
+namespace crimsonpath
+
+priv fn make_test_state(dark: bool) -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let s = open_app_state("", "/tmp", 1_766_900_000_000_000_000i64, true)
+    s.theme = Theme.for_dark(dark)
+    s.settings.dark_theme = dark
+    s.win_w = 1360.0
+    s.win_h = 860.0
+    s.workspaces = [
+        cp.core.WorkspaceDef {
+            id: 1u64,
+            name: "Product Launch",
+            color_hex: "#7C5CFF",
+            description: "All assets & roadmap for launch",
+            items: [
+                cp.core.WorkspaceItem {
+                    path: "/tmp",
+                    label: "tmp",
+                    is_dir: true,
+                    category: .Folder,
+                },
+            ],
+        },
+    ]
+    s
+}
+
+priv fn step_and_audit(s: AppState) {
+    let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    assert shell.quads > 0u64
+    assert shell.runs > 0u64
+    let violations = run_layout_audit(s)
+    assert violations.is_empty()
+}
+
+test "render folder layouts inspector light and dark" {
+    provide { std.sys.Host } {
+        let s = make_test_state(false)
+        step_and_audit(s)
+
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .ToggleTheme, mut cmds)
+        update(mut s, .ToggleInspector, mut cmds)
+        step_and_audit(s)
+
+        update(mut s, .ToggleInspector, mut cmds)
+        update(mut s, .SetLayoutKind(.SideBySide), mut cmds)
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .GroupByKind }, mut cmds)
+        step_and_audit(s)
+
+        update(mut s, .SetLayoutKind(.FourPanes), mut cmds)
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+        step_and_audit(s)
+    }
+}
+
+test "render finder views feature tabs and markdown split" {
+    provide { std.sys.Host } {
+        let s = make_test_state(true)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        update(mut s, .OpenLocation("finder://recents"), mut cmds)
+        step_and_audit(s)
+
+        update(mut s, .OpenLocation("finder://shared"), mut cmds)
+        step_and_audit(s)
+
+        update(mut s, .OpenLocation("finder://airdrop"), mut cmds)
+        step_and_audit(s)
+
+        update(mut s, .OpenLocation("finder://tag/Blue"), mut cmds)
+        step_and_audit(s)
+
+        update(mut s, .SelectTab(.Workspace(1u64)), mut cmds)
+        step_and_audit(s)
+
+        update(mut s, .SelectTab(.FreeUpSpace), mut cmds)
+        step_and_audit(s)
+
+        update(mut s, .SelectTab(.Installed), mut cmds)
+        step_and_audit(s)
+
+        update(mut s, .SelectTab(.AiAgents), mut cmds)
+        step_and_audit(s)
+
+        let md_src = "---\ntitle: Launch Plan\nstatus: In Progress\n---\n# Launch Plan\n\n> [!NOTE]\n> Final checks before release.\n\n- [ ] Ship v1.0\n- [x] Verify QA\n\n| Check | Owner |\n| --- | --- |\n| UI | QA |\n\n```mermaid\ngraph LR\n  A[Edit] --> B[Preview]\n```\n\n$$$$\nE = mc^2\n$$$$\n"
+        s.md_open_path = .Some("/tmp/Launch plan.md")
+        s.md_title = "Launch plan.md"
+        s.md_text = md_src.clone()
+        s.md_saved_text = md_src
+        let parsed = parse_markdown_doc(s.md_text)
+        s.md_headings = parsed.headings
+        s.md_mode = .Split
+        s.active_tab = .MarkdownDoc
+        step_and_audit(s)
+
+        let reply = handle_qa_line(mut s, mut cmds, "{\"cmd\":\"action\",\"name\":\"markdown_toggle_task\",\"index\":8}")
+        assert reply.contains("\"ok\":true")
+    }
+}
+
+test "render overlays confirmations and qa dispatch" {
+    provide { std.sys.Host } {
+        let s = make_test_state(false)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        step_and_audit(s)
+
+        update(mut s, .CloseAllOverlays, mut cmds)
+        update(mut s, .OpenGlobalSearch, mut cmds)
+        update(mut s, .SetGlobalSearchQuery("Launch"), mut cmds)
+        step_and_audit(s)
+
+        update(mut s, .CloseAllOverlays, mut cmds)
+        update(mut s, .OpenSettings, mut cmds)
+        step_and_audit(s)
+
+        update(mut s, .CloseAllOverlays, mut cmds)
+        update(mut s, .OpenAboutMac, mut cmds)
+        step_and_audit(s)
+
+        update(mut s, .CloseAllOverlays, mut cmds)
+        s.ai_confirm_stop_pid = .Some(4242u64)
+        step_and_audit(s)
+        s.ai_confirm_stop_pid = .None
+
+        s.clean_confirm_open = true
+        step_and_audit(s)
+        s.clean_confirm_open = false
+
+        let ping = handle_qa_line(mut s, mut cmds, "{\"cmd\":\"ping\"}")
+        assert ping.contains("crimsonpath")
+        assert ping.contains("\"version\":\"0.1.0\"")
+        let st = handle_qa_line(mut s, mut cmds, "{\"cmd\":\"state\"}")
+        assert st.contains("\"ok\":true")
+    }
+}
+
+priv fn channel_sum(c: ui.Color) -> f32 {
+    c.r + c.g + c.b
+}
+
+// Live AppKit values from macOS 27; a swapped blend turns Dark surfaces near-white.
+test "golden gate palette keeps surfaces close to the canvas" {
+    let alpha: Vec<f32> = []
+    let dark_rgb: Vec<u32> = [0x007affu32, 0xdfdfdfu32, 0x9a9a9au32, 0x565656u32, 0x1e1e1eu32, 0x1e1e1eu32, 0x282828u32, 0x343434u32, 0x464646u32, 0x0091ffu32, 0x30d158u32, 0xff9230u32, 0xff4245u32, 0x6d7cffu32, 0xdb34f2u32]
+    let dark = Theme.from_golden_gate(true, dark_rgb.view_of(), alpha.view_of())
+    let dark_surfaces: Vec<ui.Color> = [dark.card_bg, dark.card_alt_bg, dark.card_hover, dark.field_bg, dark.code_bg, dark.sidebar_selected, dark.sidebar_hover, dark.field_border]
+    for c in dark_surfaces {
+        assert channel_sum(c) < 0.6
+    }
+
+    let light_rgb: Vec<u32> = [0x007affu32, 0x262626u32, 0x7f7f7fu32, 0xbdbdbdu32, 0xffffffu32, 0xffffffu32, 0xf6f6f6u32, 0xe6e6e6u32, 0xdcdcdcu32, 0x0088ffu32, 0x34c759u32, 0xff8d28u32, 0xff383cu32, 0x6155f5u32, 0xcb30e0u32]
+    let light = Theme.from_golden_gate(false, light_rgb.view_of(), alpha.view_of())
+    let light_surfaces: Vec<ui.Color> = [light.card_bg, light.card_alt_bg, light.card_hover, light.field_bg, light.sidebar_selected, light.sidebar_hover]
+    for c in light_surfaces {
+        assert channel_sum(c) > 2.0
+    }
+}
+
+test "mermaid math svg extraction and duplicate path parsing" {
+    let md_src = "# Pipeline\n\n```mermaid\ngraph LR\n  A[Finder Pane] --> B[Peek / Markdown]\n```\n\n$$$$\nS_{\\text{free}} = S_{\\text{disk}} - \\sum_{i} S_i\n$$$$\n"
+    let doc = parse_markdown_doc(md_src)
+    let diag_labels: Vec<str> = []
+    let math_labels: Vec<str> = []
+    for blk in doc.blocks {
+        match blk {
+            .Diagram { svg, .. } => {
+                let (w, h, labels) = svg_extract_meta(svg)
+                assert w > 0.0 && h > 0.0
+                for l in labels { diag_labels.push(l.text.clone()) }
+            }
+            .MathBlock { svg, .. } => {
+                let (w, h, labels) = svg_extract_meta(svg)
+                assert w > 0.0 && h > 0.0
+                for l in labels { math_labels.push(l.text.clone()) }
+            }
+            _ => ()
+        }
+    }
+    assert diag_labels.contains("Finder Pane")
+    assert diag_labels.contains("Peek / Markdown")
+    assert math_labels.contains("free")
+    assert math_labels.contains("∑")
+    assert fv_duplicate_original_path("/tmp/Invoice-0923 (1).pdf") == "/tmp/Invoice-0923.pdf"
+}
+
+test "sidebar menu get info selects the folder in its parent" {
+    provide { std.sys.Host } {
+        let s = make_test_state(false)
+        let cmds = ui.Cmds.new<AppMsg>()
+        s.inspector_open = false
+
+        update(mut s, .OpenSidebarMenu { path: "/usr/bin", x: 40.0, y: 120.0 }, mut cmds)
+        assert s.ctx_menu_sidebar
+        step_and_audit(s)
+
+        update(mut s, .ShowEnclosing { path: "/usr/bin", info: true }, mut cmds)
+        assert !s.ctx_menu_open && s.inspector_open
+        assert s.panes[s.active_pane_idx].path == "/usr"
+        assert s.panes[s.active_pane_idx].selected_paths.contains("/usr/bin")
+    }
+}
+
+test "folding sidebar sections and list folders" {
+    provide { std.sys.Host } {
+        let s = make_test_state(false)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation("/usr"), mut cmds)
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+        let flat = s.panes[0u64].entries.len()
+
+        update(mut s, .ToggleDirExpanded { pane: 0u64, path: "/usr/lib" }, mut cmds)
+        assert s.panes[0u64].entries.len() > flat
+        s.panes[0u64].selected_paths = ["/usr/lib", "/usr/lib/dyld"]
+        assert active_pane_selected(s).len() == 1u64
+
+        update(mut s, .ToggleSection("Tags"), mut cmds)
+        assert s.settings.collapsed_sections.contains("Tags")
+        update(mut s, .ToggleSidebar, mut cmds)
+        step_and_audit(s)
+
+        update(mut s, .ToggleDirExpanded { pane: 0u64, path: "/usr/lib" }, mut cmds)
+        assert s.panes[0u64].entries.len() == flat
+    }
+}
+
+test "nested folder expansion, app non-expansion, show package contents, and navigation consistency" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_nav")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("${root}/Alpha/Sub/Deep")?
+        std.sys.write_text("${root}/Alpha/Sub/Deep/leaf.txt", "hi")?
+        std.sys.write_text("${root}/Alpha/z.txt", "z")?
+        std.sys.write_text("${root}/Alpha/a.txt", "a")?
+        std.sys.Fs.make_dir_all("${root}/Demo.app/Contents")?
+        std.sys.write_text("${root}/Demo.app/Contents/Info.plist", "<plist/>")?
+
+        let s = make_test_state(false)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation("${root}/"), mut cmds)
+        assert s.panes[0u64].path == root
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+        let base_count = s.panes[0u64].entries.len()
+        assert base_count == 2u64
+
+        // App bundle cannot be expanded and ActivateEntry never browses into it.
+        update(mut s, .ToggleDirExpanded { pane: 0u64, path: "${root}/Demo.app" }, mut cmds)
+        assert s.panes[0u64].entries.len() == base_count
+        update(mut s, .ActivateEntry { pane: 0u64, path: "${root}/Demo.app" }, mut cmds)
+        assert s.panes[0u64].path == root
+        update(mut s, .ClosePeek, mut cmds)
+
+        // ShowPackageContents explicitly enters the package and NavigateUp returns to root.
+        update(mut s, .ShowPackageContents("${root}/Demo.app"), mut cmds)
+        assert s.panes[0u64].path == "${root}/Demo.app"
+        assert s.panes[0u64].entries.len() == 1u64 && s.panes[0u64].entries[0u64].name == "Contents"
+        update(mut s, .NavigateUp, mut cmds)
+        assert s.panes[0u64].path == root
+        update(mut s, .NavigateBack, mut cmds)
+        assert s.panes[0u64].path == "${root}/Demo.app"
+        update(mut s, .NavigateFwd, mut cmds)
+        assert s.panes[0u64].path == root
+
+        // Multi-level expansion tracks exact depth, sorts children like parent, survives refresh, and clears hidden selection.
+        update(mut s, .ToggleDirExpanded { pane: 0u64, path: "${root}/Alpha" }, mut cmds)
+        update(mut s, .ToggleDirExpanded { pane: 0u64, path: "${root}/Alpha/Sub" }, mut cmds)
+        update(mut s, .ToggleDirExpanded { pane: 0u64, path: "${root}/Alpha/Sub/Deep" }, mut cmds)
+        let leaf_depth: u64 = 0u64
+        for ent in s.panes[0u64].entries {
+            if ent.name == "leaf.txt" { leaf_depth = ent.depth }
+        }
+        assert leaf_depth == 3u64
+
+        // Children sort reverses when parent sort reverses.
+        update(mut s, .SetPaneSort { pane: 0u64, key: .Name }, mut cmds)
+        assert !s.panes[0u64].sort_asc
+        let z_ix: u64 = 999u64
+        let a_ix: u64 = 999u64
+        for i in 0u64..s.panes[0u64].entries.len() {
+            if s.panes[0u64].entries[i].name == "z.txt" { z_ix = i }
+            if s.panes[0u64].entries[i].name == "a.txt" { a_ix = i }
+        }
+        assert z_ix < a_ix
+
+        // Refresh preserves expansion state.
+        let expanded_count = s.panes[0u64].entries.len()
+        update(mut s, .RefreshActive, mut cmds)
+        assert s.panes[0u64].entries.len() == expanded_count
+
+        // Selecting a deep child and collapsing parent clears hidden selection & descendant expansion.
+        update(mut s, .SelectEntry { pane: 0u64, path: "${root}/Alpha/Sub/Deep/leaf.txt", multi: false, range: false }, mut cmds)
+        assert s.panes[0u64].selected_paths.len() == 1u64
+        update(mut s, .ToggleDirExpanded { pane: 0u64, path: "${root}/Alpha" }, mut cmds)
+        assert s.panes[0u64].entries.len() == base_count
+        assert s.panes[0u64].selected_paths.is_empty()
+        assert s.panes[0u64].expanded_dirs.is_empty()
+        assert s.panes[0u64].last_clicked_idx.is_none()
+
+        // Dual pane: expanding in pane 1 works independently of pane 0.
+        update(mut s, .SetLayoutKind(.SideBySide), mut cmds)
+        update(mut s, .FocusPane(1u64), mut cmds)
+        update(mut s, .OpenLocation(root.clone()), mut cmds)
+        update(mut s, .SetPaneViewMode { pane: 1u64, mode: .List }, mut cmds)
+        let p1_flat = s.panes[1u64].entries.len()
+        update(mut s, .ToggleDirExpanded { pane: 1u64, path: "${root}/Alpha" }, mut cmds)
+        assert s.panes[1u64].entries.len() > p1_flat
+        assert s.panes[0u64].entries.len() == base_count
+        step_and_audit(s)
+    }
+}
+
+test "macos bridge batch metadata, icons, byte formatter, and localizedStandardCompare" {
+    provide { std.sys.Host, CpMacOs } {
+        let fb = std.Vec.zeroed_u8(64u64)
+        let fn_rc = CpMacOs.format_bytes_native(1_500_000u64, mut fb.view_of_mut())
+        assert fn_rc > 0
+        let fstr = std.text.from_utf8_lossy(fb.view_of()[..fn_rc.to_u64()])
+        assert fstr.contains("MB")
+
+        let names = std.bytes.of_str("File 10\nFile 2\nFile 1")
+        let ranks = Vec.filled<u32>(3u64, 0u32)
+        let sr = CpMacOs.sort_order(names.view_of(), mut ranks.view_of_mut())
+        assert sr == 3
+        assert ranks[2u64] < ranks[1u64] && ranks[1u64] < ranks[0u64]
+
+        if dir_exists("/System/Applications/Calculator.app") {
+            let paths = std.bytes.of_str("/System/Applications/Calculator.app\n/System/Applications/Utilities")
+            let out = std.Vec.zeroed_u8(4096u64)
+            let mr = CpMacOs.batch_meta(paths.view_of(), mut out.view_of_mut())
+            assert mr > 0
+            let lines = std.text.from_utf8_lossy(out.view_of()[..mr.to_u64()]).split("\n")
+            let calc_cols = lines[0u64].split("\t")
+            assert calc_cols.len() >= 5u64
+            let calc_flags: Option<u64> = try std.num.parse_u64(calc_cols[0u64])
+            assert ((calc_flags ?? 0u64) & 1u64) != 0u64
+            assert calc_cols[1u64] == "Calculator"
+            assert calc_cols[2u64] == "Application"
+            let util_cols = lines[1u64].split("\t")
+            let util_flags: Option<u64> = try std.num.parse_u64(util_cols[0u64])
+            assert ((util_flags ?? 0u64) & 4u64) != 0u64
+
+            let px_buf = std.Vec.zeroed_u8(64u64 * 64u64 * 4u64)
+            let iw: u32 = 0u32
+            let ih: u32 = 0u32
+            let calc_p = std.bytes.of_str("/System/Applications/Calculator.app")
+            let ir = CpMacOs.file_icon(calc_p.view_of(), 64u32, mut px_buf.view_of_mut(), mut iw, mut ih)
+            assert ir == (64 * 64 * 4) && iw == 64u32 && ih == 64u32
+            let nonzero = false
+            for i in 0u64..px_buf.len() {
+                if px_buf[i] != 0u8 { nonzero = true; break }
+            }
+            assert nonzero
+        }
+    }
+}
+
+priv struct CtxUiHolder {
+    s: AppState
+    emitted: Vec<AppMsg> = []
+}
+
+priv fn ctx_step(mut s: AppState, mut sess: ui.Session<AppMsg>) {
+    let sh = ui.FakeShell {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut sh, ui.OutlineText {}, draw_app)
+    s.ctx_hit_rects = context_collect_hit_rects(s, sess.scene)
+}
+
+priv fn ctx_send_host(
+    mut s: AppState,
+    mut sess: ui.Session<AppMsg>,
+    kind: u32,
+    mods: u32,
+    x: f32,
+    y: f32,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ev = ui.engine.HostEvent {
+        kind,
+        mods,
+        a: (x * 16.0).to_i32(),
+        b: (y * 16.0).to_i32(),
+        t_ns: 1_000_000u64,
+    }
+    let holder = CtxUiHolder { s: std.mem.replace(mut s, AppState {}), emitted: [] }
+    let _ = ui.engine.dispatch_host_event_with(
+        ev,
+        mut sess.scene,
+        mut holder,
+        { h, mut v => draw_app(h.s, mut v) },
+        { mut h, move msg, move cmds =>
+            h.emitted.push(move msg)
+            cmds
+        },
+    )
+    let msgs = holder.emitted
+    s = move holder.s
+    let cmds = ui.Cmds.new<AppMsg>()
+    for i in 0u64..msgs.len() {
+        let m = msgs[i].clone()
+        update(mut s, move m, mut cmds)
+    }
+}
+
+priv fn ctx_find_file_rect(rects: Vec<ContextHitRect>, path: str) -> Option<ui.Rect> {
+    for hr in rects {
+        if hr.kind is .FileEntry { path: p, .. } && p == path {
+            return .Some(hr.rect)
+        }
+    }
+    .None
+}
+
+priv fn ctx_find_sidebar_rect(rects: Vec<ContextHitRect>, path: str) -> Option<ui.Rect> {
+    for hr in rects {
+        if hr.kind is .SidebarItem { path: p } && p == path {
+            return .Some(hr.rect)
+        }
+    }
+    .None
+}
+
+priv fn ctx_find_empty_folder_point(rects: Vec<ContextHitRect>, pane: u64) -> Option<(f32, f32)> {
+    for hr in rects {
+        if hr.kind is .EmptyFolder { pane: p } && p == pane {
+            return .Some((hr.rect.x + hr.rect.w - 40.0, hr.rect.y + hr.rect.h - 24.0))
+        }
+    }
+    .None
+}
+
+test "consecutive right-click switches highlight and context menu across all view modes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_ctx_switch")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let fa = cp.core.join_path(root, "cp2test-alpha.txt")
+        let fb = cp.core.join_path(root, "cp2test-beta.txt")
+        let fc = cp.core.join_path(root, "cp2test-gamma.txt")
+        let fd = cp.core.join_path(root, "cp2test-delta.txt")
+        let sub = cp.core.join_path(root, "cp2test-folder")
+        std.sys.write_text(fa, "alpha")?
+        std.sys.write_text(fb, "beta")?
+        std.sys.write_text(fc, "gamma")?
+        std.sys.write_text(fd, "delta")?
+        std.sys.Fs.make_dir_all(sub)?
+
+        let s = make_test_state(false)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(root.clone()), mut cmds)
+        let right_mods: u32 = 1u32 << 16u32
+        let ctrl_left_mods: u32 = 8u32
+
+        let modes: Vec<cp.core.ViewMode> = [.List, .Grid, .GroupByKind, .GroupByDate]
+        for mode in modes {
+            update(mut s, .CloseContextMenu, mut cmds)
+            update(mut s, .SetPaneViewMode { pane: 0u64, mode }, mut cmds)
+            s.panes[0u64].selected_paths = []
+            let sess = ui.Session.open<AppMsg>(8192u64, s.win_w, s.win_h)
+            defer { sess.scene.close() }
+            ctx_step(mut s, mut sess)
+
+            // Pick target A and target B so B has exposed surface outside A's open menu panel
+            let target_a = if mode == .Grid { fd } else { fa }
+            let target_b = if mode == .Grid { fa } else { fb }
+            let .Some(ra) = ctx_find_file_rect(s.ctx_hit_rects, target_a) else { assert false; return }
+            let (ax, ay) = if mode == .Grid {
+                (ra.x + ra.w * 0.5, ra.y + ra.h * 0.5)
+            } else {
+                (ra.x + 40.0, ra.y + ra.h * 0.5)
+            }
+
+            // 1. Initial right-click on file A opens context menu for A
+            ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, right_mods, ax, ay)
+            ctx_step(mut s, mut sess)
+            ctx_send_host(mut s, mut sess, ui.engine.EV_UP, right_mods, ax, ay)
+            ctx_step(mut s, mut sess)
+            assert s.ctx_menu_open
+            assert !s.ctx_menu_sidebar
+            assert s.ctx_menu_path == .Some(target_a.clone())
+            assert s.panes[0u64].selected_paths == [target_a.clone()]
+
+            // Refresh coordinates from current post-selection layout (Inspector may have opened)
+            let .Some(ra_live) = ctx_find_file_rect(s.ctx_hit_rects, target_a) else { assert false; return }
+            let .Some(rb_live) = ctx_find_file_rect(s.ctx_hit_rects, target_b) else { assert false; return }
+            let (ax_live, ay_live) = if mode == .Grid {
+                (ra_live.x + ra_live.w * 0.5, ra_live.y + ra_live.h * 0.5)
+            } else {
+                (ra_live.x + 40.0, ra_live.y + ra_live.h * 0.5)
+            }
+            let (bx, by) = if mode == .Grid {
+                (rb_live.x + rb_live.w * 0.5, rb_live.y + rb_live.h * 0.5)
+            } else {
+                (rb_live.x + rb_live.w - 40.0, rb_live.y + rb_live.h * 0.5)
+            }
+
+            // 2. Right-clicking INSIDE the open menu panel takes input without closing
+            let mx = std.num.clamp(s.ctx_menu_x, 6.0, s.win_w - 260.0) + 24.0
+            let my = std.num.clamp(s.ctx_menu_y, 6.0, s.win_h - 320.0) + 24.0
+            ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, right_mods, mx, my)
+            ctx_step(mut s, mut sess)
+            ctx_send_host(mut s, mut sess, ui.engine.EV_UP, right_mods, mx, my)
+            ctx_step(mut s, mut sess)
+            assert s.ctx_menu_open
+            assert s.ctx_menu_path == .Some(target_a.clone())
+
+            // 3. Consecutive right-click on file B while menu A is open:
+            //    Down immediately closes A and highlights B; Up opens B's menu
+            ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, right_mods, bx, by)
+            assert !s.ctx_menu_open
+            assert s.panes[0u64].selected_paths == [target_b.clone()]
+            ctx_step(mut s, mut sess)
+            ctx_send_host(mut s, mut sess, ui.engine.EV_UP, right_mods, bx, by)
+            ctx_step(mut s, mut sess)
+            assert s.ctx_menu_open
+            assert !s.ctx_menu_sidebar
+            assert s.ctx_menu_path == .Some(target_b.clone())
+            assert s.panes[0u64].selected_paths == [target_b.clone()]
+
+            // 4. Ctrl+left-click while menu B is open switches back to file A
+            ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, ctrl_left_mods, ax_live, ay_live)
+            assert !s.ctx_menu_open
+            assert s.panes[0u64].selected_paths == [target_a.clone()]
+            ctx_step(mut s, mut sess)
+            ctx_send_host(mut s, mut sess, ui.engine.EV_UP, ctrl_left_mods, ax_live, ay_live)
+            ctx_step(mut s, mut sess)
+            assert s.ctx_menu_open
+            assert s.ctx_menu_path == .Some(target_a.clone())
+
+            // 5. Grid / Kind folder card right-click switch works too
+            if mode == .Grid || mode == .GroupByKind {
+                let .Some(rs) = ctx_find_file_rect(s.ctx_hit_rects, sub) else { assert false; return }
+                let (sx, sy) = (rs.x + 24.0, rs.y + rs.h * 0.5)
+                ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, right_mods, sx, sy)
+                assert s.panes[0u64].selected_paths == [sub.clone()]
+                ctx_step(mut s, mut sess)
+                ctx_send_host(mut s, mut sess, ui.engine.EV_UP, right_mods, sx, sy)
+                ctx_step(mut s, mut sess)
+                assert s.ctx_menu_open
+                assert s.ctx_menu_path == .Some(sub.clone())
+            }
+
+            // 6. Plain left-click outside closes the context menu
+            let .Some((ex, ey)) = ctx_find_empty_folder_point(s.ctx_hit_rects, 0u64) else { assert false; return }
+            ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, 0u32, ex, ey)
+            ctx_step(mut s, mut sess)
+            ctx_send_host(mut s, mut sess, ui.engine.EV_UP, 0u32, ex, ey)
+            ctx_step(mut s, mut sess)
+            assert !s.ctx_menu_open
+            assert s.ctx_switch_layer == 0u8
+        }
+
+        // Single Up sequence on dismiss also works identically
+        let up_ev = ui.InputEvent {
+            kind: .Up { button: .Right },
+            x: 120.0,
+            y: 140.0,
+            rect: ui.Rect { x: 0.0, y: 0.0, w: 1360.0, h: 860.0 },
+            mods: ui.Mods {},
+            time_ns: 0u64,
+        }
+        let .Send(.ContextSwitchUp { x: ux, y: uy }) = context_dismiss_reply(up_ev, .FileOrSidebar, false) else {
+            assert false
+            return
+        }
+        assert ux == 120.0 && uy == 140.0
+    }
+}
+
+test "consecutive right-click preserves multi-selection and switches cleanly to non-selected item" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_ctx_multi")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let fa = cp.core.join_path(root, "cp2test-a.txt")
+        let fb = cp.core.join_path(root, "cp2test-b.txt")
+        let fc = cp.core.join_path(root, "cp2test-c.txt")
+        let fd = cp.core.join_path(root, "cp2test-d.txt")
+        std.sys.write_text(fa, "a")?
+        std.sys.write_text(fb, "b")?
+        std.sys.write_text(fc, "c")?
+        std.sys.write_text(fd, "d")?
+
+        let s = make_test_state(false)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(root.clone()), mut cmds)
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+        s.panes[0u64].selected_paths = [fa.clone(), fb.clone(), fc.clone()]
+
+        let sess = ui.Session.open<AppMsg>(8192u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        ctx_step(mut s, mut sess)
+
+        let .Some(ra) = ctx_find_file_rect(s.ctx_hit_rects, fa) else { assert false; return }
+        let .Some(rb) = ctx_find_file_rect(s.ctx_hit_rects, fb) else { assert false; return }
+        let .Some(rd) = ctx_find_file_rect(s.ctx_hit_rects, fd) else { assert false; return }
+        let (ax, ay) = (ra.x + 40.0, ra.y + ra.h * 0.5)
+        let (bx, by) = (rb.x + rb.w - 40.0, rb.y + rb.h * 0.5)
+        let (dx, dy) = (rd.x + 40.0, rd.y + rd.h * 0.5)
+        let right_mods: u32 = 1u32 << 16u32
+
+        // Open menu on A while [A, B, C] are selected
+        ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, right_mods, ax, ay)
+        ctx_step(mut s, mut sess)
+        ctx_send_host(mut s, mut sess, ui.engine.EV_UP, right_mods, ax, ay)
+        ctx_step(mut s, mut sess)
+        assert s.ctx_menu_open && s.ctx_menu_path == .Some(fa.clone())
+        assert s.panes[0u64].selected_paths.len() == 3u64
+
+        // Right-click B (inside multi-selection) -> MUST preserve all 3 selected items on both Down and Up!
+        ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, right_mods, bx, by)
+        assert !s.ctx_menu_open
+        assert s.panes[0u64].selected_paths.len() == 3u64
+        assert s.panes[0u64].selected_paths.contains(fa)
+        assert s.panes[0u64].selected_paths.contains(fb)
+        assert s.panes[0u64].selected_paths.contains(fc)
+        ctx_step(mut s, mut sess)
+        ctx_send_host(mut s, mut sess, ui.engine.EV_UP, right_mods, bx, by)
+        ctx_step(mut s, mut sess)
+        assert s.ctx_menu_open && s.ctx_menu_path == .Some(fb.clone())
+        assert s.panes[0u64].selected_paths.len() == 3u64
+
+        // Right-click D (outside multi-selection) -> selects only D and opens menu on D
+        ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, right_mods, dx, dy)
+        assert !s.ctx_menu_open
+        assert s.panes[0u64].selected_paths == [fd.clone()]
+        ctx_step(mut s, mut sess)
+        ctx_send_host(mut s, mut sess, ui.engine.EV_UP, right_mods, dx, dy)
+        ctx_step(mut s, mut sess)
+        assert s.ctx_menu_open && s.ctx_menu_path == .Some(fd.clone())
+        assert s.panes[0u64].selected_paths == [fd.clone()]
+    }
+}
+
+test "consecutive right-click switches between file, empty folder space, and sidebar items" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_ctx_cross")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let fav1 = cp.core.join_path(root, "cp2test-fav1")
+        let fav2 = cp.core.join_path(root, "cp2test-fav2")
+        let work = cp.core.join_path(root, "cp2test-work")
+        std.sys.Fs.make_dir_all(fav1)?
+        std.sys.Fs.make_dir_all(fav2)?
+        std.sys.Fs.make_dir_all(work)?
+        let fa = cp.core.join_path(work, "cp2test-one.txt")
+        let fb = cp.core.join_path(work, "cp2test-two.txt")
+        std.sys.write_text(fa, "one")?
+        std.sys.write_text(fb, "two")?
+
+        let s = make_test_state(false)
+        s.settings.favorites = [fav1.clone(), fav2.clone()]
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(work.clone()), mut cmds)
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+
+        let sess = ui.Session.open<AppMsg>(8192u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        ctx_step(mut s, mut sess)
+
+        let .Some(ra) = ctx_find_file_rect(s.ctx_hit_rects, fa) else { assert false; return }
+        let .Some(rb) = ctx_find_file_rect(s.ctx_hit_rects, fb) else { assert false; return }
+        let .Some(rf1) = ctx_find_sidebar_rect(s.ctx_hit_rects, fav1) else { assert false; return }
+        let .Some(rf2) = ctx_find_sidebar_rect(s.ctx_hit_rects, fav2) else { assert false; return }
+        let (ax, ay) = (ra.x + 40.0, ra.y + ra.h * 0.5)
+        let (bx, by) = (rb.x + 40.0, rb.y + rb.h * 0.5)
+        let (f1x, f1y) = (rf1.x + rf1.w - 14.0, rf1.y + rf1.h * 0.5)
+        let (f2x, f2y) = (rf2.x + 24.0, rf2.y + rf2.h * 0.5)
+        let right_mods: u32 = 1u32 << 16u32
+
+        // 1. Open file A menu -> right-click empty folder space -> folder empty context menu opens
+        ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, right_mods, ax, ay)
+        ctx_step(mut s, mut sess)
+        ctx_send_host(mut s, mut sess, ui.engine.EV_UP, right_mods, ax, ay)
+        ctx_step(mut s, mut sess)
+        assert s.ctx_menu_open && !s.import_state.folder_menu_open
+        let .Some((ex, ey)) = ctx_find_empty_folder_point(s.ctx_hit_rects, 0u64) else { assert false; return }
+
+        ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, right_mods, ex, ey)
+        assert !s.ctx_menu_open
+        ctx_step(mut s, mut sess)
+        ctx_send_host(mut s, mut sess, ui.engine.EV_UP, right_mods, ex, ey)
+        ctx_step(mut s, mut sess)
+        assert !s.ctx_menu_open && s.import_state.folder_menu_open
+
+        // 2. Right-clicking INSIDE open folder empty context menu takes input without closing
+        let fmx = std.num.clamp(s.import_state.folder_menu_x, 6.0, s.win_w - 260.0) + 24.0
+        let fmy = std.num.clamp(s.import_state.folder_menu_y, 6.0, s.win_h - 220.0) + 24.0
+        ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, right_mods, fmx, fmy)
+        ctx_step(mut s, mut sess)
+        ctx_send_host(mut s, mut sess, ui.engine.EV_UP, right_mods, fmx, fmy)
+        ctx_step(mut s, mut sess)
+        assert s.import_state.folder_menu_open
+
+        // 3. Empty folder menu open -> right-click file B -> switches directly to file B menu
+        ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, right_mods, bx, by)
+        assert !s.import_state.folder_menu_open
+        assert s.panes[0u64].selected_paths == [fb.clone()]
+        ctx_step(mut s, mut sess)
+        ctx_send_host(mut s, mut sess, ui.engine.EV_UP, right_mods, bx, by)
+        ctx_step(mut s, mut sess)
+        assert s.ctx_menu_open && !s.ctx_menu_sidebar && !s.import_state.folder_menu_open
+        assert s.ctx_menu_path == .Some(fb.clone())
+
+        // 4. File B menu open -> right-click sidebar item fav1 -> switches directly to sidebar menu for fav1
+        ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, right_mods, f1x, f1y)
+        assert !s.ctx_menu_open
+        assert s.ctx_switch_sidebar_path == .Some(fav1.clone())
+        ctx_step(mut s, mut sess)
+        ctx_send_host(mut s, mut sess, ui.engine.EV_UP, right_mods, f1x, f1y)
+        ctx_step(mut s, mut sess)
+        assert s.ctx_menu_open && s.ctx_menu_sidebar
+        assert s.ctx_menu_path == .Some(fav1.clone())
+
+        // 5. Sidebar item fav1 menu open -> right-click sidebar item fav2 -> switches directly to fav2
+        ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, right_mods, f2x, f2y)
+        assert !s.ctx_menu_open
+        assert s.ctx_switch_sidebar_path == .Some(fav2.clone())
+        ctx_step(mut s, mut sess)
+        ctx_send_host(mut s, mut sess, ui.engine.EV_UP, right_mods, f2x, f2y)
+        ctx_step(mut s, mut sess)
+        assert s.ctx_menu_open && s.ctx_menu_sidebar
+        assert s.ctx_menu_path == .Some(fav2.clone())
+
+        // 6. Left-click outside closes sidebar menu cleanly
+        ctx_send_host(mut s, mut sess, ui.engine.EV_DOWN, 0u32, ex, ey)
+        ctx_step(mut s, mut sess)
+        ctx_send_host(mut s, mut sess, ui.engine.EV_UP, 0u32, ex, ey)
+        ctx_step(mut s, mut sess)
+        assert !s.ctx_menu_open && !s.import_state.folder_menu_open
+    }
+}

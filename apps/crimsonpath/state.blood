@@ -1,0 +1,710 @@
+namespace crimsonpath
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WinId {
+    Main
+    Window(u64)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AppTab {
+    Folder
+    Workspace(u64)
+    BookmarksAll
+    BookmarksFavourites
+    BookmarkCollection(u64)
+    FreeUpSpace
+    Installed
+    AiAgents
+    MarkdownDoc
+}
+
+@derive(Eq, Show)
+pub struct PendingImageUpload {
+    pub key: str = ""
+    pub rgba: Vec<u8> = []
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub enum PendingWindowOp {
+    Resize { win: WinId, w: u32, h: u32 }
+    SetCursor { win: WinId, cursor: ui.PointerCursor }
+}
+
+@derive(Eq, Show)
+pub enum ContextHitKind {
+    FileEntry { pane: u64, path: str }
+    EmptyFolder { pane: u64 }
+    SidebarItem { path: str }
+    EmptySidebar
+}
+
+@derive(Eq)
+pub struct ContextHitRect {
+    pub rect: ui.Rect
+    pub kind: ContextHitKind
+}
+
+/// A synthetic mouse, key or drop event queued by the QA server.
+pub struct SynthInput {
+    pub kind: i32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub clicks: i32 = 0
+    pub mods: i32 = 0
+    pub text: str = ""
+}
+
+pub struct PaneState {
+    pub id: u64 = 0u64
+    pub path: str = ""
+    pub history_back: Vec<str> = []
+    pub history_fwd: Vec<str> = []
+    pub entries: Vec<cp.core.FsEntry> = []
+    pub git_info: Option<cp.core.GitRepoInfo> = .None
+    pub view_mode: cp.core.ViewMode = .Grid
+    pub sort_key: cp.core.SortKey = .Name
+    pub sort_asc: bool = true
+    // The folder sort to restore after leaving Recents, which always opens newest-first.
+    pub pre_recents_sort: Option<(cp.core.SortKey, bool)> = .None
+    pub selected_paths: Vec<str> = []
+    pub last_clicked_idx: Option<u64> = .None
+    pub filter_text: str = ""
+    pub path_bar_editing: bool = false
+    pub path_bar_input: str = ""
+    pub path_completions: Vec<str> = []
+    pub path_comp_idx: u64 = 0u64
+    pub renaming_path: Option<str> = .None
+    pub rename_input: str = ""
+    pub collapsed_groups: Vec<str> = []
+    pub expanded_dirs: Vec<str> = []
+    pub dir_counts: Map<str, u64> = Map.new()
+    pub dir_bytes: Map<str, u64> = Map.new()
+    pub empty_notice: str = ""
+    pub trash_tcc_blocked: bool = false
+    pub macos_meta_done: bool = false
+    pub scroll_y: f32 = 0.0
+    pub entries_evicted: bool = false
+}
+
+pub struct AppState {
+    pub db_path: str = ""
+    pub home_dir: str = ""
+    pub now_ns: i64 = 0i64
+    pub settings: cp.core.AppSettings = cp.core.AppSettings {}
+    pub theme: Theme = Theme.dark()
+
+    // Window geometry & sidebar/splitter resize state
+    pub win_w: f32 = 1360.0
+    pub win_h: f32 = 860.0
+    pub sidebar_w: f32 = SIDEBAR_DEFAULT_W
+    pub sidebar_drag_active: bool = false
+    pub sidebar_drag_start_x: f32 = 0.0
+    pub sidebar_drag_start_w: f32 = SIDEBAR_DEFAULT_W
+    pub splitter_ratio: f32 = 0.5
+    pub splitter_drag_active: bool = false
+
+    // Active navigation & multi-pane browser
+    pub active_tab: AppTab = .Folder
+    pub layout_kind: cp.core.LayoutKind = .OnePane
+    pub active_pane_idx: u64 = 0u64
+    pub panes: Vec<PaneState> = []
+    pub saved_layouts: Vec<cp.core.SavedLayout> = []
+    pub layout_popover_open: bool = false
+    pub layout_submenu: u8 = 0u8
+    pub layout_save_modal_open: bool = false
+    pub layout_save_name: str = ""
+    pub tags_expanded: bool = true
+    pub inspector_open: bool = true
+    pub inspector_path: str = ""
+    pub inspector_text: str = ""
+    pub inspector_pdf_pages: u64 = 0u64
+    pub dl_space_panel_open: bool = true
+
+    // Workspaces
+    pub workspaces: Vec<cp.core.WorkspaceDef> = []
+    pub ws_tab: cp.core.WorkspaceTab = .Overview
+    pub ws_modal_open: bool = false
+    pub ws_modal_name: str = ""
+    pub ws_modal_desc: str = ""
+    pub ws_modal_color: str = "#6D5CE8"
+
+    // Bookmarks
+    pub bookmarks: Vec<cp.core.BookmarkEntry> = []
+    pub bookmark_collections: Vec<str> = []
+    pub bm_view: cp.core.BookmarkViewMode = .Cards
+    pub bm_query: str = ""
+    pub bm_selected_id: Option<u64> = .None
+    pub bm_menu_id: Option<u64> = .None
+    pub bm_modal_open: bool = false
+    pub bm_modal_title: str = ""
+    pub bm_modal_url: str = ""
+    pub bm_modal_collection: str = "General"
+    pub bm_modal_tags: str = ""
+
+    // Markdown viewer / editor (with fullbleed GFM + math + diagrams + outline + properties)
+    pub md_open_path: Option<str> = .None
+    pub md_title: str = ""
+    pub md_saved_text: str = ""
+    pub md_text: str = ""
+    pub md_cursor: u64 = 0u64
+    pub md_focused: bool = false
+    pub md_mode: cp.core.MarkdownMode = .Preview
+    pub md_dirty: bool = false
+    pub md_outline_open: bool = true
+    pub md_props_expanded: bool = true
+    pub md_headings: Vec<cp.core.MarkdownHeading> = []
+    pub md_history: Vec<str> = []
+    pub md_doc_rev: u64 = 1u64
+    pub md_images: Vec<str> = []
+    pub md_images_key: str = ""
+    pub md_images_path: str = ""
+
+    // Peek modal
+    pub peek_open: bool = false
+    pub peek_path: str = ""
+    pub peek_entry: Option<cp.core.FsEntry> = .None
+    pub peek_text: str = ""
+    pub peek_info_expanded: bool = true
+    pub peek_archive_entries: Vec<str> = []
+    pub peek_pdf_pages: u64 = 0u64
+    pub peek_pdf_text: str = ""
+    pub peek_img_w: u32 = 0u32
+    pub peek_img_h: u32 = 0u32
+
+    // Global Search (Cmd+K)
+    pub search_open: bool = false
+    pub search_query: str = ""
+    pub search_tab: u8 = 0u8
+    pub search_hits: Vec<cp.core.SearchHit> = []
+    pub search_cursor: u64 = 0u64
+
+    // Clipboard
+    pub clipboard_paths: Vec<str> = []
+    pub clipboard_is_cut: bool = false
+
+    // Tidy Downloads modal
+    pub tidy_open: bool = false
+    pub tidy_plan: Option<cp.core.TidyPlan> = .None
+
+    // Smart Clean (Free Up Space)
+    pub disk_breakdown: cp.core.DiskBreakdown = cp.core.DiskBreakdown {}
+    pub clean_candidates: Vec<cp.core.CleanCandidate> = []
+    pub clean_scanned: bool = false
+    pub clean_confirm_open: bool = false
+    pub clean_confirm_safety: cp.core.CleanSafety = .SafeToClear
+
+    // Installed Packages
+    pub pkg_tools: Vec<cp.core.ToolSummary> = []
+    pub pkg_list: Vec<cp.core.InstalledPkg> = []
+    pub pkg_scanned: bool = false
+    pub pkg_filter: cp.core.PackageFilter = .All
+    pub pkg_tool_filter: Option<cp.core.PackageTool> = .None
+    pub pkg_query: str = ""
+    pub pkg_selected_idx: Option<u64> = .None
+
+    // AI Agents inspector
+    pub ai_snapshot: cp.core.AiAgentsSnapshot = cp.core.AiAgentsSnapshot {}
+    pub ai_dashboard: cp.tools.AiDashboard = cp.tools.AiDashboard {}
+    pub ai_scanned: bool = false
+    pub ai_selected_project_idx: Option<u64> = .None
+    pub ai_detail_target: str = ""
+    pub ai_detail_kind: str = ""
+    pub ai_show_all_servers: bool = false
+    pub ai_confirm_stop_pid: Option<u64> = .None
+    pub ai_add_project_open: bool = false
+    pub ai_add_project_path: str = ""
+
+    // About This Mac & Settings & New Folder & Context Menu
+    pub mac_info: cp.core.MacSystemInfo = cp.core.MacSystemInfo {}
+    pub about_mac_open: bool = false
+    pub settings_open: bool = false
+    pub settings_edit_downloads: bool = false
+    pub new_folder_open: bool = false
+    pub new_folder_name: str = ""
+    pub ctx_menu_open: bool = false
+    pub ctx_menu_x: f32 = 0.0
+    pub ctx_menu_y: f32 = 0.0
+    pub ctx_menu_path: Option<str> = .None
+    pub ctx_menu_sidebar: bool = false
+    pub ctx_hit_rects: Vec<ContextHitRect> = []
+    pub ctx_switch_layer: u8 = 0u8
+    pub ctx_switch_sidebar_path: Option<str> = .None
+
+    // GPU image texture cache (thumbnails, peek images, diagram/math SVGs)
+    pub image_ids: Map<str, ui.ImageId> = Map.new()
+    pub image_dims: Map<str, (u32, u32)> = Map.new()
+    pub image_failed: Map<str, bool> = Map.new()
+    pub pending_image_uploads: Vec<PendingImageUpload> = []
+    pub pending_pdf_thumbs: Vec<(str, str)> = []
+    pub pending_file_icons: Vec<(str, str)> = []
+    pub mem_cache: MemoryCacheState = MemoryCacheState {}
+
+    // Native macOS bridge / Runner deferred queues
+    pub pending_open_external: Option<str> = .None
+    pub pending_reveal_path: Option<str> = .None
+    pub pending_open_with: Option<(str, str)> = .None
+    pub pending_clipboard_write: Option<str> = .None
+    pub pending_clipboard_read_bookmark: bool = false
+    pub pending_choose_downloads: bool = false
+    pub pending_open_special: Option<str> = .None
+    pub pending_tag_update: Option<(str, str)> = .None
+    pub pending_trash_paths: Vec<str> = []
+    pub pending_drag_paths: Vec<str> = []
+    pub narrow_on_release: Option<str> = .None
+    pub pending_drop_target: Option<str> = .None
+    pub pending_synth: Vec<SynthInput> = []
+    pub pending_theme_sync: Option<bool> = .None
+    pub pending_window_ops: Vec<PendingWindowOp> = []
+    pub pending_sidebar_empty_menu: Option<(f32, f32)> = .None
+    pub pending_focus_search: bool = false
+    pub pending_customize_toolbar: bool = false
+    pub mac_cg_wid: i32 = 0
+    pub mac_traffic_lights_ok: bool = false
+    pub mac_traffic_zoom_right: f32 = 0.0
+    pub mac_traffic_max_y: f32 = 0.0
+
+    // Undo / Redo & Status Toast & QA flags
+    pub undo_stack: Vec<cp.core.UndoRecord> = []
+    pub redo_stack: Vec<cp.core.UndoRecord> = []
+    pub undo: UndoState = UndoState {}
+    pub tag_ui: TagUiState = TagUiState {}
+    pub status_toast: str = ""
+    pub toast_can_undo: bool = false
+    pub qa_audit_mode: bool = false
+    pub quit_requested: bool = false
+    pub pending_screenshot_path: Option<str> = .None
+    pub screenshot_seq: u64 = 0u64
+    pub last_screenshot_ok: bool = false
+    pub win_mgr: WindowManager = WindowManager {}
+    pub cloud: CloudRuntime = CloudRuntime {}
+    pub drag: DragState = DragState {}
+    pub settings_tidy: SettingsTidyState = SettingsTidyState {}
+    pub search: SearchRuntime = SearchRuntime {}
+    pub local_tz: cp.core.LocalTimeZone = cp.core.LocalTimeZone {}
+    pub basics: BasicsState = BasicsState {}
+    pub import_state: DeviceImportState = DeviceImportState {}
+    pub devtools: DevtoolsState = DevtoolsState {}
+    pub preview: PreviewState = PreviewState {}
+    pub clipboard: ClipboardState = ClipboardState {}
+    pub copy_jobs: CopyJobsState = CopyJobsState {}
+    pub folder_views: FolderViewsState = FolderViewsState {}
+    pub pages: PagesState = PagesState {}
+    pub tab_ext: TabExtState = TabExtState {}
+    pub places: PlacesState = PlacesState {}
+    pub settings_win: SettingsWindowState = SettingsWindowState {}
+    pub list_cols: ListColumnsState = ListColumnsState {}
+    pub editor: EditorState = EditorState {}
+    pub network: NetworkState = NetworkState {}
+    pub get_info: GetInfoState = GetInfoState {}
+}
+
+pub enum AppMsg {
+    Noop
+    Quit
+    WatchTick
+    WindowChanged(ui.WindowInfo)
+    DragSidebar(ui.DragEvent)
+    DragSplitter(ui.DragEvent)
+    DismissToast
+    CloseAllOverlays
+
+    // Sidebar & Tab routing
+    SelectTab(AppTab)
+    OpenFavorite(str)
+    OpenLocation(str)
+    OpenFolderInActivePane(str)
+    OpenFolderInNewPane(str)
+    OpenSavedLayout(u64)
+    ToggleFavoritePath(str)
+    ToggleFileColorTag { path: str, tag: str }
+    OpenSpecialMacLocation(str)
+    ToggleTagsSection
+    ToggleInspector
+
+    // Multi-pane layout & navigation
+    FocusPane(u64)
+    NavigateBack
+    NavigateFwd
+    NavigateUp
+    RefreshActive
+    SetLayoutKind(cp.core.LayoutKind)
+    ToggleLayoutPopover
+    SetLayoutSubmenu(u8)
+    OpenSaveLayoutModal
+    CloseSaveLayoutModal
+    SetSaveLayoutName(str)
+    ConfirmSaveLayout
+    DeleteSavedLayout(u64)
+
+    // Pane view controls & entry interaction
+    SetPaneViewMode { pane: u64, mode: cp.core.ViewMode }
+    SetPaneSort { pane: u64, key: cp.core.SortKey }
+    TogglePaneSortAsc(u64)
+    SetPaneSortAsc { pane: u64, asc: bool }
+    SetPaneFilter { pane: u64, text: str }
+    ScrollPane { pane: u64, dy: f32 }
+    SelectEntry { pane: u64, path: str, multi: bool, range: bool }
+    ActivateEntry { pane: u64, path: str }
+    ToggleGroupCollapse { pane: u64, group: str }
+    OpenPathBarEdit
+    ClosePathBarEdit
+    SetPathBarInput(str)
+    CompletePathBar
+    SubmitPathBar
+    ToggleShowHidden
+    StepIconScale(i8)
+
+    // File operations, Undo, Context menu
+    OpenNewFolderModal
+    CloseNewFolderModal
+    SetNewFolderName(str)
+    ConfirmNewFolder
+    BeginRename(str)
+    SetRenameInput(str)
+    ConfirmRename
+    CancelRename
+    CopySelected
+    CutSelected
+    PasteIntoActive
+    DuplicateSelected
+    CopySelectedPath
+    MoveSelectedToOtherPane
+    CopySelectedToOtherPane
+    TrashSelected
+    RevealInFinder(str)
+    OpenExternally(str)
+    OpenWithApp { path: str, app: str }
+    UndoLastOp
+    RedoLastOp
+    MakeAliasSelected
+    Undo(UndoMsg)
+    EntryPress { pane: u64, path: str, cmd: bool, shift: bool }
+    EntryRelease { pane: u64, path: str }
+    DropOnto(str)
+    Drag(DragMsg)
+    SelectStep { delta: i64, extend: bool }
+    SelectAllShown
+    OpenContextMenuFor { path: str, x: f32, y: f32 }
+    CloseContextMenu
+    ContextSwitchDown { x: f32, y: f32, from_folder: bool }
+    ContextSwitchUp { x: f32, y: f32 }
+    OpenSidebarMenu { path: str, x: f32, y: f32 }
+    OpenEmptySidebarMenu { x: f32, y: f32 }
+    FocusToolbarSearch
+    OpenCustomizeToolbar
+    ShowEnclosing { path: str, info: bool }
+    ToggleSidebar
+    ToggleSection(str)
+    ToggleDirExpanded { pane: u64, path: str }
+    ShowPackageContents(str)
+
+    // Tidy Downloads
+    OpenTidyDownloads
+    CloseTidyDownloads
+    ApplyTidyDownloads
+
+    // Markdown Viewer / Editor
+    OpenMarkdownFile(str)
+    CloseMarkdownDoc
+    SetMarkdownMode(cp.core.MarkdownMode)
+    MdOpenLink(str)
+    MdInsert(str)
+    MdBackspace
+    MdDeleteForward
+    MdMoveCursor(u8)
+    MdClickPos { x_pt: f32, y_pt: f32 }
+    MdFocus(bool)
+    MdUndo
+    MdSave
+    MdRevert
+    MdToggleTask(u64)
+    MdJumpHeading(u64)
+    MdToggleOutline
+    MdToggleProps
+
+    // Peek
+    OpenPeek(str)
+    TogglePeekSelected
+    ClosePeek
+    PeekStep(i8)
+    PeekToggleInfo
+    Preview(PreviewMsg)
+    OpenWith(OpenWithMsg)
+
+    // Global Search
+    OpenGlobalSearch
+    CloseGlobalSearch
+    SetGlobalSearchQuery(str)
+    SetGlobalSearchTab(u8)
+    MoveSearchCursor(i8)
+    ActivateSearchHit(u64)
+    RevealSearchHit(u64)
+    PeekSearchHit(u64)
+
+    // Workspaces
+    SetWorkspaceTab(cp.core.WorkspaceTab)
+    OpenNewWorkspaceModal
+    CloseNewWorkspaceModal
+    SetWsModalName(str)
+    SetWsModalDesc(str)
+    SetWsModalColor(str)
+    ConfirmNewWorkspace
+    AddSelectedToWorkspace(u64)
+    RemoveFromWorkspace { ws_id: u64, path: str }
+    DeleteWorkspace(u64)
+
+    // Bookmarks
+    SetBookmarkView(cp.core.BookmarkViewMode)
+    SetBookmarkQuery(str)
+    SelectBookmark(u64)
+    ToggleBookmarkFavorite(u64)
+    ToggleBookmarkMenu(u64)
+    CopyBookmarkUrl(u64)
+    OpenNewBookmarkModal
+    CloseNewBookmarkModal
+    SetBmModalTitle(str)
+    SetBmModalUrl(str)
+    SetBmModalCollection(str)
+    SetBmModalTags(str)
+    ConfirmNewBookmark
+    PasteUrlAsBookmark
+    PasteBookmarkText(str)
+    DeleteBookmark(u64)
+
+    // Smart Clean
+    RescanSmartClean
+    ToggleCleanCandidate(u64)
+    ToggleCleanExpand(u64)
+    RequestCleanRun(cp.core.CleanSafety)
+    CancelCleanConfirm
+    ConfirmCleanRun
+
+    // Installed Packages
+    RescanPackages
+    SetPkgFilter(cp.core.PackageFilter)
+    SetPkgToolFilter(Option<cp.core.PackageTool>)
+    SetPkgQuery(str)
+    SelectPkg(u64)
+    CopyPkgUninstall(u64)
+    ExportPkgList
+
+    // AI Agents
+    RescanAiAgents
+    SetAiPeriod(cp.core.UsagePeriod)
+    SelectAiProject(u64)
+    ToggleAiDetail { target: str, kind: str }
+    ToggleAiAllServers
+    RequestStopAiServer(u64)
+    CancelStopAiServer
+    ConfirmStopAiServer
+    StopAiServer(u64)
+    OpenAiProjectFolder(str)
+    OpenAddAiProjectModal
+    CloseAddAiProjectModal
+    SetAddAiProjectPath(str)
+    ConfirmAddAiProject
+
+    // Settings & About Mac
+    OpenSettings
+    CloseSettings
+    ToggleTheme
+    SetDownloadsDir(str)
+    BrowseDownloadsDir
+    ToggleEditDownloadsPath
+    CopyPathText(str)
+    SetTerminalApp(str)
+    SetEditorApp(str)
+    SetTextScale(f32)
+    OpenAboutMac
+    CloseAboutMac
+
+    // Tabs & multi-window management (implemented in tabs.blood)
+    Tab(TabMsg)
+
+    // iCloud Drive, icons, async enumeration & inspector (implemented in cloud.blood)
+    Cloud(CloudMsg)
+
+    // Refined Settings & configurable Tidy Downloads (implemented in settings_tidy.blood)
+    SettingsTidy(SettingsTidyMsg)
+
+    // Spotlight Search & filters (implemented in search_ui.blood)
+    Search(SearchMsg)
+    // Basics brief helpers (implemented in basics.blood)
+    Basics(BasicsMsg)
+    // Continuity Camera / Import from iPhone or iPad (implemented in device_import.blood)
+    Import(DeviceImportMsg)
+    // Developer features: Git popover, path bar commands, Terminal/Editor launchers (devtools.blood)
+    Devtools(DevtoolsMsg)
+    // Background copy queue & mid-copy close warning (implemented in copy_jobs.blood)
+    CopyJob(CopyJobMsg)
+    // Pages brief views & interactions (implemented in pages.blood)
+    Pages(PagesMsg)
+    // Tab session persistence, pin/rename/colour, swap panes & shortcuts (tabs_session.blood)
+    TabExt(TabExtMsg)
+    // Places brief: mounted volumes, cloud drives, Empty Trash, Where from (implemented in places.blood)
+    Places(PlacesMsg)
+    // Native movable Settings window, AppearanceMode, and Open With rules (settings_window.blood)
+    SettingsWin(SettingsWindowMsg)
+    // Finder-style list columns & smooth folder expand (implemented in list_columns.blood)
+    ListCols(ListColsMsg)
+    // Wave 2 Editor helpers (implemented in editor_extra.blood)
+    Editor(EditorMsg)
+    // Wave 3 Network discovery, mounted network shares & Connect to Server (implemented in network.blood)
+    Network(NetworkMsg)
+    // Wave 3 Unified Custom Tags & "Tags…" popover (implemented in tags.blood)
+    Tag(TagMsg)
+    // Finder-style native Get Info window (Cmd+I / right-click -> Get Info)
+    OpenGetInfo { paths: Vec<str> }
+    GetInfoSelected
+}
+
+pub fn active_pane_view(s: AppState) -> Option<view PaneState> {
+    s.panes.get_view(s.active_pane_idx)
+}
+
+pub fn active_pane_path(s: AppState) -> str {
+    match s.panes.get_view(s.active_pane_idx) {
+        .Some(p) => p.path.clone(),
+        .None => s.home_dir.clone(),
+    }
+}
+
+pub fn pane_is_selected(pane: PaneState, path: str) -> bool {
+    pane.selected_paths.contains(path)
+}
+
+pub fn any_modal_open(s: AppState) -> bool {
+    s.peek_open
+        || s.tidy_open
+        || s.ws_modal_open
+        || s.bm_modal_open
+        || s.layout_save_modal_open
+        || s.new_folder_open
+        || s.clean_confirm_open
+        || s.pages.cleanup.docker_confirm_open
+        || s.ai_confirm_stop_pid.is_some()
+        || s.ai_add_project_open
+        || s.about_mac_open
+        || s.undo.batch_rename_open
+        || s.copy_jobs.close_warn_open
+        || s.tab_ext.rename_open
+        || s.places.empty_trash_confirm_open
+        || s.places.error_modal_open
+        || s.editor.prompt != .None
+        || s.network.connect_open
+        || s.tag_ui.popover_open
+}
+
+pub fn icloud_drive_path(home: str) -> str {
+    cp.core.join_path(home, "Library/Mobile Documents/com~apple~CloudDocs")
+}
+
+pub fn finder_recents_uri() -> str { "finder://recents" }
+pub fn finder_shared_uri() -> str { "finder://shared" }
+pub fn finder_airdrop_uri() -> str { "finder://airdrop" }
+pub fn finder_network_uri() -> str { "finder://network" }
+pub fn finder_trash_uri() -> str { "finder://trash" }
+pub fn finder_icloud_uri() -> str { "finder://icloud" }
+pub fn finder_tag_prefix() -> str { "finder://tag/" }
+
+pub fn is_virtual_finder_path(path: str) -> bool {
+    path.starts_with("finder://")
+}
+
+pub fn finder_tag_from_uri(path: str) -> Option<str> {
+    if path.starts_with("finder://tag/") && path.len() > 13u64 {
+        .Some(path[13u64..].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn finder_color_tags() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for td in tags_default_seed() {
+        let hx = tag_color_hex(td.color)
+        if !hx.is_empty() {
+            out.push((td.name.clone(), hx))
+        }
+    }
+    out
+}
+
+pub fn finder_tag_hex(tag: str) -> str {
+    let hx = tag_color_hex(tag_color_from_name(tag))
+    if hx.is_empty() { "#9CA3AF" } else { hx }
+}
+
+pub fn finder_location_title(s: AppState, path: str) -> str {
+    if path == "finder://recents" { return "Recents" }
+    if path == "finder://shared" { return "Shared" }
+    if path == "finder://airdrop" { return "AirDrop" }
+    if path == "finder://network" { return "Network" }
+    if path == "finder://trash" { return "Trash" }
+    if places_location_title(s, path) is .Some(pt) { return pt }
+    if path == "finder://icloud" || path == icloud_drive_path(s.home_dir) { return "iCloud Drive" }
+    if path == "finder://search" { return "Search" }
+    if finder_tag_from_uri(path) is .Some(t) { return "Tag: ${t}" }
+    if path == "/Volumes" { return "Network" }
+    if path == "/" { return "Macintosh HD" }
+    if path == cp.core.join_path(s.home_dir, ".Trash") { return "Trash" }
+    if !s.home_dir.is_empty() && path == s.home_dir {
+        let u = cp.core.path_basename(s.home_dir)
+        return if u.is_empty() { "Home" } else { u }
+    }
+    cp.core.path_basename(path)
+}
+
+pub fn workspace_by_id(s: AppState, id: u64) -> Option<cp.core.WorkspaceDef> {
+    for w in s.workspaces {
+        if w.id == id {
+            return .Some(w.clone())
+        }
+    }
+    .None
+}
+
+pub fn recompute_bookmark_collections(mut s: AppState) {
+    let cols: Vec<str> = []
+    for b in s.bookmarks {
+        let col = b.collection.trim()
+        if !col.is_empty() && !cols.contains(col) {
+            cols.push(col)
+        }
+    }
+    s.bookmark_collections = cols
+}
+
+pub fn current_toolbar_title(s: AppState) -> str {
+    match s.active_tab {
+        .Folder => finder_location_title(s, active_pane_path(s)),
+        .Workspace(id) => match workspace_by_id(s, id) {
+            .Some(w) => w.name,
+            .None => "Workspace",
+        },
+        .BookmarksAll => "Favorites",
+        .BookmarksFavourites => "Favorites",
+        .BookmarkCollection(idx) => if idx < s.bookmark_collections.len() {
+            s.bookmark_collections[idx].clone()
+        } else {
+            "Favorites"
+        },
+        .FreeUpSpace => "Free Up Space",
+        .Installed => "Installed",
+        .AiAgents => "AI Agents",
+        .MarkdownDoc => if s.md_title.is_empty() { "Editor" } else { s.md_title.clone() },
+    }
+}
+
+pub fn default_mac_footer_subtitle(s: AppState) -> str {
+    if s.mac_info.disk_free_bytes > 0u64 {
+        "${cp.core.format_bytes(s.mac_info.disk_free_bytes)} free"
+    } else if s.disk_breakdown.free_bytes > 0u64 {
+        "${cp.core.format_bytes(s.disk_breakdown.free_bytes)} free"
+    } else {
+        "Macintosh HD"
+    }
+}

@@ -1,0 +1,358 @@
+namespace crimsonpath
+
+test "descendant detection blocks self and children without false prefix matches" {
+    assert drag_is_same_or_descendant("/tmp/alpha", "/tmp/alpha")
+    assert drag_is_same_or_descendant("/tmp/alpha/", "/tmp/alpha")
+    assert drag_is_same_or_descendant("/tmp/alpha", "/tmp/alpha/sub")
+    assert drag_is_same_or_descendant("/tmp/alpha", "/tmp/alpha/sub/deep")
+    assert !drag_is_same_or_descendant("/tmp/alpha", "/tmp/alpha2")
+    assert !drag_is_same_or_descendant("/tmp/alpha/sub", "/tmp/alpha")
+    assert drag_is_same_or_descendant("/", "/Users/me")
+}
+
+test "finder volume and modifier rules resolve move, copy, alias and trash" {
+    // Default Finder behavior: Move on same volume, Copy across volumes
+    assert drag_resolve_op(DragOpInputs { same_volume: true }) == DRAG_OP_MOVE
+    assert drag_resolve_op(DragOpInputs { same_volume: false }) == DRAG_OP_COPY
+    // Option forces Copy; Cmd forces Move; Cmd+Option creates Alias
+    assert drag_resolve_op(DragOpInputs { same_volume: true, option_held: true }) == DRAG_OP_COPY
+    assert drag_resolve_op(DragOpInputs { same_volume: false, cmd_held: true }) == DRAG_OP_MOVE
+    assert drag_resolve_op(DragOpInputs { same_volume: true, option_held: true, cmd_held: true }) == DRAG_OP_ALIAS
+    assert drag_resolve_op(DragOpInputs { same_volume: false, option_held: true, cmd_held: true }) == DRAG_OP_ALIAS
+    // Trash always trashes
+    assert drag_resolve_op(DragOpInputs { same_volume: true, dest_is_trash: true }) == DRAG_OP_TRASH
+    assert drag_resolve_op(DragOpInputs { same_volume: false, dest_is_trash: true, option_held: true }) == DRAG_OP_TRASH
+}
+
+test "drop validation rejects self/descendant, virtual targets and same-dir moves" {
+    assert !drag_validate_file_drop(["/d/sub"], "/d/sub", DRAG_OP_MOVE)
+    assert !drag_validate_file_drop(["/d/sub"], "/d/sub/child", DRAG_OP_MOVE)
+    assert !drag_validate_file_drop(["/d/sub"], "/d/sub/child", DRAG_OP_COPY)
+    assert !drag_validate_file_drop(["/d/a.txt"], "/d", DRAG_OP_MOVE)
+    assert drag_validate_file_drop(["/d/a.txt"], "/d", DRAG_OP_COPY)
+    assert drag_validate_file_drop(["/d/a.txt"], "/d", DRAG_OP_ALIAS)
+    assert !drag_validate_file_drop(["/d/a.txt"], "finder://recents", DRAG_OP_MOVE)
+    assert !drag_validate_file_drop(["/d/a.txt"], "workspace://1", DRAG_OP_MOVE)
+}
+
+test "drag file move, copy, alias and conflict modes record undo cleanly" {
+    provide { std.sys.Host, CpDrag } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-drag-ops")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let src_dir = cp.core.join_path(root, "src")
+        let dst_dir = cp.core.join_path(root, "dst")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(dst_dir)?
+
+        let f1 = cp.core.join_path(src_dir, "cp2test-one.txt")
+        let f2 = cp.core.join_path(src_dir, "cp2test-two.txt")
+        std.sys.write_text(f1, "hello-1")?
+        std.sys.write_text(f2, "hello-2")?
+
+        let s = open_app_state("", root, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(src_dir.clone()), mut cmds)
+
+        // 1. Multi-file Move + Undo
+        drag_execute_file_drop(mut s, [f1.clone(), f2.clone()], dst_dir, DRAG_OP_MOVE)
+        assert !std.sys.Fs.exists(f1)?
+        assert !std.sys.Fs.exists(f2)?
+        assert std.sys.Fs.exists(cp.core.join_path(dst_dir, "cp2test-one.txt"))?
+        assert std.sys.Fs.exists(cp.core.join_path(dst_dir, "cp2test-two.txt"))?
+        assert s.undo_stack.len() == 1u64
+        update(mut s, .UndoLastOp, mut cmds)
+        assert std.sys.Fs.exists(f1)?
+        assert std.sys.Fs.exists(f2)?
+        assert !std.sys.Fs.exists(cp.core.join_path(dst_dir, "cp2test-one.txt"))?
+
+        // 2. Option-drag Copy + Undo
+        drag_execute_file_drop(mut s, [f1.clone()], dst_dir, DRAG_OP_COPY)
+        let copied = cp.core.join_path(dst_dir, "cp2test-one.txt")
+        assert std.sys.Fs.exists(f1)?
+        assert std.sys.Fs.exists(copied)?
+        update(mut s, .UndoLastOp, mut cmds)
+        assert std.sys.Fs.exists(f1)?
+        assert !std.sys.Fs.exists(copied)?
+
+        // 3. Cmd+Option-drag real macOS Alias + Undo
+        drag_execute_file_drop(mut s, [f1.clone()], dst_dir, DRAG_OP_ALIAS)
+        let alias_path = cp.core.join_path(dst_dir, "cp2test-one.txt")
+        assert std.sys.Fs.exists(f1)?
+        assert std.sys.Fs.exists(alias_path)?
+        update(mut s, .UndoLastOp, mut cmds)
+        assert std.sys.Fs.exists(f1)?
+        assert !std.sys.Fs.exists(alias_path)?
+
+        // 4. Conflict: Replace is lossless & undoable (restores BOTH moved file and original dst)
+        let existing = cp.core.join_path(dst_dir, "cp2test-one.txt")
+        std.sys.write_text(existing, "original-dst-body")?
+        s.drag.conflict_override = .Some(.Replace)
+        drag_execute_file_drop(mut s, [f1.clone()], dst_dir, DRAG_OP_MOVE)
+        assert !std.sys.Fs.exists(f1)?
+        assert std.sys.Fs.read_text(existing)? == "hello-1"
+        update(mut s, .UndoLastOp, mut cmds)
+        assert std.sys.Fs.exists(f1)?
+        assert std.sys.Fs.read_text(f1)? == "hello-1"
+        assert std.sys.Fs.read_text(existing)? == "original-dst-body"
+
+        // 5. Conflict: Keep Both
+        s.drag.conflict_override = .Some(.KeepBoth)
+        drag_execute_file_drop(mut s, [f1.clone()], dst_dir, DRAG_OP_COPY)
+        let kept = cp.core.join_path(dst_dir, "cp2test-one copy.txt")
+        assert std.sys.Fs.exists(existing)?
+        assert std.sys.Fs.read_text(existing)? == "original-dst-body"
+        assert std.sys.Fs.exists(kept)?
+        assert std.sys.Fs.read_text(kept)? == "hello-1"
+        update(mut s, .UndoLastOp, mut cmds)
+        assert !std.sys.Fs.exists(kept)?
+
+        // 6. Conflict: Skip
+        s.drag.conflict_override = .Some(.Skip)
+        drag_execute_file_drop(mut s, [f1.clone(), f2.clone()], dst_dir, DRAG_OP_COPY)
+        assert std.sys.Fs.read_text(existing)? == "original-dst-body"
+        assert std.sys.Fs.exists(cp.core.join_path(dst_dir, "cp2test-two.txt"))?
+        update(mut s, .UndoLastOp, mut cmds)
+
+        // 7. Conflict: Cancel
+        s.drag.conflict_override = .Some(.Cancel)
+        drag_execute_file_drop(mut s, [f1.clone(), f2.clone()], dst_dir, DRAG_OP_COPY)
+        assert !std.sys.Fs.exists(cp.core.join_path(dst_dir, "cp2test-two.txt"))?
+    }
+}
+
+test "favorites drag reorder, insert folder and remove without deleting folder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-drag-favs")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let d1 = cp.core.join_path(root, "cp2test-d1")
+        let d2 = cp.core.join_path(root, "cp2test-d2")
+        let d3 = cp.core.join_path(root, "cp2test-d3")
+        let f1 = cp.core.join_path(root, "cp2test-file.txt")
+        std.sys.Fs.make_dir_all(d1)?
+        std.sys.Fs.make_dir_all(d2)?
+        std.sys.Fs.make_dir_all(d3)?
+        std.sys.write_text(f1, "not a dir")?
+
+        let s = open_app_state("", root, 1_700_000_000_000_000_000i64, true)
+        s.settings.favorites = [d1.clone(), d2.clone()]
+
+        // Insert folder d3 at index 1
+        drag_apply_favorite_insert(mut s, [d3.clone()], 1u64)
+        assert s.settings.favorites.len() == 3u64
+        assert s.settings.favorites[0] == d1
+        assert s.settings.favorites[1] == d3
+        assert s.settings.favorites[2] == d2
+
+        // Non-folder file is NOT inserted into Favorites
+        drag_apply_favorite_insert(mut s, [f1.clone()], 0u64)
+        assert s.settings.favorites.len() == 3u64
+
+        // Reorder d2 to top (index 0)
+        drag_apply_favorite_reorder(mut s, d2, 0u64)
+        assert s.settings.favorites[0] == d2
+        assert s.settings.favorites[1] == d1
+        assert s.settings.favorites[2] == d3
+
+        // Remove d3 from Favorites WITHOUT deleting d3 on disk
+        drag_apply_favorite_remove(mut s, d3)
+        assert s.settings.favorites.len() == 2u64
+        assert !s.settings.favorites.contains(d3)
+        assert std.sys.Fs.exists(d3)?
+    }
+}
+
+test "spring-loaded folder opens nested folders and restores previous location on cancel" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-drag-spring")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let a = cp.core.join_path(root, "cp2test-A")
+        let b = cp.core.join_path(a, "cp2test-B")
+        std.sys.Fs.make_dir_all(b)?
+
+        let s = open_app_state("", root, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(root.clone()), mut cmds)
+        assert s.panes[0u64].path == root
+
+        // Spring-open level 1 (A), then level 2 (B)
+        drag_apply_spring_open(mut s, .Main, 0, a)
+        assert s.panes[0u64].path == a
+        assert s.drag.spring_origin.is_some()
+
+        drag_apply_spring_open(mut s, .Main, 0, b)
+        assert s.panes[0u64].path == b
+
+        // Cancel drag (Escape): restores original `root` and clears temporary drag state
+        drag_apply_cancel_restore(mut s)
+        assert s.panes[0u64].path == root
+        assert s.drag.spring_origin.is_none()
+        assert s.pending_drag_paths.is_empty()
+    }
+}
+
+test "scene drop-target collector finds sidebar, tabs, folders, breadcrumbs and pane rects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-drag-scene")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let sub = cp.core.join_path(root, "cp2test-sub")
+        let deep = cp.core.join_path(sub, "cp2test-deep")
+        let leaf = cp.core.join_path(deep, "cp2test-leaf")
+        std.sys.Fs.make_dir_all(leaf)?
+        std.sys.write_text(cp.core.join_path(deep, "cp2test-doc.txt"), "hi")?
+
+        let s = open_app_state("", root, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(deep.clone()), mut cmds)
+        update(mut s, .Tab(.NewTab), mut cmds)
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+
+        let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        let sh = ui.FakeShell {}
+        let _ = sess.scene.step_outline_with(s, mut sh, ui.OutlineText {}, draw_app)
+
+        let list_payload = drag_collect_window_targets(s, sess.scene)
+        assert list_payload.contains("B\t")
+        assert list_payload.contains("F\t")
+        assert list_payload.contains("S\t")
+        assert list_payload.contains("T\t${DRAG_TARGET_SIDEBAR_ITEM}\t")
+        assert list_payload.contains("T\t${DRAG_TARGET_TAB}\t")
+        assert list_payload.contains("T\t${DRAG_TARGET_BREADCRUMB}\t")
+        assert list_payload.contains("T\t${DRAG_TARGET_FOLDER_ROW}\t")
+        assert list_payload.contains("T\t${DRAG_TARGET_PANE_BG}\t")
+        assert list_payload.contains(leaf)
+
+        // Also check Grid view collects folder cards
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .Grid }, mut cmds)
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut sh, ui.OutlineText {}, draw_app)
+        let grid_payload = drag_collect_window_targets(s, sess.scene)
+        assert grid_payload.contains("T\t${DRAG_TARGET_FOLDER_CARD}\t")
+    }
+}
+
+test "sidebar Editor row registers editor_open:// target when Tools is expanded and omits it when collapsed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-drag-editor-row")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let s = open_app_state("", root, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(root.clone()), mut cmds)
+        assert s.active_tab == .Folder
+        assert !s.settings.collapsed_sections.contains("Tools")
+
+        let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        let sh = ui.FakeShell {}
+        let _ = sess.scene.step_outline_with(s, mut sh, ui.OutlineText {}, draw_app)
+
+        let nav_id = ui.Id.root().child("cp_root").child("shell_row").child("sidebar_wrap").child("sidebar").child("navigation")
+        assert sess.scene.rect_of(nav_id.child("markdown")).is_some()
+        let expanded_payload = drag_collect_window_targets(s, sess.scene)
+        assert expanded_payload.contains("T\t${DRAG_TARGET_PATH_BAR_JUMP}\t")
+        assert expanded_payload.contains("\teditor_open://\n")
+
+        // Collapse Tools -> sidebar Editor drop target must not be registered
+        update(mut s, .ToggleSection("Tools"), mut cmds)
+        assert s.settings.collapsed_sections.contains("Tools")
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut sh, ui.OutlineText {}, draw_app)
+        let collapsed_payload = drag_collect_window_targets(s, sess.scene)
+        assert !collapsed_payload.contains("\teditor_open://\n")
+
+        // Re-expand Tools -> sidebar Editor drop target returns
+        update(mut s, .ToggleSection("Tools"), mut cmds)
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut sh, ui.OutlineText {}, draw_app)
+        let reopened_payload = drag_collect_window_targets(s, sess.scene)
+        assert reopened_payload.contains("\teditor_open://\n")
+    }
+}
+
+test "dragging file or folder to sidebar Editor switches tab non-destructively and preserves unsaved prompt" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-drag-editor-drop")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let proj = cp.core.join_path(root, "cp2test-proj")
+        std.sys.Fs.make_dir_all(proj)?
+        let f1 = cp.core.join_path(proj, "cp2test-notes.md")
+        let f2 = cp.core.join_path(proj, "cp2test-other.txt")
+        std.sys.write_text(f1, "# Notes\nInitial body\n")?
+        std.sys.write_text(f2, "Second file body\n")?
+
+        let s = open_app_state("", root, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(root.clone()), mut cmds)
+        assert s.active_tab == .Folder
+
+        // 1. Drop file from Folder tab -> switches to Editor tab & opens file without touching source on disk
+        editor_handle_file_drop(mut s, f1)
+        assert s.active_tab == .MarkdownDoc
+        assert s.md_open_path == .Some(f1.clone())
+        assert s.md_text == "# Notes\nInitial body\n"
+        assert !s.md_dirty
+        assert std.sys.Fs.exists(f1)?
+
+        // 2. Drop folder from Folder tab -> switches to Editor tab & opens folder in Editor tree
+        update(mut s, .SelectTab(.Folder), mut cmds)
+        assert s.active_tab == .Folder
+        editor_handle_file_drop(mut s, proj)
+        assert s.active_tab == .MarkdownDoc
+        assert s.editor.tree_open
+        assert s.editor.tree_root == proj
+        assert s.editor.tree_rows.len() >= 2u64
+        assert std.sys.Fs.exists(proj)?
+
+        // 3. Make dirty unsaved edits, switch back to Folder tab, then drop f2 ->
+        //    must switch to Editor tab so unsaved-edits modal is visible, and preserve Cancel / Don't Save / Save
+        s.md_text = "# Notes\nUNSAVED_EDIT\n"
+        s.md_dirty = true
+        update(mut s, .SelectTab(.Folder), mut cmds)
+        assert s.active_tab == .Folder
+
+        // 3a. Cancel keeps dirty edits & original file
+        editor_handle_file_drop(mut s, f2)
+        assert s.active_tab == .MarkdownDoc
+        assert s.editor.prompt is .UnsavedChanges { .. }
+        assert s.md_open_path == .Some(f1.clone())
+        assert s.md_dirty
+        update(mut s, .Editor(.UnsavedCancel), mut cmds)
+        assert s.editor.prompt == .None
+        assert s.md_open_path == .Some(f1.clone())
+        assert s.md_dirty
+        assert s.md_text == "# Notes\nUNSAVED_EDIT\n"
+        assert std.sys.Fs.read_text(f1)? == "# Notes\nInitial body\n"
+
+        // 3b. Don't Save discards unsaved edits and opens dropped f2
+        update(mut s, .SelectTab(.Folder), mut cmds)
+        editor_handle_file_drop(mut s, f2)
+        assert s.active_tab == .MarkdownDoc
+        assert s.editor.prompt is .UnsavedChanges { .. }
+        update(mut s, .Editor(.UnsavedDontSave), mut cmds)
+        assert s.editor.prompt == .None
+        assert s.md_open_path == .Some(f2.clone())
+        assert !s.md_dirty
+        assert s.md_text == "Second file body\n"
+        assert std.sys.Fs.read_text(f1)? == "# Notes\nInitial body\n"
+
+        // 3c. Save writes dirty f2 to disk and then opens dropped f1
+        s.md_text = "Saved before switch\n"
+        s.md_dirty = true
+        update(mut s, .SelectTab(.Folder), mut cmds)
+        editor_handle_file_drop(mut s, f1)
+        assert s.active_tab == .MarkdownDoc
+        assert s.editor.prompt is .UnsavedChanges { .. }
+        update(mut s, .Editor(.UnsavedSave), mut cmds)
+        assert s.editor.prompt == .None
+        assert std.sys.Fs.read_text(f2)? == "Saved before switch\n"
+        assert s.md_open_path == .Some(f1.clone())
+        assert !s.md_dirty
+        assert s.md_text == "# Notes\nInitial body\n"
+    }
+}

@@ -1,0 +1,676 @@
+namespace crimsonpath
+
+test "Free Up Space leads with reclaimable headline and safe/review split in Light and Dark" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_pages_free")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        std.sys.Fs.make_dir_all(cp.core.join_path(home, "Downloads"))?
+        let db = cp.core.join_path(root, "prof.db")
+
+        let s = open_app_state(db, home, 1_767_000_000_000_000_000i64, true)
+        s.active_tab = .FreeUpSpace
+        s.clean_scanned = true
+        s.disk_breakdown = cp.core.DiskBreakdown {
+            volume_name: "Macintosh HD",
+            total_bytes: 500_000_000_000u64,
+            free_bytes: 120_000_000_000u64,
+            used_bytes: 380_000_000_000u64,
+            user_files_bytes: 200_000_000_000u64,
+            apps_bytes: 60_000_000_000u64,
+            system_bytes: 20_000_000_000u64,
+            other_bytes: 100_000_000_000u64,
+            reclaimable_bytes: 3_500_000_000u64,
+        }
+        s.clean_candidates = [
+            cp.core.CleanCandidate {
+                id: 1u64,
+                title: "Build Caches",
+                reason: "Regenerated automatically",
+                safety: .SafeToClear,
+                total_bytes: 2_000_000_000u64,
+                selected: true,
+            },
+            cp.core.CleanCandidate {
+                id: 2u64,
+                title: "Old Installers",
+                reason: "Review before trashing",
+                safety: .YourCall,
+                total_bytes: 1_500_000_000u64,
+                selected: false,
+            },
+        ]
+
+        let sum = pages_free_space_summary(s)
+        assert sum.reclaimable_bytes == 3_500_000_000u64
+        assert sum.all_safe_bytes == 2_000_000_000u64 && sum.all_safe_count == 1u64
+        assert sum.all_review_bytes == 1_500_000_000u64 && sum.all_review_count == 1u64
+        assert sum.sel_safe_bytes == 2_000_000_000u64 && sum.sel_review_bytes == 0u64
+        let headline = pages_free_space_headline(sum)
+        assert headline.starts_with("You could free ")
+
+        s.theme = Theme.light()
+        basics_render_audit(s, true)
+        s.theme = Theme.dark()
+        basics_render_audit(s, true)
+    }
+}
+
+test "Installed off-UI-thread scan applies latest generation and renders rich metadata" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_pages_pkg")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        std.sys.Fs.make_dir_all(home)?
+        let db = cp.core.join_path(root, "prof.db")
+
+        let s = open_app_state(db, home, 1_767_000_000_000_000_000i64, true)
+        s.pages.pkg_worker_active = true
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SelectTab(.Installed), mut cmds)
+        assert s.pages.pkg_scanning && s.pages.pkg_scan_pending
+        let gen1 = s.pages.pkg_scan_gen
+
+        // Trigger second scan; stale gen1 result must be ignored
+        update(mut s, .RescanPackages, mut cmds)
+        let gen2 = s.pages.pkg_scan_gen
+        assert gen2 > gen1
+
+        pages_apply_packages_result(mut s, gen1, [], [
+            cp.core.InstalledPkg { name: "stale", description: "Old", why_here: "Stale", tool: .Homebrew }
+        ], true)
+        assert s.pkg_list.is_empty() && s.pages.pkg_scanning
+
+        pages_apply_packages_result(mut s, gen2, [
+            cp.core.ToolSummary { tool: .Homebrew, count: 2u64, total_bytes: 5000u64 }
+        ], [
+            cp.core.InstalledPkg {
+                name: "ripgrep",
+                version: "14.1",
+                description: "Search tool like grep",
+                tool: .Homebrew,
+                why_here: "Asked for by you",
+                you_installed: true,
+                size_bytes: 4000u64,
+                uninstall_cmd: "brew uninstall ripgrep",
+            },
+            cp.core.InstalledPkg {
+                name: "pcre2",
+                version: "10.44",
+                description: "Perl compatible regular expressions library",
+                tool: .Homebrew,
+                why_here: "Dependency of ripgrep",
+                you_installed: false,
+                size_bytes: 1000u64,
+                uninstall_cmd: "brew uninstall pcre2",
+            },
+        ], true)
+        assert !s.pages.pkg_scanning && s.pkg_scanned
+        assert s.pkg_list.len() == 2u64
+        assert s.pkg_list[0].name == "ripgrep" && s.pkg_list[1].why_here == "Dependency of ripgrep"
+
+        s.theme = Theme.light()
+        basics_render_audit(s, true)
+        s.theme = Theme.dark()
+        basics_render_audit(s, true)
+    }
+}
+
+test "Downloads kind tiles filter all 7 buckets and Storage Overview panel ranks largest items" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_pages_dl")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        let dl = cp.core.join_path(root, "cp2test-downloads")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(dl)?
+
+        std.sys.write_text("${dl}/cp2test-report.pdf", "pdf-contents-12345")?
+        std.sys.write_text("${dl}/cp2test-photo.png", "png-data")?
+        std.sys.write_text("${dl}/cp2test-setup.dmg", "installer-payload-01234567890123456789")?
+        std.sys.write_text("${dl}/cp2test-bundle.zip", "zip-bytes-1234567")?
+        std.sys.write_text("${dl}/cp2test-clip.mp4", "video-bytes-012345678901234567890123456789")?
+        std.sys.write_text("${dl}/cp2test-song.mp3", "audio-123")?
+        std.sys.write_text("${dl}/cp2test-misc.bin", "other")?
+
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state(db, home, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SetDownloadsDir(dl.clone()), mut cmds)
+        update(mut s, .OpenLocation(dl.clone()), mut cmds)
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+
+        assert pages_is_downloads_path(s, s.panes[0].path)
+        assert pages_show_downloads_space_panel(s)
+
+        let (buckets, total_n, total_b) = pages_downloads_kind_stats(s.panes[0])
+        assert buckets.len() == 7u64
+        assert total_n == 7u64 && total_b > 0u64
+        for bk in buckets {
+            assert bk.count == 1u64 && bk.bytes > 0u64
+        }
+
+        // Largest item must be the mp4 clip (42 bytes)
+        let largest = pages_downloads_largest_items(s.panes[0], 3u64)
+        assert largest.len() == 3u64
+        assert largest[0].name == "cp2test-clip.mp4"
+        assert largest[1].name == "cp2test-setup.dmg"
+
+        // Toggle Images filter -> only 1 row shown & selected by Select All
+        update(mut s, .Pages(.ToggleDownloadsKind(.Images)), mut cmds)
+        assert s.pages.dl_kind_filter == .Some(.Images)
+        let (rows_img, _, _) = browser_pane_virtual_window(s, 0u64, .None)
+        assert rows_img.len() == 1u64
+        update(mut s, .SelectAllShown, mut cmds)
+        assert s.panes[0].selected_paths.len() == 1u64
+        assert s.panes[0].selected_paths[0].ends_with("cp2test-photo.png")
+
+        // Selecting a largest item that's filtered out automatically clears filter and selects it
+        update(mut s, .Pages(.SelectDownloadsItem("${dl}/cp2test-clip.mp4")), mut cmds)
+        assert s.pages.dl_kind_filter.is_none()
+        assert s.panes[0].selected_paths.len() == 1u64 && s.panes[0].selected_paths[0].ends_with("cp2test-clip.mp4")
+
+        s.theme = Theme.light()
+        basics_render_audit(s, true)
+        s.theme = Theme.dark()
+        basics_render_audit(s, true)
+    }
+}
+
+priv struct PagesUiHolder {
+    s: AppState
+    emitted: Vec<AppMsg> = []
+}
+
+priv fn pages_ui_step(mut s: AppState, mut sess: ui.Session<AppMsg>) {
+    let sh = ui.FakeShell {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut sh, ui.OutlineText {}, draw_app)
+}
+
+priv fn pages_ui_dispatch(mut s: AppState, mut sess: ui.Session<AppMsg>, ev: ui.Input) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let holder = PagesUiHolder { s: std.mem.replace(mut s, AppState {}), emitted: [] }
+    sess.scene.input_with(
+        mut holder,
+        ev,
+        { h, mut v => draw_app(h.s, mut v) },
+        { mut h, move msg, move cmds =>
+            h.emitted.push(move msg)
+            cmds
+        },
+    )
+    let msgs = holder.emitted
+    s = move holder.s
+    let cmds = ui.Cmds.new<AppMsg>()
+    for i in 0u64..msgs.len() {
+        let m = msgs[i].clone()
+        update(mut s, move m, mut cmds)
+    }
+}
+
+priv fn pages_ui_click_id(mut s: AppState, mut sess: ui.Session<AppMsg>, id: ui.Id) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    pages_ui_step(mut s, mut sess)
+    let .Some(r) = sess.scene.rect_of(id) else {
+        assert false
+        return
+    }
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    pages_ui_dispatch(mut s, mut sess, ui.Input.Move { x: cx, y: cy })
+    pages_ui_dispatch(mut s, mut sess, ui.Input.Down { x: cx, y: cy })
+    pages_ui_dispatch(mut s, mut sess, ui.Input.Up { x: cx, y: cy })
+    pages_ui_step(mut s, mut sess)
+}
+
+test "Downloads category cards omit zero-count buckets, keep active selection, and collapse with active filter controls visible" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_dl_cards")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        let dl = cp.core.join_path(root, "cp2test-downloads-sparse")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(dl)?
+
+        // Only Documents and Images are non-empty (5 buckets have count 0)
+        std.sys.write_text("${dl}/cp2test-notes.pdf", "pdf-body-0123456789")?
+        std.sys.write_text("${dl}/cp2test-shot.png", "png-body-01234")?
+
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state(db, home, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SetDownloadsDir(dl.clone()), mut cmds)
+        update(mut s, .OpenLocation(dl.clone()), mut cmds)
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+
+        let (buckets, total_n, _) = pages_downloads_kind_stats(s.panes[0u64])
+        assert total_n == 2u64
+        let vis_none = pages_downloads_visible_buckets(buckets, .None)
+        assert vis_none.len() == 2u64
+        assert vis_none[0u64].kind == .Documents && vis_none[1u64].kind == .Images
+
+        // Active zero-count filter (.Video) must stay in visible buckets
+        let vis_active_zero = pages_downloads_visible_buckets(buckets, .Some(.Video))
+        assert vis_active_zero.len() == 3u64
+        assert vis_active_zero[2u64].kind == .Video && vis_active_zero[2u64].count == 0u64
+
+        let sess = ui.Session.open<AppMsg>(8192u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        pages_ui_step(mut s, mut sess)
+
+        let bar_id = ui.Id.root()
+            .child("cp_root")
+            .child("shell_row")
+            .child("content_col")
+            .child("body_row")
+            .child("main_panel_${active_tab_uid(s)}")
+            .child("browser")
+            .child("pane_0")
+            .child("dl_kind_bar")
+        let tiles_id = bar_id.child("dl_kind_tiles")
+        let meta_id = bar_id.child("dl_filter_meta")
+
+        // Non-empty buckets are rendered with compact (~20% shorter) height; empty buckets are omitted
+        let .Some(doc_r) = sess.scene.rect_of(tiles_id.child("dl_tile_documents")) else { assert false; return }
+        assert doc_r.h > 20.0 && doc_r.h <= 44.0
+        assert sess.scene.rect_of(tiles_id.child("dl_tile_images")).is_some()
+        assert sess.scene.rect_of(tiles_id.child("dl_tile_installers")).is_none()
+        assert sess.scene.rect_of(tiles_id.child("dl_tile_archives")).is_none()
+        assert sess.scene.rect_of(tiles_id.child("dl_tile_video")).is_none()
+        assert sess.scene.rect_of(tiles_id.child("dl_tile_audio")).is_none()
+        assert sess.scene.rect_of(tiles_id.child("dl_tile_other")).is_none()
+
+        // Selecting a zero-count filter keeps its card rendered until cleared
+        update(mut s, .Pages(.ToggleDownloadsKind(.Video)), mut cmds)
+        pages_ui_step(mut s, mut sess)
+        assert sess.scene.rect_of(tiles_id.child("dl_tile_video")).is_some()
+        assert sess.scene.rect_of(tiles_id.child("dl_tile_archives")).is_none()
+
+        // Select Images, then collapse the filter strip via real pointer click
+        update(mut s, .Pages(.ToggleDownloadsKind(.Images)), mut cmds)
+        assert s.pages.dl_kind_filter == .Some(.Images)
+        pages_ui_click_id(mut s, mut sess, meta_id.child("toggle_dl_strip"))
+        assert s.pages.dl_filter_strip_collapsed
+        // Cards grid is hidden when collapsed, while active filter chip and Show All button remain visible
+        assert sess.scene.rect_of(tiles_id).is_none()
+        assert sess.scene.rect_of(meta_id.child("active_kind")).is_some()
+        assert sess.scene.rect_of(meta_id.child("clear_dl_kind")).is_some()
+
+        // Clicking Show All while collapsed clears the active filter cleanly
+        pages_ui_click_id(mut s, mut sess, meta_id.child("clear_dl_kind"))
+        assert s.pages.dl_kind_filter.is_none()
+        assert s.pages.dl_filter_strip_collapsed
+        assert sess.scene.rect_of(meta_id.child("dl_sum")).is_some()
+
+        // Light & Dark audit in collapsed and expanded states
+        s.theme = Theme.light()
+        basics_render_audit(s, true)
+        s.theme = Theme.dark()
+        basics_render_audit(s, true)
+
+        pages_ui_click_id(mut s, mut sess, meta_id.child("toggle_dl_strip"))
+        assert !s.pages.dl_filter_strip_collapsed
+        assert sess.scene.rect_of(tiles_id.child("dl_tile_documents")).is_some()
+        basics_render_audit(s, true)
+    }
+}
+
+priv fn test_mono_width(s: str) -> f32 {
+    let n: u64 = 0u64
+    for _c in s.chars() {
+        n += 1u64
+    }
+    n.to_f32() * 7.0
+}
+
+test "Unicode-safe middle filename truncation preserves extensions across ASCII, CJK, emoji, dotfiles, and compound archives" {
+    // 1. Short name fits -> untouched, not truncated
+    let (s_short, t_short) = pages_truncate_filename_middle_with("notes.pdf", 120.0, test_mono_width)
+    assert s_short == "notes.pdf" && !t_short
+
+    // 2. Long ASCII filename preserves .pdf extension
+    let long_pdf = "Quarterly_Financial_Summary_2026_Final_Approved.pdf"
+    let (s_pdf, t_pdf) = pages_truncate_filename_middle_with(long_pdf, 140.0, test_mono_width)
+    assert t_pdf
+    assert s_pdf.ends_with(".pdf")
+    assert s_pdf.starts_with("Q")
+    assert s_pdf.contains("…")
+    assert test_mono_width(s_pdf) <= 140.0
+
+    // 3. Compound .tar.gz extension is preserved intact
+    let long_tgz = "crimsonpath-production-database-backup-2026.tar.gz"
+    let (s_tgz, t_tgz) = pages_truncate_filename_middle_with(long_tgz, 140.0, test_mono_width)
+    assert t_tgz
+    assert s_tgz.ends_with(".tar.gz")
+    assert s_tgz.contains("…")
+    assert test_mono_width(s_tgz) <= 140.0
+
+    // 4. Multi-byte CJK Unicode preserves .xlsx without splitting UTF-8 code points
+    let long_cjk = "日本語の非常に長いダウンロードファイル名テスト_2026.xlsx"
+    let (s_cjk, t_cjk) = pages_truncate_filename_middle_with(long_cjk, 105.0, test_mono_width)
+    assert t_cjk
+    assert s_cjk.ends_with(".xlsx")
+    assert s_cjk.starts_with("日")
+    assert s_cjk.contains("…")
+    assert test_mono_width(s_cjk) <= 105.0
+
+    // 5. Multi-byte 4-byte emoji Unicode preserves .heic safely
+    let long_emoji = "🎉🚀🔥_summer_vacation_highlights_2026_📸🎬.heic"
+    let (s_emoji, t_emoji) = pages_truncate_filename_middle_with(long_emoji, 112.0, test_mono_width)
+    assert t_emoji
+    assert s_emoji.ends_with(".heic")
+    assert s_emoji.starts_with("🎉")
+    assert s_emoji.contains("…")
+    assert test_mono_width(s_emoji) <= 112.0
+
+    // 6. Multi-byte UTF-8 immediately before .gz must never slice mid-char in compound ext check
+    let (stem_jp, ext_jp) = pages_split_filename_ext("日本.gz")
+    assert stem_jp == "日本" && ext_jp == ".gz"
+
+    // 7. Dotfile without second dot treats whole name as stem; dotfile with extension preserves ext
+    let (s_dot, t_dot) = pages_truncate_filename_middle_with(".very_long_hidden_configuration_file", 105.0, test_mono_width)
+    assert t_dot && s_dot.starts_with(".") && s_dot.contains("…") && test_mono_width(s_dot) <= 105.0
+    let (s_dot_ext, t_dot_ext) = pages_truncate_filename_middle_with(".very_long_hidden_configuration.json", 105.0, test_mono_width)
+    assert t_dot_ext && s_dot_ext.starts_with(".") && s_dot_ext.ends_with(".json") && test_mono_width(s_dot_ext) <= 105.0
+
+    // 8. Name with no extension middle-truncates cleanly
+    let (s_noext, t_noext) = pages_truncate_filename_middle_with("SuperLongFolderNameWithoutAnyExtensionAtAll", 105.0, test_mono_width)
+    assert t_noext && s_noext.starts_with("S") && s_noext.ends_with("l") && s_noext.contains("…") && test_mono_width(s_noext) <= 105.0
+
+    // 9. Very tiny budget degrades safely without panic
+    let (s_tiny, t_tiny) = pages_truncate_filename_middle_with(long_pdf, 14.0, test_mono_width)
+    assert t_tiny && s_tiny.contains("…") && test_mono_width(s_tiny) <= 14.0
+}
+
+test "Storage Overview scales responsively, renders native Largest Items icons and hover tooltips, and toggles cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_dl_overview")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        let dl = cp.core.join_path(root, "cp2test-downloads-ov")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(dl)?
+
+        let long_name = "🎉_Annual_Engineering_Architecture_Review_2026_Final_日本語.pdf"
+        let short_name = "a.txt"
+        std.sys.write_text("${dl}/${long_name}", "01234567890123456789012345678901234567890123456789")?
+        std.sys.write_text("${dl}/${short_name}", "hi")?
+
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state(db, home, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SetDownloadsDir(dl.clone()), mut cmds)
+        update(mut s, .OpenLocation(dl.clone()), mut cmds)
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+
+        // Responsive panel width clamps to [200, 256] and bar width scales dynamically
+        s.win_w = 920.0
+        let w_narrow = pages_downloads_space_panel_width(s)
+        assert w_narrow == DL_SPACE_MIN_W
+        s.win_w = 1360.0
+        let w_default = pages_downloads_space_panel_width(s)
+        assert w_default > DL_SPACE_MIN_W && w_default < DL_SPACE_MAX_W
+        s.win_w = 1800.0
+        let w_wide = pages_downloads_space_panel_width(s)
+        assert w_wide == DL_SPACE_MAX_W
+        assert pages_downloads_space_bar_width(w_wide) > pages_downloads_space_bar_width(w_narrow)
+
+        // Largest item lookup returns live FsEntry and synthesizes safe fallback when absent
+        let largest = pages_downloads_largest_items(s.panes[0u64], 4u64)
+        assert largest.len() == 2u64
+        assert largest[0u64].name == long_name
+        let live_ent = pages_downloads_entry_for_large_item(s.panes[0u64], largest[0u64])
+        assert live_ent.path == largest[0u64].path && live_ent.ext == "pdf"
+        let synth_ent = pages_downloads_entry_for_large_item(s.panes[0u64], DlLargeItem {
+            path: "${dl}/cp2test-ghost.dmg",
+            name: "cp2test-ghost.dmg",
+            kind: .Installers,
+            bytes: 4096u64,
+        })
+        assert synth_ent.ext == "dmg" && synth_ent.category == .Installer
+
+        // Render at default width and verify responsive wrap, bar width, native icon, tooltip, and glass pill button
+        s.win_w = 1360.0
+        let sess = ui.Session.open<AppMsg>(8192u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        pages_ui_step(mut s, mut sess)
+
+        let body_id = ui.Id.root()
+            .child("cp_root")
+            .child("shell_row")
+            .child("content_col")
+            .child("body_row")
+        let wrap_id = body_id.child("dl_space_wrap")
+        let panel_id = wrap_id.child("dl_space_panel")
+        let scroll_id = panel_id.child("space_scroll")
+
+        let .Some(wrap_r) = sess.scene.rect_of(wrap_id) else { assert false; return }
+        assert wrap_r.w >= w_default - 0.5 && wrap_r.w <= w_default + 0.5
+
+        let .Some(bar0_r) = sess.scene.rect_of(scroll_id.child("large_0").child("bar_bg").child("fill")) else { assert false; return }
+        let expected_bar = pages_downloads_space_bar_width(w_default)
+        assert bar0_r.w >= expected_bar - 1.0 && bar0_r.w <= expected_bar + 1.0
+
+        // Native icon rendered inside Largest Items row 0
+        assert sess.scene.rect_of(scroll_id.child("large_0").child("line").child("file_icon")).is_some()
+
+        // Tidy Downloads pill button is centered and narrower than a full-width opaque block
+        let .Some(tidy_r) = sess.scene.rect_of(panel_id.child("tidy_btn_wrap").child("tidy_btn")) else { assert false; return }
+        assert tidy_r.w > 80.0 && tidy_r.w < (w_default - 30.0)
+
+        // Hovering truncated large_0 populates tooltip with full filename; moving away hides it
+        let .Some(l0_r) = sess.scene.rect_of(scroll_id.child("large_0")) else { assert false; return }
+        pages_ui_dispatch(mut s, mut sess, ui.Input.Move { x: l0_r.x + l0_r.w * 0.5, y: l0_r.y + l0_r.h * 0.5 })
+        assert s.cloud.tooltip_text == long_name
+
+        // Moving onto non-truncated large_1 clears tooltip without creating a new one
+        let .Some(l1_r) = sess.scene.rect_of(scroll_id.child("large_1")) else { assert false; return }
+        pages_ui_dispatch(mut s, mut sess, ui.Input.Move { x: l1_r.x + l1_r.w * 0.5, y: l1_r.y + l1_r.h * 0.5 })
+        assert s.cloud.tooltip_text.is_empty()
+
+        // Clicking truncated large_0 still selects that item
+        pages_ui_click_id(mut s, mut sess, scroll_id.child("large_0"))
+        assert s.panes[0u64].selected_paths.contains("${dl}/${long_name}")
+
+        // Clicking hide_space closes Storage Overview and reveals the Storage Overview restore button
+        pages_ui_click_id(mut s, mut sess, panel_id.child("header").child("hide_space"))
+        assert !s.dl_space_panel_open
+        assert !pages_show_downloads_space_panel(s)
+        let restore_id = body_id
+            .child("main_panel_${active_tab_uid(s)}")
+            .child("browser")
+            .child("pane_0")
+            .child("dl_kind_bar")
+            .child("dl_filter_meta")
+            .child("show_dl_space")
+        assert sess.scene.rect_of(restore_id).is_some()
+
+        // Clicking restore pill reopens Storage Overview
+        pages_ui_click_id(mut s, mut sess, restore_id)
+        assert s.dl_space_panel_open
+        assert pages_show_downloads_space_panel(s)
+
+        s.theme = Theme.light()
+        basics_render_audit(s, true)
+        s.theme = Theme.dark()
+        basics_render_audit(s, true)
+    }
+}
+
+test "Storage Overview visibility is completely independent from per-tab inspector_open" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_dl_insp_ind")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        let dl = cp.core.join_path(root, "cp2test-dl")
+        let other = cp.core.join_path(root, "cp2test-other")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(dl)?
+        std.sys.Fs.make_dir_all(other)?
+
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state(db, home, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SetDownloadsDir(dl.clone()), mut cmds)
+        update(mut s, .OpenLocation(dl.clone()), mut cmds)
+
+        assert s.dl_space_panel_open
+        assert s.inspector_open
+
+        // Toggling Inspector does not affect Storage Overview
+        update(mut s, .ToggleInspector, mut cmds)
+        assert !s.inspector_open
+        assert s.dl_space_panel_open
+        assert pages_show_downloads_space_panel(s)
+
+        // Open a second tab in the same window with Inspector open
+        update(mut s, .Tab(.OpenPathInNewTab(other.clone())), mut cmds)
+        update(mut s, .ToggleInspector, mut cmds)
+        assert s.inspector_open
+        assert s.dl_space_panel_open
+
+        // Toggle Storage Overview off -> affects the window, never alters tab's inspector_open
+        update(mut s, .Pages(.ToggleDownloadsSpacePanel), mut cmds)
+        assert !s.dl_space_panel_open
+        assert s.inspector_open
+
+        // Switch back to Tab 1 (Downloads): Tab 1 keeps its own inspector_open=false, window keeps dl_space_panel_open=false
+        update(mut s, .Tab(.SelectTabIndex(0u64)), mut cmds)
+        assert !s.inspector_open
+        assert !s.dl_space_panel_open
+        assert !pages_show_downloads_space_panel(s)
+
+        // Re-enabling Storage Overview leaves Tab 1 inspector_open=false untouched
+        update(mut s, .Pages(.ToggleDownloadsSpacePanel), mut cmds)
+        assert s.dl_space_panel_open
+        assert !s.inspector_open
+        assert pages_show_downloads_space_panel(s)
+
+        // GLASS_EVT_TOGGLE_DL_SPACE routes cleanly through glass_apply_simple_event to ToggleDownloadsSpacePanel
+        s.win_mgr.windows[0u64].cg_wid = 777
+        let _ = glass_apply_simple_event(mut s, GlassBridgeEvent { kind: GLASS_EVT_TOGGLE_DL_SPACE, cg_wid: 777 })
+        assert !s.dl_space_panel_open
+        assert !s.inspector_open
+        assert !pages_show_downloads_space_panel(s)
+
+        let _ = glass_apply_simple_event(mut s, GlassBridgeEvent { kind: GLASS_EVT_TOGGLE_DL_SPACE, cg_wid: 777 })
+        assert s.dl_space_panel_open
+        assert !s.inspector_open
+        assert pages_show_downloads_space_panel(s)
+    }
+}
+
+test "AI Agents view filters graph cards to last 30 days, balances grid columns, and renders inactive strip cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_ai_30d_filter")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        std.sys.Fs.make_dir_all(home)?
+        let now_ns: i64 = 1_767_000_000_000_000_000i64
+        let day_ns: i64 = 86_400_000_000_000i64
+
+        let c_recent = cp.tools.AiAgentCard {
+            id: "grok",
+            name: "Grok",
+            has_token_logs: false,
+            sessions_7d: 5u64,
+            sessions_30d: 17u64,
+            last_active_ns: now_ns - 60_000_000_000i64,
+            daily_30d: Vec.filled(30u64, 1u64),
+        }
+        let c_17d = cp.tools.AiAgentCard {
+            id: "cursor",
+            name: "Cursor",
+            has_token_logs: false,
+            sessions_7d: 0u64,
+            sessions_30d: 5u64,
+            last_active_ns: now_ns - 17i64 * day_ns,
+            daily_30d: Vec.filled(30u64, 0u64),
+        }
+        let c_old = cp.tools.AiAgentCard {
+            id: "claude",
+            name: "Claude Code",
+            has_token_logs: true,
+            tokens_7d: 0u64,
+            tokens_30d: 0u64,
+            sessions_7d: 0u64,
+            sessions_30d: 0u64,
+            total_sessions: 175u64,
+            last_active_ns: now_ns - 90i64 * day_ns,
+            daily_30d: Vec.filled(30u64, 0u64),
+        }
+        let c_never = cp.tools.AiAgentCard {
+            id: "gemini",
+            name: "Gemini CLI",
+            has_token_logs: false,
+            last_active_ns: 0i64,
+        }
+
+        assert fv_ai_card_active_30d(c_recent, now_ns)
+        assert fv_ai_card_active_30d(c_17d, now_ns)
+        assert !fv_ai_card_active_30d(c_old, now_ns)
+        assert !fv_ai_card_active_30d(c_never, now_ns)
+
+        assert fv_ai_agent_grid_cols(1u64, 1000.0) == 1u64
+        assert fv_ai_agent_grid_cols(2u64, 1000.0) == 2u64
+        assert fv_ai_agent_grid_cols(3u64, 1000.0) == 3u64
+        assert fv_ai_agent_grid_cols(4u64, 1000.0) == 2u64
+        assert fv_ai_agent_grid_cols(5u64, 1000.0) == 3u64
+        assert fv_ai_agent_grid_cols(4u64, 480.0) == 1u64
+
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state(db, home, now_ns, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SelectTab(.AiAgents), mut cmds)
+        s.ai_scanned = true
+        s.ai_dashboard = cp.tools.AiDashboard {
+            agent_cards: [c_recent, c_17d, c_old],
+        }
+        s.ai_snapshot = cp.core.AiAgentsSnapshot {
+            period: .Week,
+            projects: [
+                cp.core.AgentProject {
+                    name: "backtest-ingest-fix",
+                    path: "${home}/worktrees/ciq-askiq-ai/backtest-ingest-fix",
+                    branch: "feat/expert-card-v2-memory-confluence-extra-long-name",
+                    agents: [.Grok, .ClaudeCode, .Codex, .Augment],
+                    tokens: 12000u64,
+                },
+            ],
+        }
+
+        // Only the 2 active agents get graph cards in "agent_cards"; Claude Code moves to "older_agents" pill strip
+        s.theme = Theme.light()
+        s.win_w = 1360.0
+        s.win_h = 860.0
+        let sess = ui.Session.open<AppMsg>(8192u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        pages_ui_step(mut s, mut sess)
+
+        let body_id = ui.Id.root()
+            .child("cp_root")
+            .child("shell_row")
+            .child("content_col")
+            .child("body_row")
+            .child("main_panel_${active_tab_uid(s)}")
+            .child("ai_agents")
+        let cards_id = body_id.child("agent_cards")
+        assert sess.scene.rect_of(cards_id.child("agent_grok")).is_some()
+        assert sess.scene.rect_of(cards_id.child("agent_cursor")).is_some()
+        assert sess.scene.rect_of(cards_id.child("agent_claude")).is_none()
+        assert sess.scene.rect_of(body_id.child("older_agents").child("older_claude")).is_some()
+
+        let .Some(path_r) = sess.scene.rect_of(body_id.child("projects").child("project_0").child("path")) else { assert false; return }
+        assert path_r.h <= 18.0
+
+        basics_render_audit(s, true)
+        s.theme = Theme.dark()
+        basics_render_audit(s, true)
+    }
+}

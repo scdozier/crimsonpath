@@ -1,0 +1,388 @@
+namespace crimsonpath
+
+// Rewrites the HTML subset common in READMEs into Markdown before block parsing.
+// Every source line maps to exactly one output line, so task and heading line numbers stay valid.
+// The allowlist follows afomera/fullbleed (MIT): unknown `<...>` text such as `Vec<T>` is kept.
+
+priv const MD_HTML_TAGS: str = " a abbr p div span picture source img br hr h1 h2 h3 h4 h5 h6 center b strong i em code kbd samp s del strike mark u ins sup sub font small big ul ol li details summary table thead tbody tfoot tr td th caption figure figcaption video blockquote pre nobr wbr "
+
+priv struct MdHtmlState {
+    summary: bool = false
+    comment: bool = false
+    heading: u64 = 0u64
+    blocks: Vec<bool> = []
+    links: Vec<str> = []
+    dark_src: str = ""
+    light_src: str = ""
+}
+
+priv struct MdTag {
+    name: str = ""
+    closing: bool = false
+    raw: str = ""
+    end: u64 = 0u64
+}
+
+priv fn md_alpha_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+/// The allowlisted tag starting at `at`, if any. `end` is 0 while the closing `>` is missing.
+priv fn md_tag_at(s: str, at: u64) -> Option<MdTag> {
+    let i = at + 1u64
+    let n = s.len()
+    let closing = i < n && s.byte(i) == '/'
+    if closing { i += 1u64 }
+    let from = i
+    while i < n && (md_alpha_byte(s.byte(i)) || (i > from && s.byte(i) >= '0' && s.byte(i) <= '9')) {
+        i += 1u64
+    }
+    if i == from { return .None }
+    if i < n && s.byte(i) > 32u8 && s.byte(i) != '/' && s.byte(i) != '>' { return .None }
+    let name = cp.core.ascii_lower(s[from..i].clone())
+    if !MD_HTML_TAGS.contains(" ${name} ") { return .None }
+    let quote: u8 = 0u8
+    while i < n {
+        let c = s.byte(i)
+        if quote != 0u8 {
+            if c == quote { quote = 0u8 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '>' {
+            return .Some(MdTag { name, closing, raw: s[at..i + 1u64].clone(), end: i + 1u64 })
+        } else if c == '<' {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(MdTag { name, closing })
+}
+
+priv fn md_html_attr(tag: str, wanted: str) -> str {
+    let i: u64 = 1u64
+    let n = tag.len()
+    while i < n && tag.byte(i) > 32u8 && tag.byte(i) != '>' { i += 1u64 }
+    while i < n {
+        while i < n && (tag.byte(i) <= 32u8 || tag.byte(i) == '/') { i += 1u64 }
+        let from = i
+        while i < n && tag.byte(i) > 32u8 && tag.byte(i) != '=' && tag.byte(i) != '>' && tag.byte(i) != '/' { i += 1u64 }
+        if i == from { break }
+        let key = cp.core.ascii_lower(tag[from..i].clone())
+        while i < n && tag.byte(i) <= 32u8 { i += 1u64 }
+        if i >= n || tag.byte(i) != '=' { continue }
+        i += 1u64
+        while i < n && tag.byte(i) <= 32u8 { i += 1u64 }
+        if i >= n { break }
+        let q = tag.byte(i)
+        let quoted = q == '"' || q == '\''
+        if quoted { i += 1u64 }
+        let start = i
+        while i < n {
+            let c = tag.byte(i)
+            if (quoted && c == q) || (!quoted && (c <= 32u8 || c == '>')) { break }
+            i += 1u64
+        }
+        if key == wanted { return tag[start..i].clone() }
+        if quoted && i < n { i += 1u64 }
+    }
+    ""
+}
+
+priv fn md_heading_level(name: str) -> u64 {
+    if name.len() == 2u64 && name.byte(0u64) == 'h' && name.byte(1u64) >= '1' && name.byte(1u64) <= '6' {
+        (name.byte(1u64) - '0').to_u64()
+    } else {
+        0u64
+    }
+}
+
+priv fn md_entity(name: str) -> str {
+    match name {
+        "nbsp" => " "
+        "amp" => "&"
+        "lt" => "<"
+        "gt" => ">"
+        "quot" => "\""
+        "apos" | "#39" => "'"
+        "middot" => "·"
+        "bull" => "•"
+        "copy" => "©"
+        "mdash" => "—"
+        "ndash" => "–"
+        "rarr" => "→"
+        "larr" => "←"
+        "hellip" => "…"
+        "trade" => "™"
+        "reg" => "®"
+        _ => ""
+    }
+}
+
+priv fn md_emit_tag(mut st: MdHtmlState, tag: MdTag, mut out: str, mut centered: bool) {
+    let name = tag.name
+    let level = md_heading_level(name)
+    if name == "p" || name == "div" || name == "center" || level > 0u64 {
+        if tag.closing {
+            if !st.blocks.is_empty() { st.blocks.truncate(st.blocks.len() - 1u64) }
+            if level > 0u64 { st.heading = 0u64 }
+        } else {
+            let align = cp.core.ascii_lower(md_html_attr(tag.raw, "align"))
+            let center = name == "center" || align == "center"
+            st.blocks.push(center)
+            if center { centered = true }
+            if level > 0u64 { st.heading = level }
+        }
+    } else if name == "img" {
+        let src = md_html_attr(tag.raw, "src")
+        if !src.is_empty() {
+            let alt = md_html_attr(tag.raw, "alt").replace("[", "(").replace("]", ")")
+            let width = md_html_attr(tag.raw, "width")
+            let shown = if st.light_src.is_empty() { src } else { st.light_src.clone() }
+            out.push("![${alt}](<${shown}> \"\u{1}${width}\u{1}${st.dark_src}\")")
+        }
+    } else if name == "source" {
+        let media = md_html_attr(tag.raw, "media")
+        let set = md_html_attr(tag.raw, "srcset")
+        if !set.is_empty() {
+            let first = set.trim().split(" ")[0].replace(",", "")
+            if media.contains("dark") { st.dark_src = first.clone() }
+            if media.contains("light") { st.light_src = first }
+        }
+    } else if name == "picture" {
+        if tag.closing {
+            st.dark_src = ""
+            st.light_src = ""
+        }
+    } else if name == "a" {
+        if tag.closing {
+            if !st.links.is_empty() {
+                let href = st.links.pop() ?? ""
+                if !href.is_empty() { out.push("](<${href}>)") }
+            }
+        } else {
+            let href = md_html_attr(tag.raw, "href")
+            st.links.push(href.clone())
+            if !href.is_empty() { out.push("[") }
+        }
+    } else if name == "b" || name == "strong" {
+        if !st.summary { out.push("**") }
+    } else if name == "i" || name == "em" {
+        out.push("*")
+    } else if name == "code" || name == "kbd" || name == "samp" {
+        out.push("`")
+    } else if name == "s" || name == "del" || name == "strike" {
+        out.push("~~")
+    } else if name == "mark" {
+        out.push("==")
+    } else if name == "br" {
+        out.push("\u{2028}")
+    } else if name == "hr" {
+        out.push("---")
+    } else if name == "li" {
+        if !tag.closing { out.push("- ") }
+    } else if name == "summary" {
+        st.summary = !tag.closing
+        out.push("**")
+    } else if name == "td" || name == "th" {
+        out.push(" ")
+    }
+}
+
+/// One line outside code fences: comments dropped, tags rewritten, entities decoded.
+priv fn md_html_line(mut st: MdHtmlState, line: str, mut centered: bool) -> str {
+    let out = ""
+    let n = line.len()
+    let i: u64 = 0u64
+    let keep: u64 = 0u64
+    let changed = false
+    if st.comment {
+        let close = line.find_from("-->", 0u64) ?? n
+        if close == n { return "" }
+        st.comment = false
+        i = close + 3u64
+        keep = i
+        changed = true
+    }
+    while i < n {
+        let c = line.byte(i)
+        if c == '`' {
+            let ticks: u64 = 1u64
+            while i + ticks < n && line.byte(i + ticks) == '`' { ticks += 1u64 }
+            let close = line.find_from(line[i..i + ticks].clone(), i + ticks) ?? n
+            i = if close == n { i + ticks } else { close + ticks }
+            continue
+        }
+        if c == '<' {
+            if i + 4u64 <= n && line[i..].starts_with("<!--") {
+                out.push(line[keep..i].clone())
+                changed = true
+                let close = line.find_from("-->", i + 4u64) ?? n
+                if close == n {
+                    st.comment = true
+                    keep = n
+                    break
+                }
+                i = close + 3u64
+                keep = i
+                continue
+            }
+            if line[i..].starts_with("<http://") || line[i..].starts_with("<https://") {
+                let close = line.find_from(">", i + 1u64) ?? n
+                if close < n {
+                    out.push(line[keep..i].clone())
+                    out.push(line[i + 1u64..close].clone())
+                    changed = true
+                    i = close + 1u64
+                    keep = i
+                    continue
+                }
+            }
+            if md_tag_at(line, i) is .Some(tag) && tag.end > 0u64 {
+                out.push(line[keep..i].clone())
+                md_emit_tag(mut st, tag, mut out, mut centered)
+                changed = true
+                i = tag.end
+                keep = i
+                continue
+            }
+        }
+        if c == '&' {
+            let semi = line.find_from(";", i + 1u64) ?? n
+            if semi < n && semi - i <= 8u64 {
+                let ent = md_entity(line[i + 1u64..semi].clone())
+                if !ent.is_empty() {
+                    out.push(line[keep..i].clone())
+                    out.push(ent)
+                    i = semi + 1u64
+                    keep = i
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    if keep < n { out.push(line[keep..n].clone()) }
+    if changed { out.trim() } else { out }
+}
+
+/// Reference definitions (`[name]: url`), removed from the text and returned by lowercase name.
+priv fn md_take_refs(mut lines: Vec<str>, fenced: Vec<bool>) -> Map<str, str> {
+    let refs: Map<str, str> = Map.new()
+    for i in 0u64..lines.len() {
+        if fenced[i] { continue }
+        let t = lines[i].trim()
+        if !t.starts_with("[") || t.starts_with("[^") { continue }
+        let close = t.find_from("]:", 1u64) ?? t.len()
+        if close == t.len() || close == 1u64 { continue }
+        let rest = t[close + 2u64..].trim()
+        if rest.is_empty() { continue }
+        let url = rest.split(" ")[0].replace("<", "").replace(">", "")
+        if !url.contains("/") && !url.contains(".") && !url.starts_with("#") { continue }
+        refs.insert(cp.core.ascii_lower(t[1u64..close].clone()), url)
+        lines[i] = ""
+    }
+    refs
+}
+
+/// `[label][name]` and `![alt][name]` become inline links.
+priv fn md_inline_refs(line: str, refs: Map<str, str>) -> str {
+    let out = ""
+    let keep: u64 = 0u64
+    let from: u64 = 0u64
+    let n = line.len()
+    while from < n {
+        let at = line.find_from("][", from) ?? n
+        if at == n { break }
+        let close = line.find_from("]", at + 2u64) ?? n
+        if close == n { break }
+        let name = line[at + 2u64..close].clone()
+        if name.is_empty() {
+            let open = at
+            while open > 0u64 && line.byte(open - 1u64) != '[' { open -= 1u64 }
+            name = line[open..at].clone()
+        }
+        if refs.lookup(cp.core.ascii_lower(name)) is .Some(url) {
+            out.push(line[keep..at + 1u64].clone())
+            out.push("(<${url}>)")
+            keep = close + 1u64
+            from = close + 1u64
+        } else {
+            from = at + 1u64
+        }
+    }
+    if keep == 0u64 { return line.clone() }
+    out.push(line[keep..n].clone())
+    out
+}
+
+pub struct MdSource {
+    pub lines: Vec<str> = []
+    pub centered: Vec<bool> = []
+}
+
+pub fn md_prepare_lines(move raw: Vec<str>, start: u64) -> MdSource {
+    let lines = move raw
+    let n = lines.len()
+    let fenced: Vec<bool> = Vec.filled(n, false)
+    let centered: Vec<bool> = Vec.filled(n, false)
+    let st = MdHtmlState {}
+    let fence = ""
+    let i = start
+    while i < n {
+        let t = lines[i].trim()
+        if !fence.is_empty() {
+            fenced[i] = true
+            if t.starts_with(fence) { fence = "" }
+            i += 1u64
+            continue
+        }
+        if !st.comment && (t.starts_with("```") || t.starts_with("~~~") || t == "$$$$") {
+            fence = if t.starts_with("```") { "```" } else if t.starts_with("~~~") { "~~~" } else { "$$$$" }
+            fenced[i] = true
+            i += 1u64
+            continue
+        }
+        // A tag split over several lines is joined onto its first line.
+        let open = lines[i].find_from("<", 0u64) ?? lines[i].len()
+        while open < lines[i].len() {
+            if md_tag_at(lines[i], open) is .Some(tag) && tag.end == 0u64 {
+                let joined = lines[i].clone()
+                let k = i + 1u64
+                while k < n && k < i + 8u64 && !joined[open..].contains(">") {
+                    joined.push(" ")
+                    joined.push(lines[k].trim())
+                    lines[k] = ""
+                    k += 1u64
+                }
+                lines[i] = joined
+                break
+            }
+            open = lines[i].find_from("<", open + 1u64) ?? lines[i].len()
+        }
+        let was_centered = false
+        for b in st.blocks {
+            if b { was_centered = true }
+        }
+        let here = was_centered
+        let heading = st.heading
+        let text = md_html_line(mut st, lines[i], mut here)
+        if st.heading > 0u64 { heading = st.heading }
+        if heading > 0u64 && !text.trim().is_empty() && !text.starts_with("#") {
+            let marks = ""
+            for _h in 0u64..heading { marks.push("#") }
+            text = "${marks} ${text.trim()}"
+        }
+        lines[i] = text
+        centered[i] = here
+        i += 1u64
+    }
+    let refs = md_take_refs(mut lines, fenced)
+    if refs.len() > 0u64 {
+        for k in start..n {
+            if !fenced[k] {
+                lines[k] = md_inline_refs(lines[k], refs)
+            }
+        }
+    }
+    MdSource { lines, centered }
+}

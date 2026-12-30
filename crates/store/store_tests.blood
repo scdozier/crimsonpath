@@ -1,0 +1,372 @@
+namespace cp.store
+
+priv fn sample_workspace(name: str) -> cp.core.WorkspaceDef {
+    cp.core.WorkspaceDef {
+        name: name.clone(),
+        description: "desc",
+        color_hex: "#112233",
+        items: [cp.core.WorkspaceItem {
+            path: "/Users/sam/Documents",
+            label: "Documents",
+            is_dir: true,
+            category: .Folder,
+            item_count: 3u64,
+            modified_ns: 42i64,
+            location_label: "~",
+        }],
+        updated_ns: 7i64,
+    }
+}
+
+priv fn sample_bookmark(title: str) -> cp.core.BookmarkEntry {
+    cp.core.BookmarkEntry {
+        title: title.clone(),
+        url: "https://example.com/a",
+        domain: "example.com",
+        tags: ["x", "y"],
+        favorite: true,
+        added_ns: 99i64,
+    }
+}
+
+priv fn sample_layout(name: str) -> cp.core.SavedLayout {
+    cp.core.SavedLayout {
+        name: name.clone(),
+        summary: "sum",
+        arrangement: .FourPanes,
+        pane_paths: ["/a", "/b", "/c", "/d"],
+    }
+}
+
+test "settings default and roundtrip" {
+    provide { std.sys.MemFs } {
+        let s = CrimsonStore.open_memory()?
+        defer { CrimsonStore.close(move s) }
+        let d = s.load_settings()?
+        assert d == cp.core.AppSettings {}
+        assert d.dark_theme
+        assert d.editor_app == ""
+
+        let cfg = cp.core.AppSettings {
+            dark_theme: false,
+            show_hidden: true,
+            last_folder: "/Users/sam/Desktop",
+            downloads_dir: "/Users/sam/Downloads",
+            icon_scale: .Large,
+            favorites: ["/a", "/b"],
+            sidebar_width: 260.0,
+            text_scale: 1.25,
+        }
+        s.save_settings(cfg)?
+        assert s.load_settings()? == cfg
+        let cfg2 = cp.core.AppSettings { dark_theme: true, favorites: ["/z"] }
+        s.save_settings(cfg2)?
+        assert s.load_settings()? == cfg2
+
+        // Persist and reload custom Tidy Downloads rules
+        let cfg3 = cp.core.AppSettings {
+            dark_theme: false,
+            tidy_rules: [
+                cp.core.TidyTypeRule { category: .Code, kind: .CustomFolder, target: "/Users/sam/Developer" },
+                cp.core.TidyTypeRule { category: .Markdown, kind: .LeaveInDownloads, target: "" },
+                cp.core.TidyTypeRule { category: .Spreadsheet, kind: .CustomSubfolder, target: "Sheets" },
+            ],
+        }
+        s.save_settings(cfg3)?
+        assert s.load_settings()? == cfg3
+    }
+}
+
+test "legacy settings json without tidy_rules and with pinned_shelf_dirs loads cleanly" {
+    provide { std.sys.MemFs } {
+        let s = CrimsonStore.open_memory()?
+        defer { CrimsonStore.close(move s) }
+        let legacy_json = "{\"dark_theme\":false,\"show_hidden\":true,\"start_in_last_folder\":false,\"last_folder\":\"/Users/sam/Desktop\",\"downloads_dir\":\"/Users/sam/Downloads\",\"terminal_app\":\"Ghostty\",\"editor_app\":\"Zed\",\"icon_scale\":\"Large\",\"favorites\":[\"/Users/sam/Desktop\"],\"pinned_shelf_dirs\":[\"/a\",\"/b\"],\"sidebar_width\":240.0,\"text_scale\":1.15}"
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("settings"), bsqlite.OwnedVal.text(legacy_json)]
+        let _ = exec_sql_params(mut s.db, "seed legacy settings", "INSERT OR REPLACE INTO config(key, json) VALUES(?, ?)", p.view_of())?
+        let loaded = s.load_settings()?
+        assert !loaded.dark_theme
+        assert loaded.show_hidden
+        assert !loaded.start_in_last_folder
+        assert loaded.terminal_app == "Ghostty"
+        assert loaded.editor_app == "Zed"
+        assert loaded.icon_scale == .Large
+        assert loaded.tidy_rules.is_empty()
+        assert loaded.appearance_mode == .System
+        assert loaded.open_with_rules.is_empty()
+
+        // Legacy JSON with dark_theme: true and no appearance_mode must ALSO default to .System
+        let legacy_dark = "{\"dark_theme\":true,\"show_hidden\":false,\"terminal_app\":\"Terminal\"}"
+        let p2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("settings"), bsqlite.OwnedVal.text(legacy_dark)]
+        let _ = exec_sql_params(mut s.db, "seed legacy dark settings", "INSERT OR REPLACE INTO config(key, json) VALUES(?, ?)", p2.view_of())?
+        let loaded_dark = s.load_settings()?
+        assert loaded_dark.dark_theme
+        assert loaded_dark.appearance_mode == .System
+
+        // Roundtrip explicit AppearanceMode and OpenWithRule entries
+        let modern = cp.core.AppSettings {
+            appearance_mode: .Light,
+            dark_theme: false,
+            open_with_rules: [
+                cp.core.OpenWithRule { file_type: "plain_text", target: "builtin" },
+                cp.core.OpenWithRule { file_type: "code", target: "/Applications/Zed.app" },
+            ],
+            hidden_sidebar_items: ["airdrop"],
+            hidden_sidebar_tags: ["Gray"],
+            settings_win_frame: "220,180",
+        }
+        s.save_settings(modern)?
+        let reloaded = s.load_settings()?
+        assert reloaded == modern
+        assert reloaded.appearance_mode == .Light
+        assert reloaded.open_with_rules.len() == 2u64
+        assert reloaded.open_with_rules[0].file_type == "plain_text"
+        assert reloaded.open_with_rules[0].target == "builtin"
+    }
+}
+
+test "workspace upsert assigns ids, replaces, lists in id order, deletes" {
+    provide { std.sys.MemFs } {
+        let s = CrimsonStore.open_memory()?
+        defer { CrimsonStore.close(move s) }
+        assert s.list_workspaces()?.is_empty()
+
+        let a = s.upsert_workspace(sample_workspace("A"))?
+        let b = s.upsert_workspace(sample_workspace("B"))?
+        assert a.id == 1u64
+        assert b.id == 2u64
+        assert a.items.len() == 1u64
+
+        let renamed = cp.core.WorkspaceDef { id: 1u64, name: "A2", color_hex: "#ABCDEF" }
+        let r = s.upsert_workspace(renamed)?
+        assert r.id == 1u64
+
+        let explicit = s.upsert_workspace(cp.core.WorkspaceDef { id: 10u64, name: "Ten" })?
+        assert explicit.id == 10u64
+        let next = s.upsert_workspace(sample_workspace("C"))?
+        assert next.id == 11u64
+
+        let all = s.list_workspaces()?
+        assert all.len() == 4u64
+        assert all[0].id == 1u64 && all[0].name == "A2" && all[0].items.is_empty()
+        assert all[1] == b
+        assert all[2].id == 10u64
+        assert all[3].id == 11u64
+
+        s.delete_workspace(1u64)?
+        s.delete_workspace(999u64)?
+        let left = s.list_workspaces()?
+        assert left.len() == 3u64
+        assert left[0].id == 2u64
+    }
+}
+
+test "bookmark upsert assigns ids, replaces, deletes" {
+    provide { std.sys.MemFs } {
+        let s = CrimsonStore.open_memory()?
+        defer { CrimsonStore.close(move s) }
+        let a = s.upsert_bookmark(sample_bookmark("One"))?
+        let b = s.upsert_bookmark(sample_bookmark("Two"))?
+        assert a.id == 1u64 && b.id == 2u64
+        assert a.favorite && a.tags.len() == 2u64
+
+        let edited = cp.core.BookmarkEntry { id: 2u64, title: "Two!", favorite: false }
+        let e = s.upsert_bookmark(edited)?
+        assert e.id == 2u64
+
+        let all = s.list_bookmarks()?
+        assert all.len() == 2u64
+        assert all[0] == a
+        assert all[1].title == "Two!" && !all[1].favorite && all[1].collection == "General"
+
+        s.delete_bookmark(1u64)?
+        let left = s.list_bookmarks()?
+        assert left.len() == 1u64 && left[0].id == 2u64
+    }
+}
+
+test "layout upsert assigns ids, replaces, deletes" {
+    provide { std.sys.MemFs } {
+        let s = CrimsonStore.open_memory()?
+        defer { CrimsonStore.close(move s) }
+        let a = s.upsert_layout(sample_layout("L1"))?
+        let b = s.upsert_layout(sample_layout("L2"))?
+        assert a.id == 1u64 && b.id == 2u64
+
+        let r = s.upsert_layout(cp.core.SavedLayout { id: 1u64, name: "L1b", arrangement: .Stacked })?
+        assert r.id == 1u64
+        let all = s.list_layouts()?
+        assert all.len() == 2u64
+        assert all[0].name == "L1b" && all[0].arrangement == .Stacked && all[0].pane_paths.is_empty()
+        assert all[1] == b
+        assert all[1].pane_paths.len() == 4u64
+
+        s.delete_layout(2u64)?
+        let left = s.list_layouts()?
+        assert left.len() == 1u64 && left[0].id == 1u64
+    }
+}
+
+test "tags set, get, replace, clear, and isolation per path" {
+    provide { std.sys.MemFs } {
+        let s = CrimsonStore.open_memory()?
+        defer { CrimsonStore.close(move s) }
+        assert s.get_tags("/a.txt")?.is_empty()
+
+        s.set_tags("/a.txt", ["red", "work"])?
+        s.set_tags("/b.txt", ["blue"])?
+        let ta = s.get_tags("/a.txt")?
+        assert ta.len() == 2u64 && ta[0] == "red" && ta[1] == "work"
+        assert s.get_tags("/b.txt")?.len() == 1u64
+
+        s.set_tags("/a.txt", ["green"])?
+        let ta2 = s.get_tags("/a.txt")?
+        assert ta2.len() == 1u64 && ta2[0] == "green"
+
+        s.set_tags("/a.txt", [])?
+        assert s.get_tags("/a.txt")?.is_empty()
+        assert s.get_tags("/b.txt")?.len() == 1u64
+
+        s.set_tags("/weird 'quote\" path", ["q"])?
+        assert s.get_tags("/weird 'quote\" path")?[0] == "q"
+    }
+}
+
+test "seed defaults on empty store with a missing home" {
+    provide { std.sys.MemFs } {
+        let s = CrimsonStore.open_memory()?
+        defer { CrimsonStore.close(move s) }
+        s.seed_defaults_if_empty("/Users/sam", 1_700_000_000_000_000_000i64)?
+
+        assert s.list_workspaces()?.is_empty()
+
+        let bms = s.list_bookmarks()?
+        assert bms.len() >= 6u64 && bms.len() <= 8u64
+        let favs: u64 = 0u64
+        let cats: Set<str> = Set.new()
+        for b in bms {
+            assert b.id > 0u64
+            assert !b.title.is_empty() && b.url.starts_with("https://")
+            assert b.domain == cp.core.url_domain(b.url)
+            assert b.added_ns > 0i64
+            if b.favorite {
+                favs += 1u64
+            }
+            let _ = cats.insert(b.category.clone())
+        }
+        assert favs >= 2u64 && favs < bms.len()
+        assert cats.contains("Articles") && cats.contains("Videos")
+        assert cats.contains("Design") && cats.contains("Dev Docs")
+
+        let ls = s.list_layouts()?
+        assert ls.len() == 2u64
+        assert ls[0].name == "Month end" && ls[0].arrangement == .SideBySide
+        assert ls[0].pane_paths.len() == 2u64
+        assert ls[0].pane_paths[0] == "/Users/sam/Downloads" && ls[0].pane_paths[1] == "/Users/sam/Documents"
+        assert ls[1].name == "Dev Focus" && ls[1].arrangement == .OneBigTwoSmall
+        assert ls[1].pane_paths.len() == cp.core.LayoutKind.pane_count(.OneBigTwoSmall)
+
+        let cfg = s.load_settings()?
+        assert cfg.dark_theme
+        assert cfg.downloads_dir == "/Users/sam/Downloads"
+        assert cfg.favorites.len() == 3u64
+        assert cfg.favorites[0] == "/Users/sam/Desktop"
+        assert cfg.favorites[1] == "/Users/sam/Documents"
+        assert cfg.favorites[2] == "/Users/sam/Downloads"
+    }
+}
+
+test "seed is idempotent and never overwrites existing user data" {
+    provide { std.sys.MemFs } {
+        let s = CrimsonStore.open_memory()?
+        defer { CrimsonStore.close(move s) }
+        let mine = s.upsert_bookmark(sample_bookmark("Mine"))?
+        s.save_settings(cp.core.AppSettings { dark_theme: false, favorites: ["/only"] })?
+
+        s.seed_defaults_if_empty("/Users/sam", 5i64)?
+        let bms = s.list_bookmarks()?
+        assert bms.len() == 1u64 && bms[0] == mine
+        let cfg = s.load_settings()?
+        assert !cfg.dark_theme && cfg.favorites.len() == 1u64
+        assert s.list_workspaces()?.is_empty()
+        assert s.list_layouts()?.len() == 2u64
+
+        s.seed_defaults_if_empty("/Users/sam", 6i64)?
+        assert s.list_workspaces()?.is_empty()
+        assert s.list_layouts()?.len() == 2u64
+        assert s.list_bookmarks()?.len() == 1u64
+
+        s.delete_layout(1u64)?
+        s.seed_defaults_if_empty("/Users/sam", 7i64)?
+        assert s.list_layouts()?.len() == 1u64
+        s.delete_layout(2u64)?
+        s.seed_defaults_if_empty("/Users/sam", 8i64)?
+        let relaid = s.list_layouts()?
+        assert relaid.len() == 2u64 && relaid[0].id == 1u64
+    }
+}
+
+test "disk store creates parent dir and persists across close and reopen" {
+    provide { std.sys.MemFs } {
+        let path = "/data/crimsonpath/nested/crimsonpath.db"
+        {
+            let s = CrimsonStore.open(path)?
+            defer { CrimsonStore.close(move s) }
+            assert s.list_bookmarks()?.is_empty()
+            let _ = s.upsert_workspace(sample_workspace("Persist"))?
+            let _ = s.upsert_bookmark(sample_bookmark("Persist"))?
+            let _ = s.upsert_layout(sample_layout("Persist"))?
+            s.set_tags("/p", ["t"])?
+            s.save_settings(cp.core.AppSettings { last_folder: "/p", text_scale: 1.5 })?
+        }
+        assert std.sys.Fs.exists(path)?
+        {
+            let s = CrimsonStore.open(path)?
+            defer { CrimsonStore.close(move s) }
+            let ws = s.list_workspaces()?
+            assert ws.len() == 1u64 && ws[0].name == "Persist" && ws[0].id == 1u64
+            assert ws[0] == cp.core.WorkspaceDef {
+                id: 1u64,
+                name: "Persist",
+                description: "desc",
+                color_hex: "#112233",
+                items: sample_workspace("x").items,
+                updated_ns: 7i64,
+            }
+            assert s.list_bookmarks()?.len() == 1u64
+            assert s.list_layouts()?[0].name == "Persist"
+            assert s.get_tags("/p")?[0] == "t"
+            let cfg = s.load_settings()?
+            assert cfg.last_folder == "/p" && cfg.text_scale == 1.5
+            let next = s.upsert_bookmark(sample_bookmark("Second"))?
+            assert next.id == 2u64
+        }
+    }
+}
+
+test "open fails with StoreError when the database path is unusable" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/blocked")?
+        std.sys.write_text("/blocked/file", "not a dir")?
+        match try CrimsonStore.open("/blocked/file/sub/crimsonpath.db") {
+            .Ok(st) => {
+                CrimsonStore.close(move st)
+                assert false
+            }
+            .Err(e) => assert !e.message.is_empty()
+        }
+    }
+}
+
+test "all tags returns every tagged path" {
+    provide { std.sys.MemFs } {
+        let s = CrimsonStore.open_memory()?
+        defer { CrimsonStore.close(move s) }
+        s.set_tags("/a", ["Red"])?
+        s.set_tags("/b", ["Blue", "Gray"])?
+        s.set_tags("/a", [])?
+        let all = s.all_tags()?
+        assert all.len() == 1u64
+        assert all.contains_str("/b") && !all.contains_str("/a")
+    }
+}

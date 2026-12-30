@@ -1,0 +1,216 @@
+namespace crimsonpath
+
+test "appearance mode defaults to System, switches live, and CLI override never clobbers saved System" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_appearance")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let db = cp.core.join_path(root, "prof.db")
+
+        let s = open_app_state(db, root, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        assert s.settings.appearance_mode == .System
+        assert settings_effective_appearance_mode(s) == .System
+
+        // Simulate CLI --light override without clobbering saved .System
+        s.settings_win.cli_appearance_override = .Some(.Light)
+        s.theme = Theme.light()
+        assert settings_effective_appearance_mode(s) == .Light
+        assert s.settings.appearance_mode == .System
+        // Persisting another setting must NOT overwrite saved .System
+        update(mut s, .SettingsWin(.SetShowPathBar(false)), mut cmds)
+        let reloaded = open_app_state(db, root, 1_767_000_000_000_000_000i64, true)
+        assert reloaded.settings.appearance_mode == .System
+        assert !reloaded.settings.show_path_bar
+
+        // Explicit user change in Settings clears CLI override and persists
+        update(mut s, .SettingsWin(.SetAppearanceMode(.Dark)), mut cmds)
+        assert s.settings_win.cli_appearance_override.is_none()
+        assert s.settings.appearance_mode == .Dark
+        assert s.theme.dark
+
+        update(mut s, .SettingsWin(.SetAppearanceMode(.Light)), mut cmds)
+        assert s.settings.appearance_mode == .Light
+        assert !s.theme.dark
+
+        // System mode resolves against live system_is_dark_cache
+        s.settings_win.system_is_dark_cache = true
+        update(mut s, .SettingsWin(.SetAppearanceMode(.System)), mut cmds)
+        assert s.settings.appearance_mode == .System
+        assert s.theme.dark
+
+        let reloaded2 = open_app_state(db, root, 1_767_000_000_000_000_000i64, true)
+        assert reloaded2.settings.appearance_mode == .System
+    }
+}
+
+test "native Settings is non-modal so main window remains interactive underneath" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_settings_nonmodal")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let sub = cp.core.join_path(root, "SubDir")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text("${root}/cp2test-hello.txt", "hello world")?
+        let db = cp.core.join_path(root, "prof.db")
+
+        let s = open_app_state_with_root(db, root, 1_767_000_000_000_000_000i64, true, .Some(root.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Open Settings via Cmd-,
+        let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 44u32 }, mods: ui.Mods { cmd: true } }, draw_app, st_test_on)
+        assert s.settings_open
+        assert s.settings_win.needs_open
+        // Main window must NOT be treated as blocked by a modal overlay!
+        assert !any_modal_open(s)
+
+        // Main window continues to accept selection and navigation while Settings is open
+        update(mut s, .SelectEntry { pane: 0u64, path: "${root}/cp2test-hello.txt", multi: false, range: false }, mut cmds)
+        assert s.panes[0u64].selected_paths.len() == 1u64
+        assert s.panes[0u64].selected_paths[0u64] == "${root}/cp2test-hello.txt"
+        update(mut s, .OpenFolderInActivePane(sub.clone()), mut cmds)
+        assert active_pane_path(s) == sub
+        assert s.settings_open
+
+        // Closing Settings sets needs_close and clears settings_open
+        update(mut s, .CloseSettings, mut cmds)
+        assert !s.settings_open
+        assert s.settings_win.needs_close
+    }
+}
+
+test "per-file-type Open with rules honor Built-in Editor, custom .app path, custom extension, and reset cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_openwith")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let txt_file = "${root}/cp2test-note.txt"
+        let md_file = "${root}/cp2test-readme.md"
+        let py_file = "${root}/cp2test-script.py"
+        let csv_file = "${root}/cp2test-data.csv"
+        std.sys.write_text(txt_file, "plain text line 1\n")?
+        std.sys.write_text(md_file, "# Heading\n")?
+        std.sys.write_text(py_file, "print(1)\n")?
+        std.sys.write_text(csv_file, "a,b\n1,2\n")?
+        let db = cp.core.join_path(root, "prof.db")
+
+        let s = open_app_state_with_root(db, root, 1_767_000_000_000_000_000i64, true, .Some(root.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Defaults: Markdown -> builtin, Plain Text -> "" (System Default)
+        assert settings_resolve_open_with(s.settings, md_file) == "builtin"
+        assert settings_resolve_open_with(s.settings, txt_file) == ""
+        assert settings_resolve_open_with(s.settings, py_file) == ""
+
+        // Configure Plain Text (.txt) -> Built-in Editor
+        update(mut s, .SettingsWin(.SetOpenWithRule { file_type: "plain_text", target: "builtin" }), mut cmds)
+        assert settings_resolve_open_with(s.settings, txt_file) == "builtin"
+
+        // Activating cp2test-note.txt now opens it in CrimsonPath's built-in editor in Edit mode!
+        update(mut s, .ActivateEntry { pane: 0u64, path: txt_file.clone() }, mut cmds)
+        assert s.active_tab == .MarkdownDoc
+        assert s.md_open_path == .Some(txt_file.clone())
+        assert s.md_mode == .Edit
+        assert s.settings_win.qa_last_open_with_app == "builtin"
+
+        // Configure Code (.py) -> custom .app path and custom extension .csv -> builtin
+        update(mut s, .SettingsWin(.SetOpenWithRule { file_type: "code", target: "/Applications/Zed.app" }), mut cmds)
+        update(mut s, .SettingsWin(.SetOpenWithRule { file_type: ".csv", target: "/Applications/Numbers.app" }), mut cmds)
+        assert settings_resolve_open_with(s.settings, py_file) == "/Applications/Zed.app"
+        assert settings_resolve_open_with(s.settings, csv_file) == "/Applications/Numbers.app"
+
+        update(mut s, .SelectTab(.Folder), mut cmds)
+        update(mut s, .ActivateEntry { pane: 0u64, path: py_file.clone() }, mut cmds)
+        assert s.settings_win.qa_last_open_with_path == py_file
+        assert s.settings_win.qa_last_open_with_app == "/Applications/Zed.app"
+
+        // Persistence across reload
+        let reloaded = open_app_state(db, root, 1_767_000_000_000_000_000i64, true)
+        assert settings_resolve_open_with(reloaded.settings, txt_file) == "builtin"
+        assert settings_resolve_open_with(reloaded.settings, py_file) == "/Applications/Zed.app"
+        assert settings_resolve_open_with(reloaded.settings, csv_file) == "/Applications/Numbers.app"
+
+        // Remove custom extension and reset rules -> back to System Default for .txt
+        update(mut s, .SettingsWin(.RemoveOpenWithRule(".csv")), mut cmds)
+        assert settings_resolve_open_with(s.settings, csv_file) == "builtin" // falls back to plain_text
+        update(mut s, .SettingsWin(.ResetOpenWithRules), mut cmds)
+        assert settings_resolve_open_with(s.settings, txt_file) == ""
+        assert settings_resolve_open_with(s.settings, md_file) == "builtin"
+
+        update(mut s, .ActivateEntry { pane: 0u64, path: txt_file.clone() }, mut cmds)
+        assert s.settings_win.qa_last_open_with_app == "system"
+    }
+}
+
+test "sidebar and tag visibility toggles, editor Built-in/Other resolution, and native settings JSON" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_settings_json")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state(db, root, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Editor: "builtin" resolves to None (Built-in Editor) even when external editors are installed
+        s.devtools.installed_override = .Some(["Terminal", "VS Code", "Zed"])
+        s.devtools.apps_probed = false
+        devtools_ensure_apps_probed_fs(mut s)
+        update(mut s, .SetEditorApp("builtin"), mut cmds)
+        assert devtools_resolved_editor_app(s).is_none()
+        assert devtools_editor_label(s) == "Editor"
+
+        // Custom .app path via "Other..." resolves cleanly and strips path/.app for display labels
+        update(mut s, .SetEditorApp("/Applications/BBEdit.app"), mut cmds)
+        assert devtools_resolved_editor_app(s) == .Some("/Applications/BBEdit.app")
+        assert devtools_editor_label(s) == "BBEdit"
+        update(mut s, .SetEditorApp("/Applications/ChatGPT.app"), mut cmds)
+        assert devtools_resolved_editor_app(s) == .Some("/Applications/ChatGPT.app")
+        assert devtools_editor_label(s) == "ChatGPT"
+        update(mut s, .SetTerminalApp("/Applications/Ghostty.app/"), mut cmds)
+        assert devtools_terminal_label(s) == "Ghostty"
+        assert devtools_app_display_name("Sublime Text.app") == "Sublime Text"
+
+        // Sidebar item and tag visibility
+        update(mut s, .SettingsWin(.SetSidebarItemVisible { key: "airdrop", visible: false }), mut cmds)
+        update(mut s, .SettingsWin(.SetSidebarTagVisible { tag: "Gray", visible: false }), mut cmds)
+        assert !settings_sidebar_item_visible(s, "airdrop")
+        assert settings_sidebar_item_visible(s, "icloud")
+        assert !settings_sidebar_tag_visible(s, "Gray")
+        assert settings_sidebar_tag_visible(s, "Red")
+
+        // Render main window with customized sidebar & status bar hidden
+        update(mut s, .SettingsWin(.SetShowStatusBar(false)), mut cmds)
+        st_render_once(s, true)
+
+        update(mut s, .SettingsWin(.ShowAllSidebarTags), mut cmds)
+        assert settings_sidebar_tag_visible(s, "Gray")
+
+        // Native JSON payload encodes cleanly and parses back as valid JSON
+        let payload = settings_build_native_json(s)
+        let parsed = try std.json.Value.parse(payload)
+        assert parsed.is_ok()
+        assert payload.contains("\"open_with_rows\"")
+        assert payload.contains("\"tidy_rows\"")
+        assert payload.contains("\"tags\"")
+        assert payload.contains("\"installed_editors\"")
+
+        // Show filename extensions + Confirm before emptying Trash behavior
+        let note_ent = cp.core.FsEntry { name: "notes.txt", path: "${root}/notes.txt", category: .Document, ext: "txt" }
+        let dir_ent = cp.core.FsEntry { name: "Archive.v2", path: "${root}/Archive.v2", category: .Folder, ext: "v2" }
+        assert browser_entry_label(s, note_ent) == "notes.txt"
+        update(mut s, .SettingsWin(.SetShowExtensions(false)), mut cmds)
+        assert browser_entry_label(s, note_ent) == "notes"
+        assert browser_entry_label(s, dir_ent) == "Archive.v2"
+
+        update(mut s, .SettingsWin(.SetConfirmEmptyTrash(false)), mut cmds)
+        update(mut s, .Places(.RequestEmptyTrash), mut cmds)
+        assert s.places.pending_empty_trash_exec
+        assert !s.places.pending_empty_trash_confirm
+    }
+}

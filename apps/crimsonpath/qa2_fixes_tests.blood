@@ -1,0 +1,179 @@
+namespace crimsonpath
+
+priv fn qa2_test_on(mut s: AppState, move msg: AppMsg, move c: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    update(mut s, move msg, mut c)
+    c
+}
+
+priv fn qa2_step_key(
+    mut sess: ui.Session<AppMsg>,
+    mut s: AppState,
+    key: ui.KeyIn,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sh = ui.FakeShell {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut sh, ui.OutlineText {}, draw_app)
+    let _ = sess.scene.input_with(mut s, .Key { key, mods: ui.Mods {} }, draw_app, qa2_test_on)
+}
+
+test "qa2: stacked dialogs route Escape and Enter to the top overlay only" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_qa2_stack")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let db = cp.core.join_path(root, "qa2.db")
+        let work = cp.core.join_path(root, "work")
+        std.sys.Fs.make_dir_all(work)?
+
+        let s = open_app_state(db, work, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(work.clone()), mut cmds)
+        let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+
+        // 1. Settings + Smart Clean Confirm (ov_shell): Escape closes ONLY Clean Confirm; Enter does NOT close Settings.
+        s.settings_open = true
+        s.clean_confirm_open = true
+        qa2_step_key(mut sess, mut s, .Enter)
+        assert s.settings_open
+        assert s.clean_confirm_open
+        qa2_step_key(mut sess, mut s, .Escape)
+        assert !s.clean_confirm_open
+        assert s.settings_open
+
+        // 2. Settings + New Folder (ov_shell form modal): Escape closes ONLY New Folder; Enter confirms ONLY New Folder.
+        s.new_folder_open = true
+        s.new_folder_name = "cp2test-esc-folder"
+        qa2_step_key(mut sess, mut s, .Escape)
+        assert !s.new_folder_open
+        assert s.settings_open
+        assert !std.sys.Fs.exists(cp.core.join_path(work, "cp2test-esc-folder"))?
+
+        s.new_folder_open = true
+        s.new_folder_name = "cp2test-enter-folder"
+        qa2_step_key(mut sess, mut s, .Enter)
+        assert !s.new_folder_open
+        assert s.settings_open
+        assert std.sys.Fs.exists(cp.core.join_path(work, "cp2test-enter-folder"))?
+
+        // 3. Settings + Empty Trash Confirm: Escape and Enter cancel ONLY Empty Trash.
+        s.places.empty_trash_confirm_open = true
+        s.places.empty_trash_item_count = 2u64
+        qa2_step_key(mut sess, mut s, .Enter)
+        assert !s.places.empty_trash_confirm_open
+        assert s.settings_open
+        s.places.empty_trash_confirm_open = true
+        qa2_step_key(mut sess, mut s, .Escape)
+        assert !s.places.empty_trash_confirm_open
+        assert s.settings_open
+
+        // 4. Settings + Tab Rename modal: Escape closes ONLY Tab Rename; Enter confirms ONLY Tab Rename.
+        let tid = active_tab_uid(s)
+        update(mut s, .TabExt(.OpenRenameTab(tid)), mut cmds)
+        update(mut s, .TabExt(.SetRenameTabInput("cp2test-renamed")), mut cmds)
+        qa2_step_key(mut sess, mut s, .Escape)
+        assert !s.tab_ext.rename_open
+        assert s.settings_open
+
+        update(mut s, .TabExt(.OpenRenameTab(tid)), mut cmds)
+        update(mut s, .TabExt(.SetRenameTabInput("cp2test-confirmed")), mut cmds)
+        qa2_step_key(mut sess, mut s, .Enter)
+        assert !s.tab_ext.rename_open
+        assert s.settings_open
+        assert s.win_mgr.windows[0u64].tabs[0u64].custom_title == "cp2test-confirmed"
+
+        // 5. Peek + About Mac (ov_shell): Space does NOT close Peek underneath; Escape closes ONLY About Mac.
+        s.settings_open = false
+        s.peek_open = true
+        s.about_mac_open = true
+        qa2_step_key(mut sess, mut s, .Space)
+        assert s.peek_open
+        assert s.about_mac_open
+        qa2_step_key(mut sess, mut s, .Escape)
+        assert !s.about_mac_open
+        assert s.peek_open
+        s.peek_open = false
+    }
+}
+
+test "qa2: Show All Tabs, Tab Context Menu, and Search filter menu dismiss cleanly on Escape/Enter" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_qa2_menus")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let db = cp.core.join_path(root, "qa2m.db")
+        let work = cp.core.join_path(root, "work")
+        std.sys.Fs.make_dir_all(work)?
+        let sample = cp.core.join_path(work, "cp2test-hit.txt")
+        std.sys.write_text(sample, "hello")?
+
+        let s = open_app_state(db, work, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(work.clone()), mut cmds)
+        let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+
+        // Show All Tabs dismisses on Escape
+        update(mut s, .Tab(.ToggleShowAllTabs), mut cmds)
+        assert s.win_mgr.windows[0u64].show_all_tabs
+        qa2_step_key(mut sess, mut s, .Escape)
+        assert !s.win_mgr.windows[0u64].show_all_tabs
+
+        // Tab Context Menu stacked over Settings: Escape closes ONLY Tab Context Menu
+        s.settings_open = true
+        let tid = active_tab_uid(s)
+        update(mut s, .Tab(.OpenTabContextMenu { tab_id: tid, x: 240.0, y: 80.0 }), mut cmds)
+        assert s.win_mgr.windows[0u64].tab_ctx_open
+        qa2_step_key(mut sess, mut s, .Escape)
+        assert !s.win_mgr.windows[0u64].tab_ctx_open
+        assert s.settings_open
+        s.settings_open = false
+
+        // Search with filter menu open: Enter closes ONLY the filter menu, leaving Search open
+        update(mut s, .OpenGlobalSearch, mut cmds)
+        s.search_hits = [cp.core.SearchHit {
+            kind: .Document,
+            title: "cp2test-hit.txt",
+            path_or_url: sample,
+        }]
+        s.search_cursor = 0u64
+        s.search.open_menu = 1u8
+        qa2_step_key(mut sess, mut s, .Enter)
+        assert s.search_open
+        assert s.search.open_menu == 0u8
+    }
+}
+
+test "qa2: CopyPkgUninstall matches size-descending Installed view order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_qa2_pkg")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let db = cp.core.join_path(root, "qa2p.db")
+        let work = cp.core.join_path(root, "work")
+        std.sys.Fs.make_dir_all(work)?
+
+        let s = open_app_state(db, work, 1_767_000_000_000_000_000i64, true)
+        s.pkg_list = [
+            cp.core.InstalledPkg {
+                name: "cp2test-small",
+                tool: .Homebrew,
+                size_bytes: 1_000u64,
+                uninstall_cmd: "brew uninstall cp2test-small",
+            },
+            cp.core.InstalledPkg {
+                name: "cp2test-large",
+                tool: .Npm,
+                size_bytes: 9_000_000u64,
+                uninstall_cmd: "npm uninstall -g cp2test-large",
+            },
+        ]
+        s.pkg_scanned = true
+        let cmds = ui.Cmds.new<AppMsg>()
+        // Row 0 in Installed view is cp2test-large (sorted by size_bytes desc)
+        update(mut s, .CopyPkgUninstall(0u64), mut cmds)
+        assert s.pending_clipboard_write == .Some("npm uninstall -g cp2test-large")
+        update(mut s, .CopyPkgUninstall(1u64), mut cmds)
+        assert s.pending_clipboard_write == .Some("brew uninstall cp2test-small")
+    }
+}

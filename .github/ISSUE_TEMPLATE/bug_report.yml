@@ -1,0 +1,94 @@
+name: Bug report
+description: Report a bug, crash, visual defect, or unexpected behavior in CrimsonPath.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please search existing issues first and remove any secrets, tokens, or personal data from logs and screenshots.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest sequence of actions that reliably triggers the issue.
+      placeholder: |
+        1. Open a folder containing ...
+        2. Click or press ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of CrimsonPath is affected?
+      options:
+        - File views (List / Icon / Column / Gallery)
+        - Liquid Glass toolbar / window chrome / Light & Dark mode
+        - Tabs / windows / workspaces / dual-pane layouts
+        - Spotlight Search / Tag pages / Custom Finder Tags
+        - Local Network (Bonjour / NetFS / Connect to Server)
+        - Built-in Split Markdown & Code Editor / Safe Saves
+        - Quick Look / Previews / Thumbnails / Drag & Drop
+        - Free Up Space / Docker cleanup / Tidy Downloads
+        - AI Agents dashboard
+        - Settings window
+        - Packaging / DMG / launch / signing
+        - Performance / memory
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac hardware
+      placeholder: e.g. macOS 15.4 / macOS 26.0 on Apple M3 Pro (arm64)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: CrimsonPath version or commit SHA
+      description: Release version (e.g. 1.0.0) or `git rev-parse --short HEAD` if built from source.
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install or run CrimsonPath?
+      options:
+        - macOS DMG (signed)
+        - macOS DMG (unsigned preview)
+        - Built from source (mac/setup.sh or ./bin/app)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Screenshots or logs
+      description: Attach screenshots or sanitized output if helpful.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and did not find a duplicate.
+          required: true

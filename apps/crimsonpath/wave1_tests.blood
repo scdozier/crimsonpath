@@ -1,0 +1,378 @@
+namespace crimsonpath
+
+priv fn w1_step(mut s: AppState, mut sess: ui.Session<AppMsg>) {
+    let sh = ui.FakeShell {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut sh, ui.OutlineText {}, draw_app)
+}
+
+priv fn w1_dispatch_input(mut s: AppState, mut sess: ui.Session<AppMsg>, ev: ui.Input) {
+    sess.scene.input_with(
+        mut s,
+        ev,
+        draw_app,
+        { mut st, move msg, move cmds =>
+            match move msg {
+                .ScrollPane { pane, dy } => browser_scroll_pane_by(mut st, pane, dy)
+                _ => ()
+            }
+            cmds
+        },
+    )
+}
+
+priv fn w1_browser_items_id(s: AppState, pane_idx: u64) -> ui.Id {
+    let browser_id = ui.Id.root()
+        .child("cp_root")
+        .child("shell_row")
+        .child("content_col")
+        .child("body_row")
+        .child("main_panel_${active_tab_uid(s)}")
+        .child("browser")
+    pane_container_id(browser_id, s.layout_kind, pane_idx).child("items")
+}
+
+test "wave1 #11: real ui.Input.Wheel over file rows, cards, folder tiles, and headers scrolls pane across all views" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-wheel-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let dir = cp.core.join_path(root, "cp2test-many")
+        std.sys.Fs.make_dir_all(dir)?
+        for d in 0u64..8u64 {
+            std.sys.Fs.make_dir_all("${dir}/cp2test-dir-${d}")?
+        }
+        for i in 0u64..70u64 {
+            std.sys.write_text("${dir}/cp2test-file-${i}.txt", "hello ${i}\n")?
+        }
+
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state_with_root(db, root, 1_767_000_000_000_000_000i64, true, .Some(dir.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+        let sess = ui.Session.open<AppMsg>(8192u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+
+        // 1. List view: real wheel over a file row AND over a folder disclosure button scrolls pane
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+        assert s.panes[0].scroll_y == 0.0
+        w1_step(mut s, mut sess)
+
+        let items_id = w1_browser_items_id(s, 0u64)
+        let file_path = "${dir}/cp2test-file-10.txt"
+        let folder_path = "${dir}/cp2test-dir-0"
+        let .Some(file_rect) = sess.scene.rect_of(items_id.child(file_path)) else {
+            assert false
+            return
+        }
+        assert file_rect.w > 40.0 && file_rect.h > 10.0
+        w1_dispatch_input(mut s, mut sess, ui.Input.Wheel {
+            x: file_rect.x + file_rect.w * 0.5,
+            y: file_rect.y + file_rect.h * 0.5,
+            dy: 120.0,
+            precise: true,
+        })
+        assert s.panes[0].scroll_y > 0.0
+        let after_down = s.panes[0].scroll_y
+
+        // Wheel over the folder row's disclosure target scrolls too
+        w1_step(mut s, mut sess)
+        if sess.scene.rect_of(items_id.child(folder_path)) is .Some(dir_rect) {
+            w1_dispatch_input(mut s, mut sess, ui.Input.Wheel {
+                x: dir_rect.x + 14.0,
+                y: dir_rect.y + dir_rect.h * 0.5,
+                dy: 60.0,
+                precise: true,
+            })
+            assert s.panes[0].scroll_y > after_down
+        }
+
+        // Scroll back up over a visible row
+        let cur_y = s.panes[0].scroll_y
+        w1_dispatch_input(mut s, mut sess, ui.Input.Wheel {
+            x: file_rect.x + file_rect.w * 0.5,
+            y: file_rect.y + file_rect.h * 0.5,
+            dy: -80.0,
+            precise: true,
+        })
+        assert s.panes[0].scroll_y < cur_y
+
+        // 2. Grid view: real wheel over a folder tile AND a file card scrolls pane
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .Grid }, mut cmds)
+        s.panes[0].scroll_y = 0.0
+        w1_step(mut s, mut sess)
+        let grid_items = w1_browser_items_id(s, 0u64)
+        // Row 0 is Folders heading, row 1 is FolderGridRow ("fg_wrap_1" -> "fg_row_1" -> "fcard_0")
+        let .Some(fcard_rect) = sess.scene.rect_of(grid_items.child("fg_wrap_1").child("fg_row_1").child("fcard_0")) else {
+            assert false
+            return
+        }
+        assert fcard_rect.w > 40.0 && fcard_rect.h > 20.0
+        w1_dispatch_input(mut s, mut sess, ui.Input.Wheel {
+            x: fcard_rect.x + fcard_rect.w * 0.5,
+            y: fcard_rect.y + fcard_rect.h * 0.5,
+            dy: 140.0,
+            precise: true,
+        })
+        assert s.panes[0].scroll_y > 0.0
+
+        // Find a visible file card in Grid view and wheel over it
+        w1_step(mut s, mut sess)
+        let card_rect_opt: Option<ui.Rect> = .None
+        for ri in 0u64..10u64 {
+            for ei in 0u64..s.panes[0].entries.len() {
+                if sess.scene.rect_of(grid_items.child("cg_wrap_${ri}").child("cg_row_${ri}").child("card_${ei}")) is .Some(cr) {
+                    if cr.w > 20.0 && cr.h > 20.0 && cr.y >= 100.0 && cr.y < s.win_h - 40.0 {
+                        card_rect_opt = .Some(cr)
+                        break
+                    }
+                }
+            }
+            if card_rect_opt.is_some() { break }
+        }
+        let .Some(card_rect) = card_rect_opt else {
+            assert false
+            return
+        }
+        let before_card = s.panes[0].scroll_y
+        w1_dispatch_input(mut s, mut sess, ui.Input.Wheel {
+            x: card_rect.x + card_rect.w * 0.5,
+            y: card_rect.y + card_rect.h * 0.5,
+            dy: 120.0,
+            precise: true,
+        })
+        assert s.panes[0].scroll_y > before_card
+
+        // 3. GroupByKind view: real wheel over inline ListHeader and section header scrolls pane
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .GroupByKind }, mut cmds)
+        s.panes[0].scroll_y = 0.0
+        w1_step(mut s, mut sess)
+        let kind_items = w1_browser_items_id(s, 0u64)
+        let .Some(hdr_rect) = sess.scene.rect_of(kind_items.child("kind_hdr_wrap").child("headers")) else {
+            assert false
+            return
+        }
+        assert hdr_rect.w > 40.0 && hdr_rect.h > 10.0
+        w1_dispatch_input(mut s, mut sess, ui.Input.Wheel {
+            x: hdr_rect.x + hdr_rect.w * 0.5,
+            y: hdr_rect.y + hdr_rect.h * 0.5,
+            dy: 120.0,
+            precise: true,
+        })
+        assert s.panes[0].scroll_y > 0.0
+
+        // 4. GroupByDate view: real wheel over a file row scrolls pane
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .GroupByDate }, mut cmds)
+        s.panes[0].scroll_y = 0.0
+        w1_step(mut s, mut sess)
+        let date_items = w1_browser_items_id(s, 0u64)
+        let .Some(date_row_rect) = sess.scene.rect_of(date_items.child(file_path)) else {
+            assert false
+            return
+        }
+        w1_dispatch_input(mut s, mut sess, ui.Input.Wheel {
+            x: date_row_rect.x + date_row_rect.w * 0.5,
+            y: date_row_rect.y + date_row_rect.h * 0.5,
+            dy: 120.0,
+            precise: true,
+        })
+        assert s.panes[0].scroll_y > 0.0
+    }
+}
+
+test "wave1 #3: Quick Look folder count tracks total >60 and preview stays clipped inside panel without overlapping Info" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-ql-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let big = cp.core.join_path(root, "cp2test-big-folder")
+        let small = cp.core.join_path(root, "cp2test-small-folder")
+        std.sys.Fs.make_dir_all(big)?
+        std.sys.Fs.make_dir_all(small)?
+        for i in 0u64..75u64 {
+            std.sys.write_text("${big}/cp2test-item-${i}.txt", "x")?
+        }
+        for i in 0u64..12u64 {
+            std.sys.write_text("${small}/cp2test-small-${i}.txt", "x")?
+        }
+
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state_with_root(db, root, 1_767_000_000_000_000_000i64, true, .Some(root.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+        let sess = ui.Session.open<AppMsg>(8192u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+
+        // Folder with >60 items: capped at 60 shown, total tracked as 75
+        update(mut s, .OpenPeek(big.clone()), mut cmds)
+        assert s.peek_open
+        assert s.peek_archive_entries.len() == 60u64
+        assert s.preview.peek_folder_total == 75u64
+
+        // Layout with Info closed: preview stays inside panel bounds
+        s.peek_info_expanded = false
+        w1_step(mut s, mut sess)
+        let panel_id = ui.Id.root().child("cp_root").child("peek_modal").child("placement").child("panel")
+        let body_id = panel_id.child("peek_body")
+        let .Some(panel_r) = sess.scene.rect_of(panel_id) else { assert false; return }
+        let .Some(prev_r) = sess.scene.rect_of(body_id.child("preview")) else { assert false; return }
+        assert prev_r.y + prev_r.h <= panel_r.y + panel_r.h + 0.5
+        assert prev_r.x + prev_r.w <= panel_r.x + panel_r.w + 0.5
+
+        // Layout with Info open: preview does not overflow panel OR overlap Info column
+        update(mut s, .PeekToggleInfo, mut cmds)
+        assert s.peek_info_expanded
+        w1_step(mut s, mut sess)
+        let .Some(panel_r2) = sess.scene.rect_of(panel_id) else { assert false; return }
+        let .Some(prev_r2) = sess.scene.rect_of(body_id.child("preview")) else { assert false; return }
+        let .Some(meta_r2) = sess.scene.rect_of(body_id.child("metadata_col")) else { assert false; return }
+        assert prev_r2.y + prev_r2.h <= panel_r2.y + panel_r2.h + 0.5
+        assert meta_r2.y + meta_r2.h <= panel_r2.y + panel_r2.h + 0.5
+        assert prev_r2.x + prev_r2.w <= meta_r2.x + 0.5
+
+        // Wheel inside Quick Look preview scrolls cleanly
+        w1_dispatch_input(mut s, mut sess, ui.Input.Wheel {
+            x: prev_r2.x + prev_r2.w * 0.5,
+            y: prev_r2.y + prev_r2.h * 0.5,
+            dy: 120.0,
+            precise: true,
+        })
+
+        // Folder with <=60 items tracks exact count
+        update(mut s, .OpenPeek(small.clone()), mut cmds)
+        assert s.peek_archive_entries.len() == 12u64
+        assert s.preview.peek_folder_total == 12u64
+    }
+}
+
+test "wave1 #6: toolbar Back leaves MarkdownDoc cleanly without popping folder history and header has no duplicate Back button" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-mdback-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let dir_a = cp.core.join_path(root, "cp2test-a")
+        let dir_b = cp.core.join_path(root, "cp2test-b")
+        std.sys.Fs.make_dir_all(dir_a)?
+        std.sys.Fs.make_dir_all(dir_b)?
+        let md = cp.core.join_path(dir_b, "cp2test-doc.md")
+        std.sys.write_text(md, "# Title\n\nBody text.\n")?
+
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state_with_root(db, root, 1_767_000_000_000_000_000i64, true, .Some(dir_a.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Case 1: Empty history_back -> open MarkdownDoc -> NavigateBack returns to .Folder
+        update(mut s, .OpenMarkdownFile(md.clone()), mut cmds)
+        assert s.active_tab == .MarkdownDoc
+        assert s.panes[0].history_back.is_empty()
+
+        // Render Markdown workspace and verify redundant header Back button is absent
+        let sess = ui.Session.open<AppMsg>(8192u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        w1_step(mut s, mut sess)
+        let md_id = ui.Id.root()
+            .child("cp_root")
+            .child("shell_row")
+            .child("content_col")
+            .child("body_row")
+            .child("main_panel_${active_tab_uid(s)}")
+            .child("markdown_workspace")
+            .child("md_header")
+            .child("identity")
+        assert sess.scene.rect_of(md_id.child("back")).is_none()
+
+        update(mut s, .NavigateBack, mut cmds)
+        assert s.active_tab == .Folder
+        assert active_pane_path(s) == dir_a
+
+        // Case 2: Non-empty history_back -> NavigateBack leaves MarkdownDoc WITHOUT popping folder history
+        update(mut s, .OpenLocation(dir_b.clone()), mut cmds)
+        assert active_pane_path(s) == dir_b
+        assert s.panes[0].history_back.len() == 1u64
+        update(mut s, .OpenMarkdownFile(md.clone()), mut cmds)
+        assert s.active_tab == .MarkdownDoc
+
+        update(mut s, .NavigateBack, mut cmds)
+        assert s.active_tab == .Folder
+        assert active_pane_path(s) == dir_b
+        assert s.panes[0].history_back.len() == 1u64
+
+        // Next NavigateBack pops folder history to dir_a
+        update(mut s, .NavigateBack, mut cmds)
+        assert active_pane_path(s) == dir_a
+        assert s.panes[0].history_back.is_empty()
+    }
+}
+
+test "wave1 #5: folder disclosure arrow has transparent hover fill in light and dark modes while staying clickable" {
+    let light = Theme.light()
+    let dark = Theme.dark()
+    assert appearance_disclosure_hover_bg(light, false, true).a == 0.0
+    assert appearance_disclosure_hover_bg(light, true, true).a == 0.0
+    assert appearance_disclosure_hover_bg(light, false, false).a == 0.0
+    assert appearance_disclosure_hover_bg(dark, false, true).a == 0.0
+    assert appearance_disclosure_hover_bg(dark, true, true).a == 0.0
+    assert appearance_disclosure_hover_bg(dark, false, false).a == 0.0
+}
+
+test "wave1 #10: empty editor_app picks first installed editor or built-in fallback, never defaults to Cursor, and hides uninstalled apps" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-editor-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let proj = cp.core.join_path(root, "cp2test-proj")
+        std.sys.Fs.make_dir_all(proj)?
+
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state_with_root(db, root, 1_767_000_000_000_000_000i64, true, .Some(proj.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Default setting is empty, never hardcoded to Cursor
+        assert s.settings.editor_app == ""
+
+        // 1. When Zed and Xcode are installed (Cursor NOT installed): picks Zed (first in known_editors order)
+        s.devtools.installed_override = .Some(["Terminal", "Zed", "Xcode"])
+        s.devtools.apps_probed = false
+        devtools_ensure_apps_probed_fs(mut s)
+        assert devtools_resolved_editor_app(s) == .Some("Zed")
+        assert devtools_editor_label(s) == "Zed"
+
+        update(mut s, .Devtools(.OpenInEditor(.None)), mut cmds)
+        assert s.devtools.qa_launches.len() == 1u64
+        assert s.devtools.qa_launches[0].app == "Zed"
+        assert s.devtools.qa_launches[0].app != "Cursor"
+
+        // Path-bar dropdown hides uninstalled apps (Cursor, VS Code, Warp) and lists only installed ones
+        update(mut s, .OpenPathBarEdit, mut cmds)
+        let saw_zed = false
+        let saw_xcode = false
+        let saw_term = false
+        for it in s.devtools.path_bar_items {
+            if it is .Command { app_name, installed, .. } {
+                assert installed
+                assert app_name != "Cursor"
+                assert app_name != "VS Code"
+                assert app_name != "Warp"
+                if app_name == "Zed" { saw_zed = true }
+                if app_name == "Xcode" { saw_xcode = true }
+                if app_name == "Terminal" { saw_term = true }
+            }
+        }
+        assert saw_zed && saw_xcode && saw_term
+
+        // Explicitly typing an uninstalled app command still handles safely with a toast
+        update(mut s, .SetPathBarInput("cursor ."), mut cmds)
+        update(mut s, .SubmitPathBar, mut cmds)
+        assert s.status_toast.contains("not installed")
+        assert s.devtools.qa_launches.len() == 1u64
+
+        // 2. When NO external editors are installed: falls back cleanly to built-in Editor
+        s.devtools.installed_override = .Some(["Terminal"])
+        s.devtools.apps_probed = false
+        devtools_ensure_apps_probed_fs(mut s)
+        assert devtools_resolved_editor_app(s).is_none()
+        assert devtools_editor_label(s) == "Editor"
+        assert s.active_tab == .Folder
+        update(mut s, .Devtools(.OpenInEditor(.None)), mut cmds)
+        assert s.active_tab == .MarkdownDoc
+        assert s.devtools.qa_launches.len() == 1u64
+    }
+}

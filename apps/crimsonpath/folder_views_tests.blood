@@ -1,0 +1,324 @@
+namespace crimsonpath
+
+priv fn views_test_render_audit(s: AppState) {
+    let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    assert shell.quads > 0u64
+    assert shell.runs > 0u64
+    assert run_layout_audit(s).is_empty()
+}
+
+priv fn views_test_poll_until(
+    expected_gen: u64,
+    want_count: u64,
+) -> Map<str, FolderStats> needs { std.sys.Clock, CpViews } {
+    let got: Map<str, FolderStats> = Map.new()
+    let pbuf = std.Vec.zeroed_u8(4096u64)
+    for _ in 0u64..400u64 {
+        let _ = CpViews.poll_wake()
+        loop {
+            let rgen: u64 = 0u64
+            let rbytes: u64 = 0u64
+            let ritems: u64 = 0u64
+            let rkind: u32 = 0u32
+            let rvalid: u32 = 0u32
+            let plen = CpViews.poll_result(
+                mut rgen,
+                mut rbytes,
+                mut ritems,
+                mut rkind,
+                mut rvalid,
+                mut pbuf.view_of_mut(),
+            )
+            if plen <= 0 {
+                break
+            }
+            if rgen != expected_gen {
+                continue
+            }
+            let p = std.text.from_utf8_lossy(pbuf.view_of()[..plen.to_u64()])
+            got.insert(p, FolderStats {
+                bytes: rbytes,
+                item_count: ritems,
+                kind: FolderContentKind.from_u32(rkind),
+                valid: rvalid != 0u32,
+                show_hidden: false,
+            })
+        }
+        if got.len() >= want_count {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    got
+}
+
+test "folder stats worker classifies all 9 content kinds, sums nested sizes, and never follows symlinks" {
+    provide { std.sys.Host, CpViews } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_views_worker")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+
+        let d_img = cp.core.join_path(root, "photos")
+        let d_doc = cp.core.join_path(root, "docs")
+        let d_code = cp.core.join_path(root, "src")
+        let d_vid = cp.core.join_path(root, "clips")
+        let d_aud = cp.core.join_path(root, "music")
+        let d_arc = cp.core.join_path(root, "zips")
+        let d_app = cp.core.join_path(root, "apps_dir")
+        let d_mix = cp.core.join_path(root, "mixed")
+        let d_emp = cp.core.join_path(root, "empty")
+        let d_sym = cp.core.join_path(root, "with_symlink")
+        let d_outside = cp.core.join_path(root, "outside_target")
+
+        for d in [d_img.clone(), d_doc.clone(), d_code.clone(), d_vid.clone(), d_aud.clone(), d_arc.clone(), d_app.clone(), d_mix.clone(), d_emp.clone(), d_sym.clone(), d_outside.clone()] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+
+        // Images (3 pngs = 30 bytes)
+        std.sys.write_text("${d_img}/a.png", "0123456789")?
+        std.sys.write_text("${d_img}/b.jpg", "0123456789")?
+        std.sys.write_text("${d_img}/c.webp", "0123456789")?
+
+        // Documents (2 pdf + 1 md = 15 bytes)
+        std.sys.write_text("${d_doc}/a.pdf", "12345")?
+        std.sys.write_text("${d_doc}/b.docx", "12345")?
+        std.sys.write_text("${d_doc}/notes.md", "12345")?
+
+        // Code (3 source files in nested subdir = 18 bytes)
+        std.sys.Fs.make_dir_all("${d_code}/sub")?
+        std.sys.write_text("${d_code}/main.blood", "123456")?
+        std.sys.write_text("${d_code}/sub/util.rs", "123456")?
+        std.sys.write_text("${d_code}/sub/app.py", "123456")?
+
+        // Video
+        std.sys.write_text("${d_vid}/a.mp4", "1234")?
+        std.sys.write_text("${d_vid}/b.mov", "1234")?
+
+        // Audio
+        std.sys.write_text("${d_aud}/a.mp3", "1234")?
+        std.sys.write_text("${d_aud}/b.flac", "1234")?
+
+        // Archives
+        std.sys.write_text("${d_arc}/a.zip", "1234")?
+        std.sys.write_text("${d_arc}/b.tar.gz", "1234")?
+
+        // Apps: .app bundles whose internal .png resources must NOT override Apps classification
+        std.sys.Fs.make_dir_all("${d_app}/Alpha.app/Contents/Resources")?
+        std.sys.Fs.make_dir_all("${d_app}/Beta.app/Contents/Resources")?
+        std.sys.write_text("${d_app}/Alpha.app/Contents/Resources/i1.png", "1234567890")?
+        std.sys.write_text("${d_app}/Alpha.app/Contents/Resources/i2.png", "1234567890")?
+        std.sys.write_text("${d_app}/Beta.app/Contents/Resources/i3.png", "1234567890")?
+
+        // Mixed (1 image + 1 doc + 1 audio -> no strict majority)
+        std.sys.write_text("${d_mix}/a.png", "123")?
+        std.sys.write_text("${d_mix}/b.pdf", "123")?
+        std.sys.write_text("${d_mix}/c.mp3", "123")?
+
+        // Symlink test: 10-byte local file + symlink to 50-byte outside dir + self-cycle symlink
+        std.sys.write_text("${d_outside}/big.bin", "01234567890123456789012345678901234567890123456789")?
+        std.sys.write_text("${d_sym}/local.txt", "0123456789")?
+        std.sys.Fs.symlink(d_outside, "${d_sym}/ext_link")?
+        std.sys.Fs.symlink(d_sym, "${d_sym}/self_loop")?
+        let link_root = cp.core.join_path(root, "link_root")
+        std.sys.Fs.symlink(d_outside, link_root)?
+
+        let _ = CpViews.init()
+        let _ = CpViews.invalidate([])
+        let gen: u64 = 777u64
+        let _ = CpViews.set_gen(gen)
+
+        let batch: Vec<str> = [d_img.clone(), d_doc.clone(), d_code.clone(), d_vid.clone(), d_aud.clone(), d_arc.clone(), d_app.clone(), d_mix.clone(), d_emp.clone(), d_sym.clone(), link_root.clone()]
+        let pb = std.bytes.of_str(std.text.join(batch, "\n"))
+        let hb = std.bytes.of_str("/nonexistent_home_for_test")
+        let q = CpViews.queue_batch(gen, pb.view_of(), hb.view_of(), 0)
+        assert q == 11
+
+        let res = views_test_poll_until(gen, 11u64)
+        assert res.len() == 11u64
+
+        let s_img = res.lookup(d_img) ?? FolderStats {}
+        assert s_img.valid && s_img.kind == .Images && s_img.bytes == 30u64 && s_img.item_count == 3u64
+
+        let s_doc = res.lookup(d_doc) ?? FolderStats {}
+        assert s_doc.valid && s_doc.kind == .Documents && s_doc.bytes == 15u64 && s_doc.item_count == 3u64
+
+        let s_code = res.lookup(d_code) ?? FolderStats {}
+        assert s_code.valid && s_code.kind == .Code && s_code.bytes == 18u64 && s_code.item_count == 2u64
+
+        let s_vid = res.lookup(d_vid) ?? FolderStats {}
+        assert s_vid.valid && s_vid.kind == .Video && s_vid.bytes == 8u64 && s_vid.item_count == 2u64
+
+        let s_aud = res.lookup(d_aud) ?? FolderStats {}
+        assert s_aud.valid && s_aud.kind == .Audio && s_aud.bytes == 8u64 && s_aud.item_count == 2u64
+
+        let s_arc = res.lookup(d_arc) ?? FolderStats {}
+        assert s_arc.valid && s_arc.kind == .Archives && s_arc.bytes == 8u64 && s_arc.item_count == 2u64
+
+        let s_app = res.lookup(d_app) ?? FolderStats {}
+        assert s_app.valid && s_app.kind == .Apps && s_app.bytes == 30u64 && s_app.item_count == 2u64
+
+        let s_mix = res.lookup(d_mix) ?? FolderStats {}
+        assert s_mix.valid && s_mix.kind == .Mixed && s_mix.bytes == 9u64 && s_mix.item_count == 3u64
+
+        let s_emp = res.lookup(d_emp) ?? FolderStats {}
+        assert s_emp.valid && s_emp.kind == .Empty && s_emp.bytes == 0u64 && s_emp.item_count == 0u64
+
+        // Symlinked children are NEVER followed (bytes == 10, not 60; loop terminates cleanly).
+        let s_sym = res.lookup(d_sym) ?? FolderStats {}
+        assert s_sym.valid && s_sym.bytes == 10u64 && s_sym.item_count == 3u64
+
+        // Symlinked root folder is NEVER followed (valid == false).
+        let s_lr = res.lookup(link_root) ?? FolderStats {}
+        assert !s_lr.valid
+    }
+}
+
+test "TCC guard protects home TCC folders when browsing ~ while allowing user subfolders" {
+    provide { CpViews } {
+        let home = "/Users/example_user"
+        let hb = std.bytes.of_str(home)
+
+        for blocked in [
+            "/Users/example_user/Desktop",
+            "/Users/example_user/Documents",
+            "/Users/example_user/Downloads",
+            "/Users/example_user/Library",
+            "/Users/example_user/Library/Mail",
+            "/Users/example_user/Movies",
+            "/Users/example_user/Music",
+            "/Users/example_user/Pictures",
+            "/Users/example_user/.Trash",
+            "/Users/example_user/Pictures/Photos Library.photoslibrary",
+            "/System",
+            "/Volumes",
+        ] {
+            let pb = std.bytes.of_str(blocked)
+            assert CpViews.is_tcc_guarded(pb.view_of(), hb.view_of()) == 1
+        }
+
+        for allowed in [
+            "/Users/example_user/Projects",
+            "/Users/example_user/Documents/MyProject",
+            "/Users/example_user/Downloads/Invoices",
+            "/Users/example_user/Library/Mobile Documents/com~apple~CloudDocs/Work",
+        ] {
+            let pb = std.bytes.of_str(allowed)
+            assert CpViews.is_tcc_guarded(pb.view_of(), hb.view_of()) == 0
+        }
+    }
+}
+
+test "bounded cache, navigation cancellation, list size display, tinted tiles, light headers, and empty workspace" {
+    provide { std.sys.Host, CpViews } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_views_ui")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        let work = cp.core.join_path(home, "Work")
+        let sub_imgs = cp.core.join_path(work, "Shots")
+        let sub_code = cp.core.join_path(work, "Repo")
+        std.sys.Fs.make_dir_all(sub_imgs)?
+        std.sys.Fs.make_dir_all(sub_code)?
+        std.sys.write_text("${sub_imgs}/hero.png", "0123456789")?
+        std.sys.write_text("${sub_code}/main.blood", "fn main() {}")?
+        std.sys.write_text("${work}/readme.md", "# Work")?
+        let db = cp.core.join_path(root, "prof.db")
+
+        let s = open_app_state_with_root(db, home, 1_767_000_000_000_000_000i64, true, .Some(work.clone()))
+        let _ = CpViews.init()
+        s.folder_views.native_ready = true
+
+        // Before folder stats are ready, list view shows "--" for folders.
+        let dir_ent = s.panes[0u64].entries[0u64].clone()
+        for ent in s.panes[0u64].entries {
+            if ent.path == sub_imgs { dir_ent = ent.clone() }
+        }
+        assert views_entry_size_label(s, s.panes[0u64], dir_ent) == "--"
+
+        // Flush schedules background jobs; navigating away bumps generation & drops stale work.
+        let gen_before = s.folder_views.active_gen
+        let _ = flush_folder_views_runtime(mut s)
+        let gen_work = s.folder_views.active_gen
+        assert gen_work > gen_before
+
+        // Wait until stats arrive for sub_imgs & sub_code.
+        for _ in 0u64..100u64 {
+            let _ = flush_folder_views_runtime(mut s)
+            if folder_views_lookup(s, sub_imgs).is_some() && folder_views_lookup(s, sub_code).is_some() {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        let st_imgs = folder_views_lookup(s, sub_imgs) ?? FolderStats {}
+        assert st_imgs.valid && st_imgs.kind == .Images && st_imgs.bytes == 10u64 && st_imgs.item_count == 1u64
+        // List view size label now shows computed folder size!
+        assert views_entry_size_label(s, s.panes[0u64], dir_ent) == "10 B"
+
+        // Render Grid view (tinted folder tiles + light section headings) in Light & Dark modes.
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .Grid }, mut cmds)
+        s.theme = Theme.light()
+        views_test_render_audit(s)
+        s.theme = Theme.dark()
+        views_test_render_audit(s)
+
+        // Render List view (with folder sizes in Size column) in Light & Dark modes.
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+        s.theme = Theme.light()
+        views_test_render_audit(s)
+        s.theme = Theme.dark()
+        views_test_render_audit(s)
+
+        // Light mode uses clean neutral Finder-style plain folder tiles; dark mode keeps tinted folder tiles.
+        let light = Theme.light()
+        let (l_bg, _, l_border, _, _, _) = views_folder_tile_palette(light, .Some(.Images), false, true)
+        assert l_bg == light.card_bg && l_bg.r == l_bg.g && l_bg.g == l_bg.b
+        assert l_border.r == l_border.g && l_border.g == l_border.b
+        let (l_vid_bg, _, _, _, _, _) = views_folder_tile_palette(light, .Some(.Video), false, true)
+        assert l_vid_bg == light.card_bg
+        let dark = Theme.dark()
+        let (d_bg, _, _, _, _, _) = views_folder_tile_palette(dark, .Some(.Code), false, true)
+        assert d_bg != dark.card_bg && d_bg.g > d_bg.r
+
+        // Navigating away bumps active_gen so stale work is cancelled/dropped.
+        update(mut s, .OpenFolderInActivePane(sub_imgs.clone()), mut cmds)
+        let _ = flush_folder_views_runtime(mut s)
+        assert s.folder_views.active_gen > gen_work
+
+        // Bounded cache never exceeds FOLDER_STATS_CACHE_MAX.
+        for i in 0u64..600u64 {
+            folder_views_cache_put(mut s, "/fake/folder_${i}", FolderStats {
+                bytes: i,
+                item_count: 1u64,
+                kind: .Mixed,
+                valid: true,
+                show_hidden: false,
+            })
+        }
+        assert s.folder_views.cache.len() <= FOLDER_STATS_CACHE_MAX
+        assert s.folder_views.cache_order.len() <= FOLDER_STATS_CACHE_MAX
+        folder_views_on_memory_pressure(mut s, false)
+        assert s.folder_views.cache.len() <= 64u64
+        folder_views_on_memory_pressure(mut s, true)
+        assert s.folder_views.cache.is_empty()
+
+        // Empty workspace renders one unified empty state in Light & Dark modes and reuses Add action.
+        s.panes[0u64].selected_paths = []
+        update(mut s, .OpenNewWorkspaceModal, mut cmds)
+        update(mut s, .SetWsModalName("Design"), mut cmds)
+        update(mut s, .ConfirmNewWorkspace, mut cmds)
+        let ws_id = s.workspaces[s.workspaces.len() - 1u64].id
+        s.theme = Theme.light()
+        views_test_render_audit(s)
+        s.theme = Theme.dark()
+        views_test_render_audit(s)
+        assert s.basics.pending_choose_ws_id.is_none()
+        update(mut s, .AddSelectedToWorkspace(ws_id), mut cmds)
+        assert s.basics.pending_choose_ws_id == .Some(ws_id)
+    }
+}

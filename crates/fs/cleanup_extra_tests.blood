@@ -1,0 +1,270 @@
+namespace cp.fs
+
+priv fn make_test_info_plist(bundle_id: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>CFBundleIdentifier</key>\n\t<string>${bundle_id}</string>\n</dict>\n</plist>\n"
+}
+
+priv fn make_test_agent_plist(label: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>${label}</string>\n</dict>\n</plist>\n"
+}
+
+test "strict bundle identifier validation skips Apple, CLI tools, plain folders, and malformed IDs" {
+    assert is_strict_bundle_id("com.acme.WidgetPro")
+    assert is_strict_bundle_id("org.example.cool-app")
+    assert is_strict_bundle_id("io.github-alt.tool_one")
+    assert is_strict_bundle_id("dev.vendor.MyApp.helper")
+
+    // Must reject Apple, self, CLI/runtime, group containers, non-reverse-DNS, and 2-segment names
+    assert !is_strict_bundle_id("com.apple.Safari")
+    assert !is_strict_bundle_id("com.apple.mail")
+    assert !is_strict_bundle_id("org.cups.PrintingPrefs")
+    assert !is_strict_bundle_id("dev.sigstore.sigstore-rust")
+    assert !is_strict_bundle_id("com.example.foo-cli")
+    assert !is_strict_bundle_id("group.com.apple.notes")
+    assert !is_strict_bundle_id("com.scdozier.crimsonpath")
+    assert !is_strict_bundle_id("org.python.python")
+    assert !is_strict_bundle_id("com.google.Keystone.Agent")
+    assert !is_strict_bundle_id("Homebrew")
+    assert !is_strict_bundle_id("pip")
+    assert !is_strict_bundle_id("node.js")
+    assert !is_strict_bundle_id("python3.12.1")
+    assert !is_strict_bundle_id("UBF8T346G9.Office")
+    assert !is_strict_bundle_id("com.123.456")
+    assert !is_strict_bundle_id("com.vendor.app with spaces")
+    assert !is_strict_bundle_id("group.com.acme.suite")
+}
+
+test "app leftovers scanner finds only uninstalled bundles, skips Apple/installed/helpers/CLI, and undoes Trash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_leftovers")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = "${root}/home"
+        let apps = "${home}/Applications"
+        let app_sup = "${home}/Library/Application Support"
+        let caches = "${home}/Library/Caches"
+        let prefs = "${home}/Library/Preferences"
+        let containers = "${home}/Library/Containers"
+        let agents = "${home}/Library/LaunchAgents"
+        let cli_bin = "${home}/.local/bin"
+
+        std.sys.Fs.make_dir_all("${apps}/ActiveApp.app/Contents/Library/LoginItems/ActiveLogin.app/Contents")?
+        std.sys.write_text("${apps}/ActiveApp.app/Contents/Info.plist", make_test_info_plist("com.cp2test.activeapp"))?
+        std.sys.write_text(
+            "${apps}/ActiveApp.app/Contents/Library/LoginItems/ActiveLogin.app/Contents/Info.plist",
+            make_test_info_plist("com.cp2test.activelogin"),
+        )?
+
+        std.sys.Fs.make_dir_all(agents)?
+        std.sys.write_text("${agents}/com.cp2test.bgdaemon.plist", make_test_agent_plist("com.cp2test.bgdaemon"))?
+
+        std.sys.Fs.make_dir_all(cli_bin)?
+        std.sys.write_text("${cli_bin}/mytool", "#!/bin/sh\n")?
+
+        // Entries that MUST be skipped (false-positive traps):
+        std.sys.Fs.make_dir_all("${app_sup}/com.cp2test.activeapp")?
+        std.sys.write_text("${app_sup}/com.cp2test.activeapp/db.sqlite", "keep-active")?
+        std.sys.Fs.make_dir_all("${caches}/com.cp2test.activeapp.ShipIt")?
+        std.sys.write_text("${caches}/com.cp2test.activeapp.ShipIt/update.zip", "keep-shipit")?
+        std.sys.Fs.make_dir_all("${app_sup}/com.cp2test.activelogin")?
+        std.sys.write_text("${app_sup}/com.cp2test.activelogin/state", "keep-login")?
+        std.sys.Fs.make_dir_all("${caches}/com.cp2test.bgdaemon")?
+        std.sys.write_text("${caches}/com.cp2test.bgdaemon/cache.bin", "keep-daemon")?
+        std.sys.Fs.make_dir_all("${app_sup}/com.apple.FakeSystem")?
+        std.sys.write_text("${app_sup}/com.apple.FakeSystem/sys", "keep-apple")?
+        std.sys.Fs.make_dir_all("${caches}/com.othervendor.mytool")?
+        std.sys.write_text("${caches}/com.othervendor.mytool/idx", "keep-cli")?
+        std.sys.Fs.make_dir_all("${app_sup}/PlainFolder")?
+        std.sys.write_text("${app_sup}/PlainFolder/notes.txt", "keep-plain")?
+        std.sys.Fs.make_dir_all("${app_sup}/com.cp2test.shared")?
+        std.sys.write_text("${app_sup}/com.cp2test.shared/cfg", "keep-vendor-shared")?
+        std.sys.Fs.make_dir_all("${caches}/com.cp2test.CUAService")?
+        std.sys.write_text("${caches}/com.cp2test.CUAService/s", "keep-vendor-service")?
+
+        // Genuine uninstalled app leftovers across all 4 locations:
+        std.sys.Fs.make_dir_all("${app_sup}/com.cp2test.goneapp")?
+        std.sys.write_text("${app_sup}/com.cp2test.goneapp/data.bin", "1234567890")?
+        std.sys.Fs.make_dir_all("${caches}/com.cp2test.goneapp")?
+        std.sys.write_text("${caches}/com.cp2test.goneapp/blob.cache", "12345")?
+        std.sys.Fs.make_dir_all(prefs)?
+        std.sys.write_text("${prefs}/com.cp2test.goneapp.plist", "plist-bytes")?
+        std.sys.Fs.make_dir_all("${containers}/com.cp2test.goneapp/Data")?
+        std.sys.write_text("${containers}/com.cp2test.goneapp/Data/x", "abcd")?
+
+        let installed = collect_installed_bundle_ids_fs([apps.clone()])
+        let helpers = collect_background_helper_ids_fs([agents.clone()])
+        let cli_names = collect_cli_binary_names_fs(home)
+        let cands = scan_app_leftovers_with_known(home, installed, helpers, cli_names, 50u64)
+
+        assert cands.len() == 1u64
+        let c = cands[0u64]
+        assert c.category == .AppLeftovers
+        assert c.safety == .YourCall
+        assert !c.selected
+        assert c.paths.len() == 4u64
+        assert c.total_bytes == 30u64
+        assert c.title.contains("com.cp2test.goneapp")
+        assert c.reason.contains("com.cp2test.goneapp")
+        assert c.reason.contains("Application Support")
+        assert c.reason.contains("Caches")
+        assert c.reason.contains("Containers")
+        assert c.reason.contains("Preferences")
+
+        // Remove only via Trash with Undo and verify full restoration
+        let trash_dir = "${root}/trash"
+        let rec = trash_entries_local(c.paths.clone(), trash_dir, 1_000i64)?
+        for p in c.paths {
+            assert !path_exists(p)
+        }
+        let _ = undo_record(rec)?
+        for p in c.paths {
+            assert path_exists(p)
+        }
+        assert (std.sys.Fs.read_text("${prefs}/com.cp2test.goneapp.plist")?) == "plist-bytes"
+    }
+}
+
+test "unused apps builder strictly skips missing Spotlight date, recent apps, Apple, and running apps" {
+    let now_ns = 1_780_000_000_000_000_000i64
+    let eight_months_ago = now_ns - (240i64 * 86_400i64 * 1_000_000_000i64)
+    let two_months_ago = now_ns - (60i64 * 86_400i64 * 1_000_000_000i64)
+    let samples: Vec<AppLastUsedSample> = [
+        // No Spotlight last-used date -> MUST skip
+        AppLastUsedSample {
+            path: "/Users/test/Applications/NoDate.app",
+            name: "NoDate",
+            bundle_id: "com.cp2test.nodate",
+            last_used_ns: 0i64,
+            bytes: 50_000_000u64,
+            is_running: false,
+        },
+        // Opened 2 months ago -> MUST skip
+        AppLastUsedSample {
+            path: "/Users/test/Applications/Recent.app",
+            name: "Recent",
+            bundle_id: "com.cp2test.recent",
+            last_used_ns: two_months_ago,
+            bytes: 50_000_000u64,
+            is_running: false,
+        },
+        // Apple app -> MUST skip
+        AppLastUsedSample {
+            path: "/Applications/AppleOld.app",
+            name: "AppleOld",
+            bundle_id: "com.apple.SomeTool",
+            last_used_ns: eight_months_ago,
+            bytes: 50_000_000u64,
+            is_running: false,
+        },
+        // Currently running -> MUST skip
+        AppLastUsedSample {
+            path: "/Users/test/Applications/RunningOld.app",
+            name: "RunningOld",
+            bundle_id: "com.cp2test.running",
+            last_used_ns: eight_months_ago,
+            bytes: 50_000_000u64,
+            is_running: true,
+        },
+        // Genuine unused app (8 months old) -> MUST list in Review, unticked, with reason
+        AppLastUsedSample {
+            path: "/Users/test/Applications/DustyTool.app",
+            name: "DustyTool",
+            bundle_id: "com.cp2test.dusty",
+            last_used_ns: eight_months_ago,
+            bytes: 120_000_000u64,
+            is_running: false,
+        },
+    ]
+
+    let cands = build_unused_app_candidates(samples, "/Users/test", now_ns, 200u64)
+    assert cands.len() == 1u64
+    let c = cands[0u64]
+    assert c.category == .UnusedApps
+    assert c.safety == .YourCall
+    assert !c.selected
+    assert c.title == "Unused app — DustyTool"
+    assert c.reason.contains("Not opened for 8 months")
+    assert c.paths.len() == 1u64 && c.paths[0u64] == "/Users/test/Applications/DustyTool.app"
+}
+
+test "recordings scanner finds screen recordings and large recordings on Desktop, Movies, Documents and skips packages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_recordings")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = "${root}/home"
+        std.sys.Fs.make_dir_all("${home}/Desktop")?
+        std.sys.Fs.make_dir_all("${home}/Movies/MyProject.fcpbundle")?
+        std.sys.Fs.make_dir_all("${home}/Documents/Talks")?
+
+        let sr_path = "${home}/Desktop/Screen Recording 2026-01-12 at 9.00.00 AM.mov"
+        std.sys.write_text(sr_path, "screen-rec-video")?
+
+        // Screenshot PNG must NOT be treated as a recording
+        std.sys.write_text("${home}/Desktop/Screen Shot 2026-01-12.png", "png-data")?
+
+        // Small ordinary video (< threshold) must NOT be listed
+        std.sys.write_text("${home}/Movies/clip.mp4", "tiny")?
+
+        // Spotlight-tagged screen capture with non-default name
+        let tagged_path = "${home}/Documents/Talks/bug-repro.mov"
+        std.sys.write_text(tagged_path, "tagged-capture-bytes")?
+
+        // Large recording (>= test threshold of 24 bytes)
+        let large_path = "${home}/Movies/webinar-recording.mp4"
+        std.sys.write_text(large_path, "012345678901234567890123456789")?
+
+        // Inside .fcpbundle package -> MUST skip!
+        std.sys.write_text("${home}/Movies/MyProject.fcpbundle/Screen Recording internal.mov", "012345678901234567890123456789")?
+
+        let extra_sc = Set.new<str>()
+        extra_sc.insert(tagged_path.clone())
+
+        let cands = scan_recordings_in_home(home, 24u64, extra_sc, 300u64)
+        assert cands.len() == 3u64
+        for c in cands {
+            assert c.category == .Recordings
+            assert c.safety == .YourCall
+            assert !c.selected
+            assert !c.reason.is_empty()
+        }
+        // Largest first (30B large recording, 20B tagged screen recording, 16B desktop screen recording)
+        assert cands[0u64].paths[0u64] == large_path
+        assert cands[0u64].reason.contains("Large recording") && cands[0u64].reason.contains("Movies")
+        assert cands[1u64].paths[0u64] == tagged_path
+        assert cands[1u64].reason.contains("Screen recording") && cands[1u64].reason.contains("Documents")
+        assert cands[2u64].paths[0u64] == sr_path
+        assert cands[2u64].reason.contains("Screen recording") && cands[2u64].reason.contains("Desktop")
+
+        // Verify Trash + Undo restores recording
+        let trash_dir = "${root}/trash"
+        let rec = trash_entries_local([sr_path.clone()], trash_dir, 2_000i64)?
+        assert !path_exists(sr_path)
+        let _ = undo_record(rec)?
+        assert path_exists(sr_path)
+    }
+}
+
+test "dir_stats_checked_nofollow refuses to return truncated size as complete" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_checked_stats")?
+        defer { tmp.close_quiet() }
+        let dir = "${tmp.path()}/many"
+        std.sys.Fs.make_dir_all(dir)?
+        for i in 0u64..8u64 {
+            std.sys.write_text("${dir}/f_${i}.txt", "hello")?
+        }
+
+        // Enough budget -> complete and exact
+        let (cnt_ok, bytes_ok, ok) = dir_stats_checked_nofollow(dir, 20u64)
+        assert ok && cnt_ok == 8u64 && bytes_ok == 40u64
+
+        // Capped below real count -> MUST report incomplete (0, 0, false), never a truncated count
+        let (cnt_cap, bytes_cap, cap_ok) = dir_stats_checked_nofollow(dir, 3u64)
+        assert !cap_ok && cnt_cap == 0u64 && bytes_cap == 0u64
+
+        // Non-existent dir -> legitimately 0 bytes and complete
+        let (_, bytes_miss, miss_ok) = dir_stats_checked_nofollow("${tmp.path()}/missing", 20u64)
+        assert miss_ok && bytes_miss == 0u64
+    }
+}

@@ -1,0 +1,236 @@
+namespace cp.fs
+
+priv fn run_cmd(prog: str, args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(prog)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    let out = std.sys.Process.run(cmd)?
+    out.stdout
+}
+
+priv fn count_porcelain_lines(out: str) -> u64 {
+    let n = 0u64
+    for line in out.lines() {
+        if !line.is_empty() {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "detect_git_repo matches git status --porcelain for changed, new, deleted, staged, unstaged, and ignores" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-git-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+
+        let _ = run_cmd("git", ["init", "-b", "feature/devtools"], root)?
+        let _ = run_cmd("git", ["config", "user.email", "test@example.com"], root)?
+        let _ = run_cmd("git", ["config", "user.name", "Test User"], root)?
+
+        std.sys.write_text("${root}/.gitignore", "*.log\nignored_dir/\n")?
+        std.sys.write_text("${root}/keep.txt", "one\n")?
+        std.sys.write_text("${root}/edit_unstaged.txt", "orig\n")?
+        std.sys.write_text("${root}/edit_staged.txt", "orig\n")?
+        std.sys.write_text("${root}/edit_both.txt", "orig\n")?
+        std.sys.write_text("${root}/del_unstaged.txt", "bye\n")?
+        std.sys.write_text("${root}/del_staged.txt", "bye2\n")?
+        let _ = run_cmd("git", ["add", "."], root)?
+        let _ = run_cmd("git", ["commit", "-m", "init"], root)?
+
+        // Clean repo check
+        let clean = detect_git_repo(root)
+        assert clean is .Some(_)
+        if clean is .Some(ci) {
+            assert ci.branch == "feature/devtools"
+            assert ci.dirty_count == 0u64
+            assert ci.changed_count == 0u64
+            assert ci.new_count == 0u64
+            assert ci.deleted_count == 0u64
+            assert !ci.status_pending
+        }
+
+        // Now create a mix of staged, unstaged, both-staged-and-unstaged, untracked, ignored, and deleted
+        // 1. Unstaged edit -> changed (1)
+        std.sys.write_text("${root}/edit_unstaged.txt", "changed unstaged\n")?
+        // 2. Staged edit -> changed (2)
+        std.sys.write_text("${root}/edit_staged.txt", "changed staged\n")?
+        let _ = run_cmd("git", ["add", "edit_staged.txt"], root)?
+        // 3. Staged AND unstaged edit on SAME file -> counted ONCE as changed (3)
+        std.sys.write_text("${root}/edit_both.txt", "staged v1\n")?
+        let _ = run_cmd("git", ["add", "edit_both.txt"], root)?
+        std.sys.write_text("${root}/edit_both.txt", "unstaged v2\n")?
+        // 4. Unstaged delete -> deleted (1)
+        std.sys.Fs.remove("${root}/del_unstaged.txt")?
+        // 5. Staged delete -> deleted (2)
+        let _ = run_cmd("git", ["rm", "-q", "del_staged.txt"], root)?
+        // 6. Staged new file -> new (1)
+        std.sys.write_text("${root}/new_staged.txt", "brand new\n")?
+        let _ = run_cmd("git", ["add", "new_staged.txt"], root)?
+        // 7. Untracked new file -> new (2)
+        std.sys.write_text("${root}/new_untracked.txt", "untracked\n")?
+        // 8. Untracked directory -> new (3, matching `git status --porcelain` -> `?? untracked_sub/`)
+        std.sys.Fs.make_dir_all("${root}/untracked_sub")?
+        std.sys.write_text("${root}/untracked_sub/a.txt", "inside\n")?
+        std.sys.write_text("${root}/untracked_sub/b.txt", "inside2\n")?
+        // 9. Ignored files and ignored directory -> must NOT be counted
+        std.sys.write_text("${root}/debug.log", "ignored log\n")?
+        std.sys.Fs.make_dir_all("${root}/ignored_dir")?
+        std.sys.write_text("${root}/ignored_dir/secret.txt", "ignored dir\n")?
+
+        let porcelain = run_cmd("git", ["--no-optional-locks", "status", "--porcelain"], root)?
+        let expected_total = count_porcelain_lines(porcelain)
+
+        let head_before = std.sys.Fs.lstat("${root}/.git/HEAD")?.modified.ns
+        let idx_before = std.sys.Fs.lstat("${root}/.git/index")?.modified.ns
+
+        let info_opt = detect_git_repo(root)
+        assert info_opt is .Some(_)
+        if info_opt is .Some(info) {
+            assert info.branch == "feature/devtools"
+            assert info.dirty_count == expected_total
+            assert info.changed_count == 3u64
+            assert info.new_count == 3u64
+            assert info.deleted_count == 2u64
+            assert info.dirty_count == info.changed_count + info.new_count + info.deleted_count
+        }
+
+        // Verify read-only: .git/HEAD and .git/index were never modified
+        assert std.sys.Fs.lstat("${root}/.git/HEAD")?.modified.ns == head_before
+        assert std.sys.Fs.lstat("${root}/.git/index")?.modified.ns == idx_before
+
+        // Verify fast discovery returns branch with status_pending=true
+        let fast = detect_git_repo_fast(root)
+        assert fast is .Some(_)
+        if fast is .Some(fi) {
+            assert fi.branch == "feature/devtools"
+            assert fi.status_pending
+        }
+    }
+}
+
+test "scan_smart_clean adds strict-list Xcode DeviceSupport, Simulator Caches (not Devices), Yarn, and CocoaPods" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-devclean-")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let dl = "${home}/Downloads"
+        std.sys.Fs.make_dir_all(dl)?
+
+        // Strict-list targets
+        std.sys.Fs.make_dir_all("${home}/Library/Developer/Xcode/iOS DeviceSupport/18.0")?
+        std.sys.write_text("${home}/Library/Developer/Xcode/iOS DeviceSupport/18.0/symbols", "abcdef")?
+        std.sys.Fs.make_dir_all("${home}/Library/Developer/Xcode/watchOS DeviceSupport/11.0")?
+        std.sys.write_text("${home}/Library/Developer/Xcode/watchOS DeviceSupport/11.0/sym", "12345")?
+
+        std.sys.Fs.make_dir_all("${home}/Library/Developer/CoreSimulator/Caches/dyld")?
+        std.sys.write_text("${home}/Library/Developer/CoreSimulator/Caches/dyld/cache.bin", "0123456789")?
+        // Simulator Devices and user data MUST NEVER be included!
+        std.sys.Fs.make_dir_all("${home}/Library/Developer/CoreSimulator/Devices/UUID-1/data")?
+        std.sys.write_text("${home}/Library/Developer/CoreSimulator/Devices/UUID-1/data/user.db", "important user data")?
+
+        std.sys.Fs.make_dir_all("${home}/Library/Caches/Yarn/v6")?
+        std.sys.write_text("${home}/Library/Caches/Yarn/v6/pkg.tgz", "yarn-bytes")?
+
+        std.sys.Fs.make_dir_all("${home}/Library/Caches/CocoaPods/Pods")?
+        std.sys.write_text("${home}/Library/Caches/CocoaPods/Pods/spec.json", "pods-bytes")?
+
+        let now_ns = std.time.wall_ns()
+        let (_, cands) = scan_smart_clean(home, dl, now_ns)
+
+        let saw_ds = false
+        let saw_sim = false
+        let saw_yarn = false
+        let saw_pods = false
+        let ds_path_count = 0u64
+        for c in cands {
+            for p in c.paths {
+                assert !p.contains("CoreSimulator/Devices")
+            }
+            if c.title == "Xcode Device Support" {
+                saw_ds = true
+                ds_path_count = c.paths.len()
+                assert c.safety == .SafeToClear
+                assert c.selected
+            } else if c.title == "Simulator caches" {
+                saw_sim = true
+                assert c.paths.len() == 1u64
+                assert c.paths[0].ends_with("CoreSimulator/Caches")
+                assert c.safety == .SafeToClear
+            } else if c.title == "Yarn cache" {
+                saw_yarn = true
+                assert c.safety == .SafeToClear
+            } else if c.title == "CocoaPods cache" {
+                saw_pods = true
+                assert c.safety == .SafeToClear
+            }
+        }
+        assert saw_ds && ds_path_count == 2u64
+        assert saw_sim
+        assert saw_yarn
+        assert saw_pods
+
+        // Trash + Undo verification against local temp trash
+        let trash_dir = "${home}/temp_trash"
+        let sim_cache = "${home}/Library/Developer/CoreSimulator/Caches"
+        let rec = trash_entries_local([sim_cache.clone()], trash_dir, now_ns)?
+        assert !path_exists(sim_cache)
+        assert path_exists("${home}/Library/Developer/CoreSimulator/Devices/UUID-1/data/user.db")
+        let _ = undo_record(rec)?
+        assert path_exists("${sim_cache}/dyld/cache.bin")
+    }
+}
+
+test "scan_stale_node_modules finds untouched >6mo projects, never ticks them, ignores node_modules mtime and symlinks, and undoes Trash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-nm-")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+
+        // 1. Old project: own files modified > 6 months ago, even though node_modules is brand new!
+        let old_proj = "${home}/Projects/legacy-app"
+        std.sys.Fs.make_dir_all("${old_proj}/src")?
+        std.sys.Fs.make_dir_all("${old_proj}/node_modules/left-pad")?
+        std.sys.write_text("${old_proj}/package.json", "{\"name\":\"legacy-app\"}")?
+        std.sys.write_text("${old_proj}/src/index.js", "console.log(1)")?
+        std.sys.write_text("${old_proj}/node_modules/left-pad/index.js", "module.exports = function(){}")?
+        // Set own files' mtime to 2024-01-15 (well over 6 months ago)
+        let _ = run_cmd("touch", ["-t", "202401151200", "${old_proj}/package.json", "${old_proj}/src/index.js"], home)?
+
+        // 2. Fresh project: own file modified today, even though node_modules is old!
+        let fresh_proj = "${home}/Projects/active-app"
+        std.sys.Fs.make_dir_all("${fresh_proj}/node_modules/pkg")?
+        std.sys.write_text("${fresh_proj}/package.json", "{\"name\":\"active-app\"}")?
+        std.sys.write_text("${fresh_proj}/node_modules/pkg/a.js", "old dep")?
+        let _ = run_cmd("touch", ["-t", "202401151200", "${fresh_proj}/node_modules/pkg/a.js"], home)?
+
+        // 3. Symlinked project outside Projects: MUST NOT be followed!
+        let ext_proj = "${home}/Library/secret-old-app"
+        std.sys.Fs.make_dir_all("${ext_proj}/node_modules/dep")?
+        std.sys.write_text("${ext_proj}/package.json", "{}")?
+        std.sys.write_text("${ext_proj}/node_modules/dep/x.js", "payload")?
+        let _ = run_cmd("touch", ["-t", "202401151200", "${ext_proj}/package.json"], home)?
+        std.sys.Fs.symlink(ext_proj, "${home}/Projects/linked-old-app")?
+
+        let now_ns = std.time.wall_ns()
+        let stale = scan_stale_node_modules(home, now_ns, 100u64)
+
+        assert stale.len() == 1u64
+        let c = stale[0]
+        assert !c.selected
+        assert c.safety == .YourCall
+        assert c.title.contains("legacy-app")
+        assert c.reason.contains("legacy-app")
+        assert c.reason.contains("Jan 15, 2024")
+        assert c.paths.len() == 1u64
+        assert c.paths[0] == "${old_proj}/node_modules"
+        assert c.total_bytes > 0u64
+
+        // Trash + undo restores node_modules
+        let trash_dir = "${home}/temp_trash"
+        let rec = trash_entries_local(c.paths.clone(), trash_dir, now_ns)?
+        assert !path_exists("${old_proj}/node_modules")
+        let _ = undo_record(rec)?
+        assert path_exists("${old_proj}/node_modules/left-pad/index.js")
+    }
+}

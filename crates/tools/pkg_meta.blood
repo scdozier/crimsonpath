@@ -1,0 +1,912 @@
+namespace cp.tools
+
+// Offline local package metadata enrichment (descriptions and why-it-is-here) for
+// Homebrew, npm, pip, and Cargo. Uses only local files or a single bulk offline
+// command already batched by `scan_installed_packages` — no network, no per-package processes.
+
+priv const PKG_META_FILE_MAX: u64 = 65_536u64
+priv const PIP_METADATA_MAX: u64 = 16_384u64
+priv const PIP_DIST_INFO_MAX: u64 = 600u64
+
+priv fn pkg_read_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_regular_bounded(path, max_bytes)?.to_str()?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn pkg_strip_tap(full_name: str) -> str {
+    let trimmed = full_name.trim()
+    if (try trimmed.rfind("/")) is .Ok(pos) {
+        if pos + 1u64 < trimmed.len() {
+            let tail: view str = trimmed[pos + 1u64..]
+            return tail.to_owned()
+        }
+    }
+    trimmed
+}
+
+priv fn format_dependents_why(dependents: Vec<str>) -> str {
+    if dependents.is_empty() {
+        return "Installed as a dependency"
+    }
+    let uniq: Vec<str> = []
+    for i in 0u64..dependents.len() {
+        let d = dependents[i]
+        if !d.is_empty() && !uniq.contains(d) {
+            uniq.push(d.clone())
+        }
+    }
+    if uniq.is_empty() {
+        return "Installed as a dependency"
+    }
+    uniq.sort()
+    if uniq.len() == 1u64 {
+        return "Dependency of ${uniq[0]}"
+    }
+    if uniq.len() == 2u64 {
+        return "Dependency of ${uniq[0]}, ${uniq[1]}"
+    }
+    let extra = uniq.len() - 2u64
+    "Dependency of ${uniq[0]}, ${uniq[1]} + ${extra} more"
+}
+
+// ---- Homebrew bulk JSON (`brew info --json=v2 --installed`) + local Cellar fallback ----
+
+priv struct BrewMetaMap {
+    desc: Map<str, str> = Map.new()
+    on_request: Map<str, bool> = Map.new()
+    direct_deps: Map<str, Vec<str>> = Map.new()
+    all_deps: Map<str, Vec<str>> = Map.new()
+}
+
+priv fn parse_brew_runtime_deps(arr: std.json.DocNode) -> (Vec<str>, Vec<str>) {
+    let direct: Vec<str> = []
+    let all: Vec<str> = []
+    if !arr.is_array() {
+        return (direct, all)
+    }
+    let it = arr.elems()
+    while it.next(arr) is .Some(elem) {
+        if !elem.is_object() {
+            continue
+        }
+        let raw_name = if elem.get("full_name") is .Some(fn_node) {
+            fn_node.as_str() ?? ""
+        } else if elem.get("name") is .Some(nn) {
+            nn.as_str() ?? ""
+        } else {
+            ""
+        }
+        let dep_name = pkg_strip_tap(raw_name)
+        if dep_name.is_empty() {
+            continue
+        }
+        if !all.contains(dep_name) {
+            all.push(dep_name.clone())
+        }
+        let is_direct = if elem.get("declared_directly") is .Some(dn) {
+            dn.as_bool() ?? false
+        } else {
+            false
+        }
+        if is_direct && !direct.contains(dep_name) {
+            direct.push(dep_name)
+        }
+    }
+    (direct, all)
+}
+
+priv fn parse_brew_info_v2(raw: str) -> BrewMetaMap {
+    let meta = BrewMetaMap {}
+    let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => return meta }
+    let root = doc.root()
+    if !root.is_object() {
+        return meta
+    }
+
+    if root.get("formulae") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(f) {
+            if !f.is_object() {
+                continue
+            }
+            let name = if f.get("name") is .Some(nn) { nn.as_str() ?? "" } else { "" }
+            if name.is_empty() {
+                continue
+            }
+            if f.get("desc") is .Some(dn) {
+                if dn.as_str() is .Some(ds) && !ds.trim().is_empty() {
+                    meta.desc.insert(name.clone(), ds.trim())
+                }
+            }
+            let declared_deps: Vec<str> = []
+            if f.get("dependencies") is .Some(darr) && darr.is_array() {
+                let dit = darr.elems()
+                while dit.next(darr) is .Some(de) {
+                    if de.as_str() is .Some(ds) {
+                        let clean = pkg_strip_tap(ds)
+                        if !clean.is_empty() && !declared_deps.contains(clean) {
+                            declared_deps.push(clean)
+                        }
+                    }
+                }
+            }
+            if f.get("installed") is .Some(iarr) && iarr.is_array() {
+                let iit = iarr.elems()
+                if iit.next(iarr) is .Some(inst) && inst.is_object() {
+                    if inst.get("installed_on_request") is .Some(req_n) {
+                        if req_n.as_bool() is .Some(b) {
+                            meta.on_request.insert(name.clone(), b)
+                        }
+                    }
+                    if inst.get("runtime_dependencies") is .Some(rd) {
+                        let (direct, all) = parse_brew_runtime_deps(rd)
+                        if !direct.is_empty() {
+                            meta.direct_deps.insert(name.clone(), direct)
+                        } else if !declared_deps.is_empty() {
+                            meta.direct_deps.insert(name.clone(), declared_deps.clone())
+                        }
+                        if !all.is_empty() {
+                            meta.all_deps.insert(name.clone(), all)
+                        } else if !declared_deps.is_empty() {
+                            meta.all_deps.insert(name.clone(), declared_deps.clone())
+                        }
+                    } else if !declared_deps.is_empty() {
+                        meta.direct_deps.insert(name.clone(), declared_deps.clone())
+                        meta.all_deps.insert(name.clone(), declared_deps)
+                    }
+                }
+            }
+        }
+    }
+
+    if root.get("casks") is .Some(carr) && carr.is_array() {
+        let cit = carr.elems()
+        while cit.next(carr) is .Some(c) {
+            if !c.is_object() {
+                continue
+            }
+            let token = if c.get("token") is .Some(tn) { tn.as_str() ?? "" } else { "" }
+            if token.is_empty() {
+                continue
+            }
+            if c.get("desc") is .Some(dn) {
+                if dn.as_str() is .Some(ds) && !ds.trim().is_empty() {
+                    meta.desc.insert(token.clone(), ds.trim())
+                }
+            }
+        }
+    }
+
+    meta
+}
+
+/// Extracts `desc "..."` or `desc '...'` from a local Homebrew `.brew/<name>.rb` formula file.
+priv fn parse_brew_rb_desc(raw: str) -> str {
+    let lines = raw.lines()
+    for i in 0u64..std.num.min(lines.len(), 30u64) {
+        let ln = lines[i].trim()
+        if ln.starts_with("desc \"") && ln.len() > 7u64 {
+            let tail: view str = ln[6u64..]
+            let s = tail.to_owned()
+            if (try s.rfind("\"")) is .Ok(end_q) && end_q > 0u64 {
+                let inner: view str = s[0u64..end_q]
+                return inner.to_owned().trim()
+            }
+        } else if ln.starts_with("desc '") && ln.len() > 7u64 {
+            let tail: view str = ln[6u64..]
+            let s = tail.to_owned()
+            if (try s.rfind("'")) is .Ok(end_q) && end_q > 0u64 {
+                let inner: view str = s[0u64..end_q]
+                return inner.to_owned().trim()
+            }
+        }
+    }
+    ""
+}
+
+/// Supplements Homebrew metadata by reading local Cellar `INSTALL_RECEIPT.json` and `.brew/*.rb`
+/// files for any formula not already covered by bulk `brew info --json=v2 --installed`.
+priv fn enrich_brew_from_local_cellar(
+    prefix: str,
+    pkgs: Vec<cp.core.InstalledPkg>,
+    mut meta: BrewMetaMap,
+) needs { std.sys.Fs } {
+    let cellar = cp.core.join_path(prefix, "Cellar")
+    for i in 0u64..pkgs.len() {
+        let p = pkgs[i]
+        if p.tool != .Homebrew || p.uninstall_cmd.contains("--cask") {
+            continue
+        }
+        let need_desc = !meta.desc.contains(p.name)
+        let need_req = !meta.on_request.contains(p.name)
+        let need_deps = !meta.all_deps.contains(p.name)
+        if !need_desc && !need_req && !need_deps {
+            continue
+        }
+        let ver_dir = if !p.version.is_empty() {
+            cp.core.join_path(cp.core.join_path(cellar, p.name), p.version)
+        } else {
+            let pdir = cp.core.join_path(cellar, p.name)
+            let vers = list_dir_safe(pdir)
+            let picked = ""
+            for vi in 0u64..vers.len() {
+                if !vers[vi].name.starts_with(".") {
+                    picked = cp.core.join_path(pdir, vers[vi].name)
+                }
+            }
+            picked
+        }
+        if ver_dir.is_empty() {
+            continue
+        }
+        if need_req || need_deps {
+            let receipt_path = cp.core.join_path(ver_dir, "INSTALL_RECEIPT.json")
+            if pkg_read_bounded(receipt_path, PKG_META_FILE_MAX) is .Some(raw) {
+                if (try std.json.Doc.parse(raw)) is .Ok(doc) {
+                    let root = doc.root()
+                    if root.is_object() {
+                        if need_req {
+                            if root.get("installed_on_request") is .Some(rn) {
+                                if rn.as_bool() is .Some(b) {
+                                    meta.on_request.insert(p.name.clone(), b)
+                                }
+                            }
+                        }
+                        if need_deps {
+                            if root.get("runtime_dependencies") is .Some(rd) {
+                                let (direct, all) = parse_brew_runtime_deps(rd)
+                                if !direct.is_empty() {
+                                    meta.direct_deps.insert(p.name.clone(), direct)
+                                }
+                                if !all.is_empty() {
+                                    meta.all_deps.insert(p.name.clone(), all)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if need_desc {
+            let rb_path = cp.core.join_path(cp.core.join_path(ver_dir, ".brew"), "${p.name}.rb")
+            if pkg_read_bounded(rb_path, 8_192u64) is .Some(raw_rb) {
+                let d = parse_brew_rb_desc(raw_rb)
+                if !d.is_empty() {
+                    meta.desc.insert(p.name.clone(), d)
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_brew_metadata(
+    mut pkgs: Vec<cp.core.InstalledPkg>,
+    meta: BrewMetaMap,
+    leaves: Set<str>,
+) {
+    // Build reverse dependency maps across the installed formulae.
+    let rev_direct = Map.new<str, Vec<str>>()
+    let rev_all = Map.new<str, Vec<str>>()
+    for i in 0u64..pkgs.len() {
+        let pname = pkgs[i].name
+        if meta.direct_deps.lookup(pname) is .Some(dlist) {
+            for di in 0u64..dlist.len() {
+                let dep = dlist[di]
+                let cur = rev_direct.lookup(dep) ?? []
+                if !cur.contains(pname) {
+                    cur.push(pname.clone())
+                    rev_direct.insert(dep.clone(), cur)
+                }
+            }
+        }
+        if meta.all_deps.lookup(pname) is .Some(alist) {
+            for ai in 0u64..alist.len() {
+                let dep = alist[ai]
+                let cur = rev_all.lookup(dep) ?? []
+                if !cur.contains(pname) {
+                    cur.push(pname.clone())
+                    rev_all.insert(dep.clone(), cur)
+                }
+            }
+        }
+    }
+
+    for i in 0u64..pkgs.len() {
+        if pkgs[i].tool != .Homebrew {
+            continue
+        }
+        let pname = pkgs[i].name.clone()
+        let is_cask = pkgs[i].uninstall_cmd.contains("--cask")
+        if meta.desc.lookup(pname) is .Some(d) && !d.is_empty() {
+            pkgs[i].description = d
+        }
+        let asked = if is_cask {
+            meta.on_request.lookup(pname) ?? true
+        } else if meta.on_request.lookup(pname) is .Some(req) {
+            req
+        } else if !leaves.is_empty() {
+            leaves.contains(pname)
+        } else {
+            pkgs[i].you_installed
+        }
+        pkgs[i].you_installed = asked
+        if is_cask && asked {
+            pkgs[i].why_here = "Asked for by you (Homebrew Cask)"
+        } else if asked {
+            pkgs[i].why_here = "Asked for by you"
+        } else {
+            let direct = rev_direct.lookup(pname) ?? []
+            if !direct.is_empty() {
+                pkgs[i].why_here = format_dependents_why(direct)
+            } else {
+                let trans = rev_all.lookup(pname) ?? []
+                pkgs[i].why_here = format_dependents_why(trans)
+            }
+        }
+    }
+}
+
+// ---- npm local metadata enrichment ----
+
+priv fn enrich_npm_packages(mut pkgs: Vec<cp.core.InstalledPkg>, npm_root: str) needs { std.sys.Fs } {
+    let rev_deps = Map.new<str, Vec<str>>()
+    for i in 0u64..pkgs.len() {
+        if pkgs[i].tool != .Npm {
+            continue
+        }
+        let dir = if !pkgs[i].install_path.is_empty() {
+            pkgs[i].install_path.clone()
+        } else if !npm_root.is_empty() {
+            cp.core.join_path(npm_root, pkgs[i].name)
+        } else {
+            ""
+        }
+        if dir.is_empty() {
+            continue
+        }
+        if pkgs[i].install_path.is_empty() && is_dir_safe(dir) {
+            pkgs[i].install_path = dir.clone()
+        }
+        let pj_path = cp.core.join_path(dir, "package.json")
+        if pkg_read_bounded(pj_path, PKG_META_FILE_MAX) is .Some(raw) {
+            if (try std.json.Doc.parse(raw)) is .Ok(doc) {
+                let root = doc.root()
+                if root.is_object() {
+                    if pkgs[i].description.is_empty() || pkgs[i].description == "Global npm package" {
+                        if root.get("description") is .Some(dn) {
+                            if dn.as_str() is .Some(ds) && !ds.trim().is_empty() {
+                                pkgs[i].description = ds.trim()
+                            }
+                        }
+                    }
+                    if root.get("dependencies") is .Some(deps) && deps.is_object() {
+                        let it = deps.fields()
+                        while it.next(deps) is .Some(f) {
+                            let dep = f.key_str()
+                            if !dep.is_empty() {
+                                let cur = rev_deps.lookup(dep) ?? []
+                                if !cur.contains(pkgs[i].name) {
+                                    cur.push(pkgs[i].name.clone())
+                                    rev_deps.insert(dep, cur)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0u64..pkgs.len() {
+        if pkgs[i].tool != .Npm {
+            continue
+        }
+        let low = cp.core.ascii_lower(pkgs[i].name)
+        if low == "npm" || low == "corepack" {
+            pkgs[i].you_installed = false
+            pkgs[i].why_here = "Bundled with Node.js"
+        } else if rev_deps.lookup(pkgs[i].name) is .Some(parents) && !parents.is_empty() {
+            pkgs[i].you_installed = false
+            pkgs[i].why_here = format_dependents_why(parents)
+        } else {
+            pkgs[i].you_installed = true
+            pkgs[i].why_here = "Asked for by you (npm -g)"
+        }
+    }
+}
+
+// ---- pip local `.dist-info/METADATA` & `REQUESTED` enrichment ----
+
+priv fn normalize_pip_name(name: str) -> str {
+    let low = cp.core.ascii_lower(name.trim())
+    let out = std.bytes.Bytes.with_capacity(low.len())
+    let prev_dash = false
+    for i in 0u64..low.len() {
+        let c = low.byte(i)
+        if c == '-' || c == '_' || c == '.' {
+            if !prev_dash && out.len() > 0u64 {
+                out.push_byte('-')
+                prev_dash = true
+            }
+        } else {
+            out.push_byte(c)
+            prev_dash = false
+        }
+    }
+    out.to_str() ?? low
+}
+
+priv fn parse_pip_req_name(spec: str) -> str {
+    let trimmed = spec.trim()
+    // Ignore optional extras like `foo (>=1.0) ; extra == "dev"`
+    if (try trimmed.find(";")) is .Ok(semi) {
+        let marker: view str = trimmed[semi + 1u64..]
+        if cp.core.ascii_lower(marker.to_owned()).contains("extra") {
+            return ""
+        }
+        let head: view str = trimmed[0u64..semi]
+        trimmed = head.to_owned().trim()
+    }
+    let end = trimmed.len()
+    for i in 0u64..trimmed.len() {
+        let c = trimmed.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if !ok {
+            end = i
+            break
+        }
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let nm: view str = trimmed[0u64..end]
+    normalize_pip_name(nm.to_owned())
+}
+
+/// Parses RFC-822 header fields (`Name`, `Version`, `Summary`, `Requires-Dist`) from a `.dist-info/METADATA` file.
+priv fn parse_pip_metadata_full(raw: str) -> (str, str, str, Vec<str>) {
+    let name = ""
+    let version = ""
+    let summary = ""
+    let reqs: Vec<str> = []
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        let ln = lines[i]
+        // Blank line terminates the RFC-822 metadata headers (long description follows).
+        if ln.trim().is_empty() {
+            break
+        }
+        if ln.starts_with("Name:") && name.is_empty() {
+            let v: view str = ln[5u64..]
+            name = v.to_owned().trim()
+        } else if ln.starts_with("Version:") && version.is_empty() {
+            let v: view str = ln[8u64..]
+            version = v.to_owned().trim()
+        } else if ln.starts_with("Summary:") && summary.is_empty() {
+            let v: view str = ln[8u64..]
+            let s = v.to_owned().trim()
+            if s != "UNKNOWN" {
+                summary = s
+            }
+        } else if ln.starts_with("Requires-Dist:") {
+            let v: view str = ln[14u64..]
+            let dep = parse_pip_req_name(v.to_owned())
+            if !dep.is_empty() && !reqs.contains(dep) {
+                reqs.push(dep)
+            }
+        }
+    }
+    (name, version, summary, reqs)
+}
+
+/// Parses RFC-822 header fields (`Name`, `Summary`, `Requires-Dist`) from a `.dist-info/METADATA` file.
+priv fn parse_pip_metadata_text(raw: str) -> (str, str, Vec<str>) {
+    let (name, _ver, summary, reqs) = parse_pip_metadata_full(raw)
+    (name, summary, reqs)
+}
+
+priv struct PipDistMeta {
+    display_name: str = ""
+    summary: str = ""
+    requested: bool = false
+    dist_info_dir: str = ""
+    modified_ns: i64 = 0i64
+    reqs: Vec<str> = []
+}
+
+priv fn parse_site_dirs_output(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        let d = lines[i].trim()
+        if !d.is_empty() && !out.contains(d) {
+            out.push(d)
+        }
+    }
+    out
+}
+
+priv fn enrich_pip_packages_from_site_dirs(
+    mut pkgs: Vec<cp.core.InstalledPkg>,
+    site_dirs: Vec<str>,
+    now_ns: i64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if pkgs.is_empty() || site_dirs.is_empty() {
+        return
+    }
+    let meta_by_norm = Map.new<str, PipDistMeta>()
+    let rev_deps = Map.new<str, Vec<str>>()
+    let scanned: u64 = 0u64
+
+    for si in 0u64..site_dirs.len() {
+        let sdir = site_dirs[si]
+        if !is_dir_safe(sdir) {
+            continue
+        }
+        let entries = list_dir_safe(sdir)
+        for ei in 0u64..entries.len() {
+            if scanned >= PIP_DIST_INFO_MAX {
+                break
+            }
+            let en = entries[ei].name
+            if !en.ends_with(".dist-info") {
+                continue
+            }
+            scanned += 1u64
+            let di_dir = cp.core.join_path(sdir, en)
+            let meta_path = cp.core.join_path(di_dir, "METADATA")
+            let .Some(raw_meta) = pkg_read_bounded(meta_path, PIP_METADATA_MAX) else {
+                continue
+            }
+            let (name, summary, reqs) = parse_pip_metadata_text(raw_meta)
+            if name.is_empty() {
+                continue
+            }
+            let norm = normalize_pip_name(name)
+            if meta_by_norm.contains(norm) {
+                continue
+            }
+            let requested = path_exists(cp.core.join_path(di_dir, "REQUESTED"))
+            let mtime = if stat_safe(di_dir) is .Some(st) { st.modified.ns } else { 0i64 }
+            for ri in 0u64..reqs.len() {
+                let dep = reqs[ri].clone()
+                let cur = rev_deps.lookup(dep) ?? []
+                if !cur.contains(name) {
+                    cur.push(name.clone())
+                    rev_deps.insert(dep, cur)
+                }
+            }
+            meta_by_norm.insert(norm, PipDistMeta {
+                display_name: name,
+                summary,
+                requested,
+                dist_info_dir: di_dir,
+                modified_ns: mtime,
+                reqs,
+            })
+        }
+    }
+
+    for i in 0u64..pkgs.len() {
+        if pkgs[i].tool != .Pip {
+            continue
+        }
+        let norm = normalize_pip_name(pkgs[i].name)
+        let is_core = norm == "pip" || norm == "setuptools" || norm == "wheel"
+        let parents = rev_deps.lookup(norm) ?? []
+        if meta_by_norm.lookup(norm) is .Some(dm) {
+            if !dm.summary.is_empty() {
+                pkgs[i].description = dm.summary.clone()
+            }
+            if pkgs[i].install_path.is_empty() {
+                pkgs[i].install_path = dm.dist_info_dir.clone()
+            }
+            if pkgs[i].installed_str.is_empty() && dm.modified_ns > 0i64 {
+                pkgs[i].installed_str = cp.core.format_date_ns_local(dm.modified_ns)
+                if now_ns > dm.modified_ns && (now_ns - dm.modified_ns) > ninety_days_ns() {
+                    pkgs[i].not_run_lately = true
+                }
+            }
+            if dm.requested && !is_core {
+                pkgs[i].you_installed = true
+                pkgs[i].why_here = "Asked for by you"
+            } else if !parents.is_empty() {
+                pkgs[i].you_installed = false
+                pkgs[i].why_here = format_dependents_why(parents)
+            } else if is_core {
+                pkgs[i].you_installed = false
+                pkgs[i].why_here = "Bundled with Python toolchain"
+            } else if dm.requested {
+                pkgs[i].you_installed = true
+                pkgs[i].why_here = "Asked for by you"
+            } else {
+                pkgs[i].you_installed = true
+                pkgs[i].why_here = "Asked for by you (pip)"
+            }
+        } else if !parents.is_empty() {
+            pkgs[i].you_installed = false
+            pkgs[i].why_here = format_dependents_why(parents)
+        }
+    }
+}
+
+// ---- Cargo local metadata enrichment (`.crates2.json` source + local `Cargo.toml`) ----
+
+priv fn parse_cargo_crate_source(key: str) -> str {
+    let trimmed = key.trim()
+    if (try trimmed.find("(")) is .Ok(lp) {
+        if (try trimmed.rfind(")")) is .Ok(rp) && rp > lp + 1u64 {
+            let inner: view str = trimmed[lp + 1u64..rp]
+            return inner.to_owned().trim()
+        }
+    }
+    ""
+}
+
+priv fn read_cargo_toml_description(toml_path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(raw) = pkg_read_bounded(toml_path, 32_768u64) else {
+        return .None
+    }
+    let val = try { toml.parse(raw)? } catch { toml.Error { .. } => return .None }
+    let .Some(pkg_tbl) = val.get_table("package") else {
+        return .None
+    }
+    if pkg_tbl.get_str("description") is .Some(d) {
+        let trimmed = d.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+priv fn lookup_cargo_description(home: str, name: str, version: str, source: str) -> Option<str> needs { std.sys.Fs } {
+    if source.starts_with("path+file://") && source.len() > 12u64 {
+        let p_view: view str = source[12u64..]
+        let local_toml = cp.core.join_path(p_view.to_owned(), "Cargo.toml")
+        if read_cargo_toml_description(local_toml) is .Some(d) {
+            return .Some(d)
+        }
+    }
+    if version.is_empty() {
+        return .None
+    }
+    let reg_src = cp.core.join_path(home, ".cargo/registry/src")
+    let indices = list_dir_safe(reg_src)
+    let folder_name = "${name}-${version}"
+    for i in 0u64..std.num.min(indices.len(), 8u64) {
+        let cand = cp.core.join_path(cp.core.join_path(cp.core.join_path(reg_src, indices[i].name), folder_name), "Cargo.toml")
+        if read_cargo_toml_description(cand) is .Some(d) {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+priv fn format_cargo_why_here(source: str) -> str {
+    if source.starts_with("path+file://") {
+        "Asked for by you (local path)"
+    } else if source.starts_with("git+") {
+        "Asked for by you (git)"
+    } else {
+        "Asked for by you (cargo install)"
+    }
+}
+
+/// Discovers Python packages directly from `.dist-info/METADATA` files in `site_dirs`.
+priv fn scan_pip_packages_from_site_dirs(site_dirs: Vec<str>, now_ns: i64) -> Vec<cp.core.InstalledPkg> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<cp.core.InstalledPkg> = []
+    let seen = Set.new<str>()
+    let scanned: u64 = 0u64
+    for si in 0u64..site_dirs.len() {
+        let sdir = site_dirs[si]
+        if !is_dir_safe(sdir) { continue }
+        let entries = list_dir_safe(sdir)
+        for ei in 0u64..entries.len() {
+            if scanned >= PIP_DIST_INFO_MAX { break }
+            let en = entries[ei].name
+            if !en.ends_with(".dist-info") { continue }
+            scanned += 1u64
+            let di_dir = cp.core.join_path(sdir, en)
+            let .Some(raw) = pkg_read_bounded(cp.core.join_path(di_dir, "METADATA"), PIP_METADATA_MAX) else { continue }
+            let (name, version, summary, _) = parse_pip_metadata_full(raw)
+            if name.is_empty() { continue }
+            let norm = normalize_pip_name(name)
+            if seen.contains(norm) { continue }
+            seen.insert(norm.clone())
+            let is_core = norm == "pip" || norm == "setuptools" || norm == "wheel"
+            out.push(cp.core.InstalledPkg {
+                name: name.clone(),
+                version,
+                description: if summary.is_empty() { "Python package" } else { summary },
+                tool: .Pip,
+                why_here: if is_core { "Bundled with Python toolchain" } else { "Asked for by you (pip)" },
+                is_app: false,
+                you_installed: !is_core,
+                installed_str: "",
+                size_bytes: 0u64,
+                install_path: di_dir,
+                uninstall_cmd: "pip3 uninstall -y ${name}",
+                has_duplicate: false,
+                not_run_lately: false,
+                cache_bytes: 0u64,
+            })
+        }
+    }
+    if !out.is_empty() {
+        enrich_pip_packages_from_site_dirs(mut out, site_dirs, now_ns)
+    }
+    out
+}
+
+/// Scans global npm packages directly from `<npm_root>/*/package.json` and `<npm_root>/@*/*/package.json`.
+priv fn scan_npm_from_root(npm_root: str, now_ns: i64) -> Vec<cp.core.InstalledPkg> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<cp.core.InstalledPkg> = []
+    if npm_root.is_empty() || !is_dir_safe(npm_root) {
+        return out
+    }
+    let pkg_dirs: Vec<(str, str)> = []
+    let top = list_dir_safe(npm_root)
+    for i in 0u64..std.num.min(top.len(), 200u64) {
+        let name = top[i].name
+        if name.starts_with(".") { continue }
+        let full = cp.core.join_path(npm_root, name)
+        if !is_dir_safe(full) { continue }
+        if name.starts_with("@") {
+            let subs = list_dir_safe(full)
+            for si in 0u64..std.num.min(subs.len(), 100u64) {
+                let sname = subs[si].name
+                if sname.starts_with(".") { continue }
+                let sfull = cp.core.join_path(full, sname)
+                if is_dir_safe(sfull) {
+                    pkg_dirs.push(("${name}/${sname}", sfull))
+                }
+            }
+        } else {
+            pkg_dirs.push((name.clone(), full))
+        }
+    }
+    for i in 0u64..pkg_dirs.len() {
+        let (name, dir) = pkg_dirs[i]
+        let pj_path = cp.core.join_path(dir, "package.json")
+        let .Some(raw) = pkg_read_bounded(pj_path, PKG_META_FILE_MAX) else { continue }
+        let version = ""
+        let description = "Global npm package"
+        if (try std.json.Doc.parse(raw)) is .Ok(doc) {
+            let root = doc.root()
+            if root.is_object() {
+                if root.get("version") is .Some(vn) { version = vn.as_str() ?? "" }
+                if root.get("description") is .Some(dn) {
+                    if dn.as_str() is .Some(ds) && !ds.trim().is_empty() {
+                        description = ds.trim()
+                    }
+                }
+            }
+        }
+        let installed_str = ""
+        let not_run_lately = false
+        if stat_safe(dir) is .Some(st) {
+            installed_str = cp.core.format_date_ns_local(st.modified.ns)
+            if st.modified.ns > 0i64 && now_ns > st.modified.ns && (now_ns - st.modified.ns) > ninety_days_ns() {
+                not_run_lately = true
+            }
+        }
+        let size_bytes = bounded_dir_size(dir, 3u64, 120u64)
+        out.push(cp.core.InstalledPkg {
+            name: name.clone(),
+            version,
+            description,
+            tool: .Npm,
+            why_here: "Asked for by you (npm -g)",
+            is_app: false,
+            you_installed: true,
+            installed_str,
+            size_bytes,
+            install_path: dir.clone(),
+            uninstall_cmd: "npm uninstall -g ${name}",
+            has_duplicate: false,
+            not_run_lately,
+            cache_bytes: 0u64,
+        })
+    }
+    enrich_npm_packages(mut out, npm_root)
+    out
+}
+
+/// Instant pure-local-file scan (zero subprocesses): Homebrew Cellar/Caskroom + `INSTALL_RECEIPT.json`
+/// + `.brew/*.rb`, Cargo `.crates2.json` + local `Cargo.toml`, and Go bins.
+pub fn scan_installed_packages_local(home: str) -> (Vec<cp.core.ToolSummary>, Vec<cp.core.InstalledPkg>) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns = std.time.wall_ns()
+    let prefix = find_brew_prefix()
+    let apps = collect_app_names(home)
+    let size_budget: u64 = 2400u64
+    let brew_pkgs = scan_brew_dirs_fallback(prefix, apps, now_ns, mut size_budget)
+    let brew_meta = BrewMetaMap {}
+    enrich_brew_from_local_cellar(prefix, brew_pkgs, mut brew_meta)
+    apply_brew_metadata(mut brew_pkgs, brew_meta, Set.new<str>())
+    let brew_cache_total = attach_brew_cache(home, mut brew_pkgs)
+
+    let cargo_pkgs = scan_cargo_packages(home, now_ns)
+    let go_pkgs = scan_go_packages(home, now_ns)
+
+    let all: Vec<cp.core.InstalledPkg> = []
+    for i in 0u64..brew_pkgs.len() { all.push(brew_pkgs[i].clone()) }
+    for i in 0u64..cargo_pkgs.len() { all.push(cargo_pkgs[i].clone()) }
+    for i in 0u64..go_pkgs.len() { all.push(go_pkgs[i].clone()) }
+
+    mark_cross_tool_duplicates(mut all)
+    let summaries = build_tool_summaries(all, brew_cache_total, 0u64, 0u64)
+    (summaries, all)
+}
+
+/// Parallel completion pass: runs ONE `npm root -g`, ONE `python3` site-packages query, and ONE
+/// `brew info --json=v2 --installed` concurrently off the UI thread, reads local `package.json` and
+/// `.dist-info/METADATA` files, and merges into `base_pkgs`.
+pub fn scan_installed_packages_complete(
+    home: str,
+    move base_pkgs: Vec<cp.core.InstalledPkg>,
+) -> (Vec<cp.core.ToolSummary>, Vec<cp.core.InstalledPkg>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now_ns = std.time.wall_ns()
+    let timeout_ns: u64 = 6_000_000_000u64
+
+    let need_brew_bulk = for i in 0u64..base_pkgs.len() {
+        if base_pkgs[i].tool == .Homebrew {
+            if base_pkgs[i].description.is_empty()
+                || base_pkgs[i].description == "Homebrew Cask application"
+                || base_pkgs[i].description == "Homebrew formula"
+            {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+
+    let specs: Vec<CmdSpec> = [
+        CmdSpec { program: "npm", args: ["root", "-g"] },
+        CmdSpec { program: "python3", args: ["-c", "import site; print('\\n'.join(dict.fromkeys([*site.getsitepackages(), site.getusersitepackages()])))"] },
+    ]
+    if need_brew_bulk {
+        specs.push(CmdSpec { program: "brew", args: ["info", "--json=v2", "--installed"] })
+    }
+    let outs = run_cmds_parallel(specs, 3u64, timeout_ns, true)
+
+    let all = move base_pkgs
+    if need_brew_bulk && outs.len() > 2u64 && outs[2] is .Some(raw_info) {
+        let meta = parse_brew_info_v2(raw_info)
+        apply_brew_metadata(mut all, meta, Set.new<str>())
+    }
+
+    let npm_root = if outs.len() > 0u64 && outs[0] is .Some(raw_root) {
+        parse_npm_root_output(raw_root)
+    } else {
+        ""
+    }
+    let npm_pkgs = scan_npm_from_root(npm_root, now_ns)
+    let npm_cache_total = bounded_dir_size(cp.core.join_path(home, ".npm/_cacache"), 2u64, 400u64)
+    if npm_cache_total > 0u64 && !npm_pkgs.is_empty() {
+        npm_pkgs[0].cache_bytes += npm_cache_total
+    }
+
+    let pip_pkgs: Vec<cp.core.InstalledPkg> = if outs.len() > 1u64 && outs[1] is .Some(raw_sites) {
+        let site_dirs = parse_site_dirs_output(raw_sites)
+        scan_pip_packages_from_site_dirs(site_dirs, now_ns)
+    } else {
+        []
+    }
+    let pip_cache_total = bounded_dir_size(cp.core.join_path(home, "Library/Caches/pip"), 2u64, 400u64)
+    if pip_cache_total > 0u64 && !pip_pkgs.is_empty() {
+        pip_pkgs[0].cache_bytes += pip_cache_total
+    }
+
+    for i in 0u64..npm_pkgs.len() { all.push(npm_pkgs[i].clone()) }
+    for i in 0u64..pip_pkgs.len() { all.push(pip_pkgs[i].clone()) }
+
+    let brew_cache_total = bounded_dir_size(cp.core.join_path(home, "Library/Caches/Homebrew"), 3u64, 1500u64)
+    mark_cross_tool_duplicates(mut all)
+    let summaries = build_tool_summaries(all, brew_cache_total, npm_cache_total, pip_cache_total)
+    (summaries, all)
+}

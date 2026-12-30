@@ -1,0 +1,479 @@
+namespace crimsonpath
+
+// Continuity Camera ("Import from iPhone or iPad") integration.
+// AppKit builds the nearby-device submenu for NSMenuItemImportFromDeviceIdentifier;
+// this module tracks active-folder writability, renders the custom folder empty-space
+// context menu and toolbar popover entry point, and records imported files with selection + undo.
+
+pub enum DeviceImportMsg {
+    OpenFolderContextMenu { pane: u64, x: f32, y: f32 }
+    CloseFolderContextMenu
+    OpenNativeImportMenu { x: f32, y: f32 }
+}
+
+pub struct DeviceImportState {
+    pub folder_menu_open: bool = false
+    pub folder_menu_x: f32 = 0.0
+    pub folder_menu_y: f32 = 0.0
+    pub folder_menu_pane: u64 = 0u64
+    pub active_writable: bool = false
+    pub synced_once: bool = false
+    pub last_sync_dir: str = ""
+    pub last_sync_allowed: bool = false
+    pub last_sync_cg_wid: i32 = 0
+    pub pending_popup: Option<(f32, f32)> = .None
+    pub pending_popup_defer: u8 = 0u8
+    pub pending_menu_info_refresh: bool = false
+    pub pending_test_pasteboard: Option<str> = .None
+    pub last_test_pasteboard_ok: bool = false
+    pub last_test_pasteboard_seq: u64 = 0u64
+    pub last_imported_paths: Vec<str> = []
+    pub last_menu_info: str = ""
+}
+
+extern service CpImport {
+    fn init() -> i32 = "cp_import_init"
+    fn ensure_file_menu() -> i32 = "cp_import_ensure_file_menu"
+    fn sync(cg_wid: i32, dir: [u8], writable: i32) -> i32 = "cp_import_sync"
+    fn dir_writable(dir: [u8]) -> i32 = "cp_import_dir_writable"
+    fn popup_menu(cg_wid: i32, x: f32, y: f32) -> i32 = "cp_import_popup_menu"
+    fn take_imported(mut out_buf: [u8], mut out_cg_wid: i32) -> i32 = "cp_import_take_imported"
+    fn menu_info(cg_wid: i32, mut out_buf: [u8]) -> i32 = "cp_import_menu_info"
+    fn test_pasteboard(cg_wid: i32, kind: [u8]) -> i32 = "cp_import_test_pasteboard"
+}
+
+priv fn device_import_clean_path(path: str) -> str {
+    let p = path.trim()
+    while p.len() > 1u64 && p.ends_with("/") {
+        p = p[0u64..(p.len() - 1u64)].clone()
+    }
+    p
+}
+
+priv fn device_import_local_trash_dir(s: AppState) -> str {
+    let base = if !s.db_path.trim().is_empty() {
+        cp.core.path_parent(s.db_path)
+    } else if !s.home_dir.trim().is_empty() {
+        cp.core.join_path(s.home_dir, ".crimsonpath")
+    } else {
+        "/tmp/crimsonpath"
+    }
+    cp.core.join_path(base, "Trash")
+}
+
+/// Returns true iff `path` is a real, non-Trash, non-virtual directory eligible for device import.
+pub fn device_import_is_path_allowed(path: str, home_dir: str, local_trash: str) -> bool {
+    let p = device_import_clean_path(path)
+    if p.is_empty() || is_virtual_finder_path(p) || p == "/Volumes" {
+        return false
+    }
+    let home = device_import_clean_path(home_dir)
+    if !home.is_empty() {
+        let mac_trash = device_import_clean_path(cp.core.join_path(home, ".Trash"))
+        if p == mac_trash || p.starts_with("${mac_trash}/") {
+            return false
+        }
+    }
+    let lt = device_import_clean_path(local_trash)
+    if !lt.is_empty() && (p == lt || p.starts_with("${lt}/")) {
+        return false
+    }
+    true
+}
+
+/// Returns whether the active tab/pane can receive Continuity Camera imports.
+pub fn device_import_can_offer(s: AppState) -> bool {
+    if s.active_tab != .Folder {
+        return false
+    }
+    let .Some(pane) = active_pane_view(s) else { return false }
+    if !device_import_is_path_allowed(pane.path, s.home_dir, device_import_local_trash_dir(s)) {
+        return false
+    }
+    if s.import_state.synced_once && s.import_state.last_sync_dir == pane.path {
+        return s.import_state.active_writable
+    }
+    true
+}
+
+/// Computes the next non-colliding filename (`Photo.jpg`, `Photo 2.jpg`, `Scan.pdf`, `Sketch.png`).
+pub fn device_import_unique_name(existing: Vec<str>, stem: str, ext: str) -> str {
+    let base_stem = if stem.trim().is_empty() { "Photo" } else { stem.trim() }
+    let base_ext = cp.core.ascii_lower(ext.trim())
+    let first = if base_ext.is_empty() { base_stem.clone() } else { "${base_stem}.${base_ext}" }
+    if !existing.contains(first) {
+        return first
+    }
+    for n in 2u64..10000u64 {
+        let cand = if base_ext.is_empty() { "${base_stem} ${n}" } else { "${base_stem} ${n}.${base_ext}" }
+        if !existing.contains(cand) {
+            return cand
+        }
+    }
+    first
+}
+
+priv fn device_import_active_cg_wid(s: AppState) -> i32 {
+    if s.win_mgr.initialized {
+        if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) {
+            let wcg = s.win_mgr.windows[wi].cg_wid
+            if wcg > 0 { return wcg }
+        }
+    }
+    s.mac_cg_wid
+}
+
+/// Records newly imported files on disk: refreshes panes, selects the new file(s),
+/// scrolls them into view, and pushes an undoable record onto the existing undo stack.
+pub fn device_import_record_files(mut s: AppState, paths: Vec<str>) needs { std.sys.Fs } {
+    let existing: Vec<str> = []
+    for p in paths {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() && (try std.sys.Fs.stat(trimmed)).is_ok() {
+            existing.push(trimmed)
+        }
+    }
+    if existing.is_empty() {
+        return
+    }
+
+    s.import_state.last_imported_paths = existing.clone()
+    cloud_dir_cache_clear(mut s)
+    let prev_nr = s.cloud.native_ready
+    s.cloud.native_ready = false
+    if s.win_mgr.initialized && !s.win_mgr.windows.is_empty() {
+        refresh_all_windows_active_tabs(mut s)
+    } else {
+        refresh_all_panes(mut s)
+    }
+    s.cloud.native_ready = prev_nr
+    if prev_nr {
+        cloud_schedule_async_meta(mut s, s.active_pane_idx)
+    }
+    s.win_mgr.dirty_all_windows = true
+
+    if s.active_pane_idx < s.panes.len() {
+        let pdir = device_import_clean_path(s.panes[s.active_pane_idx].path)
+        let sel: Vec<str> = []
+        for fp in existing {
+            if device_import_clean_path(cp.core.path_parent(fp)) == pdir {
+                sel.push(fp.clone())
+            }
+        }
+        if !sel.is_empty() {
+            let first_sel = sel[0u64].clone()
+            s.panes[s.active_pane_idx].selected_paths = sel
+            browser_ensure_path_visible(mut s, s.active_pane_idx, first_sel)
+        }
+    }
+
+    let ops: Vec<cp.core.UndoFileOp> = []
+    for fp in existing {
+        ops.push(.CopyCreated { created: fp.clone() })
+    }
+    let label = if existing.len() == 1u64 {
+        "Import ${cp.core.path_basename(existing[0u64])}"
+    } else {
+        "Import ${existing.len()} items"
+    }
+    undo_record_push(mut s, cp.core.UndoRecord {
+        label: label.clone(),
+        ops: move ops,
+        created_ns: s.now_ns,
+    })
+    capture_pending_undo_fingerprints(mut s)
+
+    s.status_toast = if existing.len() == 1u64 {
+        "Imported ${cp.core.path_basename(existing[0u64])}"
+    } else {
+        "Imported ${existing.len()} items from device"
+    }
+    s.toast_can_undo = true
+}
+
+pub fn device_import_take_ready_popup(mut st: DeviceImportState) -> Option<(f32, f32)> {
+    if st.pending_popup is .Some((px, py)) {
+        if st.pending_popup_defer > 0u8 {
+            st.pending_popup_defer -= 1u8
+            return .None
+        }
+        st.pending_popup = .None
+        return .Some((px, py))
+    }
+    .None
+}
+
+pub fn handle_device_import_msg(mut s: AppState, move msg: DeviceImportMsg) {
+    match move msg {
+        .OpenFolderContextMenu { pane, x, y } => {
+            if pane < s.panes.len() {
+                s.active_pane_idx = pane
+            }
+            s.layout_popover_open = false
+            s.layout_submenu = 0u8
+            s.ctx_menu_open = false
+            s.ctx_switch_layer = 0u8
+            s.ctx_switch_sidebar_path = .None
+            s.import_state.folder_menu_open = true
+            s.import_state.folder_menu_pane = pane
+            s.import_state.folder_menu_x = x
+            s.import_state.folder_menu_y = y
+        }
+        .CloseFolderContextMenu => {
+            s.import_state.folder_menu_open = false
+            s.ctx_switch_layer = 0u8
+            s.ctx_switch_sidebar_path = .None
+        }
+        .OpenNativeImportMenu { x, y } => {
+            let defer_one = s.layout_popover_open || s.import_state.folder_menu_open || s.ctx_menu_open
+            close_transient_menus(mut s)
+            if device_import_can_offer(s) {
+                s.import_state.pending_popup = .Some((x, y))
+                s.import_state.pending_popup_defer = if defer_one { 1u8 } else { 0u8 }
+            }
+        }
+    }
+}
+
+/// Syncs active-folder writability and responder state to AppKit, and flushes any pending
+/// native Continuity Camera popup or private-pasteboard QA test.
+pub fn sync_device_import_for_window(mut s: AppState) -> bool needs { CpImport } {
+    let cg_wid = device_import_active_cg_wid(s)
+    let dir = if s.active_tab == .Folder { active_pane_path(s) } else { "" }
+    let allowed = s.active_tab == .Folder
+        && device_import_is_path_allowed(dir, s.home_dir, device_import_local_trash_dir(s))
+
+    if !s.import_state.synced_once
+        || s.import_state.last_sync_dir != dir
+        || s.import_state.last_sync_allowed != allowed
+        || s.import_state.last_sync_cg_wid != cg_wid
+    {
+        let db = std.bytes.of_str(dir)
+        let rc = CpImport.sync(cg_wid, db.view_of(), if allowed { 1 } else { 0 })
+        s.import_state.synced_once = true
+        s.import_state.last_sync_dir = dir
+        s.import_state.last_sync_allowed = allowed
+        s.import_state.last_sync_cg_wid = cg_wid
+        s.import_state.active_writable = rc != 0
+    } else {
+        let _ = CpImport.ensure_file_menu()
+    }
+
+    let did_work = false
+    if s.import_state.pending_popup.is_some() {
+        match device_import_take_ready_popup(mut s.import_state) {
+            .Some((px, py)) => {
+                let _ = CpImport.popup_menu(cg_wid, px, py)
+                did_work = true
+            }
+            .None => {
+                // Deferred 1 frame so any dismissed overlay renders cleanly before modal NSMenu tracking.
+                did_work = true
+            }
+        }
+    }
+
+    if std.mem.take(mut s.import_state.pending_test_pasteboard) is .Some(kind) {
+        let kb = std.bytes.of_str(kind)
+        let ok = CpImport.test_pasteboard(cg_wid, kb.view_of()) > 0
+        s.import_state.last_test_pasteboard_ok = ok
+        s.import_state.last_test_pasteboard_seq += 1u64
+        did_work = true
+    }
+
+    if s.import_state.pending_menu_info_refresh {
+        s.import_state.pending_menu_info_refresh = false
+        let ibuf = std.Vec.zeroed_u8(256u64)
+        let n = CpImport.menu_info(cg_wid, mut ibuf.view_of_mut())
+        if n > 0 {
+            s.import_state.last_menu_info = std.text.from_utf8_lossy(ibuf.view_of()[..n.to_u64()])
+        } else {
+            s.import_state.last_menu_info = ""
+        }
+        did_work = true
+    }
+
+    did_work
+}
+
+/// Drains files delivered asynchronously via `readSelectionFromPasteboard:` and applies
+/// selection + undo registration in the target window.
+pub fn drain_device_import_events(
+    mut state: AppState,
+    mut r: ui.app.Runner<WinId, AppMsg>,
+) needs { std.sys.Fs, CpImport } {
+    ensure_win_mgr_init(mut state)
+    let buf = std.Vec.zeroed_u8(16384u64)
+    let cg_wid: i32 = 0
+    let any = false
+
+    loop {
+        cg_wid = 0
+        let n = CpImport.take_imported(mut buf.view_of_mut(), mut cg_wid)
+        if n <= 0 {
+            break
+        }
+        let target_wid = find_window_by_cg_wid(state, cg_wid) ?? state.win_mgr.focused_win
+        if find_window_idx(state, target_wid).is_some() {
+            activate_window_into_state(mut state, target_wid)
+        }
+        let raw = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        let paths: Vec<str> = []
+        for line in raw.split("\n") {
+            let t = line.trim()
+            if !t.is_empty() {
+                paths.push(t)
+            }
+        }
+        if !paths.is_empty() {
+            device_import_record_files(mut state, paths)
+            any = true
+        }
+    }
+
+    if any {
+        let fw = state.win_mgr.focused_win
+        if find_window_idx(state, fw).is_some() {
+            activate_window_into_state(mut state, fw)
+        }
+        r.invalidate_all()
+        r.wake_now()
+    }
+}
+
+// ---------- Custom-Drawn UI Entry Points ----------
+
+priv fn import_menu_row(mut v: ui.View<AppMsg>, th: Theme, key: str, label: str, move msg: AppMsg) {
+    let style = v.style(ui.Style {
+        hover_bg: .Some(th.accent),
+        color: .Some(th.text),
+        hover_color: .Some(th.on_accent),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 3.0),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        text_align: .Some(.Left),
+    })
+    v.button_box(key, label, ui.Sizing.fill(), ui.Sizing.fixed(24.0), style, move msg)
+}
+
+priv fn import_menu_gap(mut v: ui.View<AppMsg>, th: Theme, key: str) {
+    v.col(key, ui.Box { h: ui.Sizing.fixed(11.0), justify: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        chrome_rule(mut v, th)
+    }
+}
+
+/// Custom-drawn context menu for right-clicking empty space inside a folder.
+/// The "Import from iPhone or iPad" row opens a native NSMenu containing the AppKit
+/// `NSMenuItemImportFromDeviceIdentifier` item so AppKit populates nearby devices.
+pub fn draw_folder_empty_context_menu(s: AppState, mut v: ui.View<AppMsg>) {
+    let switching = s.ctx_switch_layer == 2u8
+    if !s.import_state.folder_menu_open && !switching {
+        return
+    }
+    let th = s.theme
+    v.stack("folder_empty_ctx_layer", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true }), h: ui.Sizing.fill() }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Import(.CloseFolderContextMenu))
+        v.rect("dismiss", ui.Box { h: ui.Sizing.fill() })
+        v.on_click(.Import(.CloseFolderContextMenu))
+        v.on_input { move ev => context_dismiss_reply(ev, .FolderEmpty, switching) }
+        if s.import_state.folder_menu_open {
+            let can_import = device_import_can_offer(s)
+            let pane_path = active_pane_path(s)
+            let is_real_dir = !pane_path.is_empty() && !is_virtual_finder_path(pane_path)
+            // shortcut: offered whenever the shared pasteboard is live in a writable folder, not only when it holds files
+            let has_clip = can_import && (s.copy_jobs.native_ready || !s.clipboard_paths.is_empty())
+            let rows: u64 = 3u64
+                + (if can_import { 2u64 } else { 0u64 })
+                + (if has_clip { 1u64 } else { 0u64 })
+                + (if is_real_dir { 2u64 } else { 0u64 })
+            let gaps: u64 = (if can_import || has_clip { 1u64 } else { 0u64 })
+                + (if is_real_dir { 1u64 } else { 0u64 })
+                + (if can_import { 1u64 } else { 0u64 })
+            let w = std.num.max(1.0, std.num.min(254.0, s.win_w - 12.0))
+            let h = std.num.max(1.0, std.num.min(rows.to_f32() * 24.0 + gaps.to_f32() * 11.0 + 14.0, s.win_h - 12.0))
+            let x = std.num.clamp(s.import_state.folder_menu_x, 6.0, std.num.max(6.0, s.win_w - w - 6.0))
+            let y = std.num.clamp(s.import_state.folder_menu_y, 6.0, std.num.max(6.0, s.win_h - h - 6.0))
+            let import_row_y = y + 6.0 + (rows - 1u64).to_f32() * 24.0 + gaps.to_f32() * 11.0
+            let panel = native_menu_panel_style(mut v, th)
+            v.col("placement", ui.Box { h: ui.Sizing.fill(), pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                v.col("folder_menu", ui.Box { style: panel, w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), pad: ui.Insets.xy(6.0, 6.0) }) { mut v =>
+                    v.scroll("actions", ui.Box { h: ui.Sizing.fill() }) { mut v =>
+                        if can_import {
+                            import_menu_row(mut v, th, "new_folder", "New Folder", .OpenNewFolderModal)
+                        }
+                        if has_clip { import_menu_row(mut v, th, "paste", "Paste Items", .PasteIntoActive) }
+                        if can_import || has_clip { import_menu_gap(mut v, th, "gap_new") }
+                        if is_real_dir {
+                            import_menu_row(mut v, th, "terminal", "Open in ${devtools_terminal_label(s)} (⌥⇧⌘T)", .Devtools(.OpenInTerminal(.None)))
+                            import_menu_row(mut v, th, "editor", "Open in ${devtools_editor_label(s)} (⌥⇧⌘E)", .Devtools(.OpenInEditor(.None)))
+                            import_menu_gap(mut v, th, "gap_dev")
+                        }
+                        import_menu_row(mut v, th, "get_info", "Get Info", .OpenGetInfo { paths: [pane_path.clone()] })
+                        import_menu_row(mut v, th, "view_options", "View Options…", .ToggleLayoutPopover)
+                        import_menu_row(mut v, th, "toggle_hidden", if s.settings.show_hidden { "Hide Hidden Files" } else { "Show Hidden Files" }, .ToggleShowHidden)
+                        if can_import {
+                            import_menu_gap(mut v, th, "gap_import")
+                            import_menu_row(mut v, th, "import_from_device", "Import from iPhone or iPad  ›", .Import(.OpenNativeImportMenu { x: x + 8.0, y: import_row_y }))
+                        }
+                    }
+                }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Key { key: .Escape, .. } => .Send(.Import(.CloseFolderContextMenu)),
+                        .Down { button: .Left, .. } => .Take,
+                        .Down { button: .Right, .. } => .Take,
+                        .Up { button: .Right } => .Take,
+                        _ => .Pass,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Native menu row entry point inside the toolbar "…" More menu (shown only in writable folders).
+pub fn device_import_draw_layout_row(s: AppState, anchor_x: f32, anchor_y: f32, mut v: ui.View<AppMsg>) {
+    if !device_import_can_offer(s) {
+        return
+    }
+    let th = s.theme
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(th.accent),
+        radius: 6.0,
+        clip_children: true,
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(th.text),
+        hover_color: .Some(th.on_accent),
+        inherit_hover: true,
+        text_trim: .Cap,
+        text_align: .Some(.Left),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+    })
+    let chev_st = v.style(ui.Style {
+        color: .Some(th.text_secondary),
+        hover_color: .Some(th.on_accent),
+        inherit_hover: true,
+    })
+    v.row("import_from_device", ui.Box { style: row_st, h: ui.Sizing.fixed(24.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 2.0) }) { mut v =>
+        v.on_click(.Import(.OpenNativeImportMenu { x: anchor_x, y: anchor_y }))
+        v.row("lead", ui.Box { w: ui.Sizing.fixed(14.0), h: ui.Sizing.fixed(14.0) }) { _ => () }
+        v.text_box("lbl", "Import from iPhone or iPad", ui.Sizing.fill(), ui.Sizing.hug(), lbl_st)
+        v.system_symbol_styled("chev", icon_symbol(.ChevronRight), 12.0, 10.5, ui.FACE_SEMIBOLD, ui.IconTint.StyleInk, chev_st)
+    }
+    let cur_sub = s.layout_submenu
+    v.on_input { move ev =>
+        match ev.kind {
+            .Move if cur_sub != 0u8 => .Send(.SetLayoutSubmenu(0u8)),
+            _ => .Pass,
+        }
+    }
+}
+
+/// Entry point inside the toolbar "…" More menu (anchors beneath "…" if no row y is supplied).
+pub fn device_import_draw_layout_button(s: AppState, mut v: ui.View<AppMsg>) {
+    let menu_w = std.num.max(180.0, std.num.min(252.0, s.win_w - 24.0))
+    let menu_x = std.num.max(12.0, s.win_w - 14.0 - menu_w)
+    device_import_draw_layout_row(s, menu_x, 50.0, mut v)
+}

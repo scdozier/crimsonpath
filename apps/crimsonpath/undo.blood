@@ -1,0 +1,1509 @@
+namespace crimsonpath
+
+// Safe multi-level filesystem Undo & Redo engine, conflict preflight, fingerprinting,
+// batch rename, alias creation, tag undo/redo, and native Edit menu / NSUndoManager sync.
+
+@derive(Copy, Eq, Show)
+pub enum BatchRenameMode {
+    Replace
+    AddBefore
+    AddAfter
+    Format
+}
+
+pub enum UndoMsg {
+    OpenBatchRename
+    CloseBatchRename
+    SetBatchMode(BatchRenameMode)
+    SetBatchFind(str)
+    SetBatchReplace(str)
+    SetBatchAdd(str)
+    SetBatchFormatBase(str)
+    SetBatchFormatStart(str)
+    ConfirmBatchRename
+    PasteMoveIntoActive
+}
+
+@derive(Eq, Show)
+pub struct FileEntryFp {
+    pub rel: str = ""
+    pub kind: u8 = 0u8
+    pub size: u64 = 0u64
+    pub modified_ns: i64 = 0i64
+    pub content_hash: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct FileFingerprint {
+    pub kind: u8 = 0u8
+    pub size: u64 = 0u64
+    pub modified_ns: i64 = 0i64
+    pub content_hash: u64 = 0u64
+    pub dir_entries: Vec<FileEntryFp> = []
+    pub dir_truncated: bool = false
+}
+
+pub struct UndoRecordMeta {
+    pub fingerprints: Map<str, FileFingerprint> = Map.new()
+    pub write_next_bytes: Map<str, Vec<u8>> = Map.new()
+}
+
+pub struct UndoState {
+    pub next_id: u64 = 1u64
+    pub meta: Map<u64, UndoRecordMeta> = Map.new()
+    pub unfingerprinted_ids: Vec<u64> = []
+    pub pending_tag_updates: Vec<(str, str)> = []
+    pub pending_alias_srcs: Vec<str> = []
+    pub pending_alias_upgrades: Vec<(u64, str, str)> = []
+    pub text_field_focused: bool = false
+    pub menu_synced: bool = false
+    pub last_sync_can_undo: bool = false
+    pub last_sync_undo_name: str = ""
+    pub last_sync_can_redo: bool = false
+    pub last_sync_redo_name: str = ""
+    pub last_sync_text_focused: bool = false
+    pub last_menu_undo_title: str = "Undo"
+    pub last_menu_redo_title: str = "Redo"
+    pub last_menu_undo_enabled: bool = false
+    pub last_menu_redo_enabled: bool = false
+    pub last_ns_undo_title: str = "Undo"
+    pub last_ns_redo_title: str = "Redo"
+
+    // Batch Rename modal state
+    pub batch_rename_open: bool = false
+    pub batch_paths: Vec<str> = []
+    pub batch_mode: BatchRenameMode = .Replace
+    pub batch_find: str = ""
+    pub batch_replace: str = ""
+    pub batch_add: str = ""
+    pub batch_format_base: str = "Item"
+    pub batch_format_start: str = "1"
+}
+
+const UNDO_MAX_FP_ENTRIES: u64 = 4096u64
+
+// ---------- Fingerprinting & Safe Filesystem Primitives ----------
+
+@overflow(wrap)
+priv fn fnv1a_bytes(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fnv1a_u64_pair(a: u64, b: u64) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = (h ^ a) * 1099511628211u64
+    h = (h ^ b) * 1099511628211u64
+    h
+}
+
+priv fn undo_lstat_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    (try std.sys.Fs.stat(path)).is_ok()
+}
+
+priv fn undo_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return false }
+    if st.kind == .Dir { return true }
+    if st.kind == .Symlink {
+        let .Ok(tst) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return false }
+        return tst.kind == .Dir
+    }
+    false
+}
+
+priv fn stat_kind_code(k: std.sys.FileKind) -> u8 {
+    match k {
+        .File => 1u8
+        .Dir => 2u8
+        .Symlink => 3u8
+        .Other => 4u8
+    }
+}
+
+priv fn hash_file_or_link(path: str, st: std.sys.Stat) -> u64 needs { std.sys.Fs } {
+    match st.kind {
+        // Size and time only: reading contents would stall on large files and download iCloud ones.
+        .File => fnv1a_u64_pair(st.len, st.modified.ns.to_u64())
+        .Symlink => {
+            if (try std.sys.Fs.read_link(path)) is .Ok(target) {
+                let tb = std.bytes.of_str(target)
+                return fnv1a_bytes(tb.view_of())
+            }
+            0u64
+        }
+        .Dir | .Other => 0u64
+    }
+}
+
+priv fn walk_dir_fingerprint(
+    base: str,
+    prefix: str,
+    mut out: Vec<FileEntryFp>,
+    mut truncated: bool,
+) needs { std.sys.Fs } {
+    if truncated { return }
+    let .Ok(items) = try std.sys.Fs.list(base) else { return }
+    let names: Vec<str> = Vec.with_capacity(items.len())
+    for it in items {
+        names.push(it.name.clone())
+    }
+    names.sort()
+    for name in names {
+        if out.len() >= UNDO_MAX_FP_ENTRIES {
+            truncated = true
+            return
+        }
+        let child = cp.core.join_path(base, name)
+        let rel = if prefix.is_empty() { name.clone() } else { "${prefix}/${name}" }
+        let .Ok(st) = try std.sys.Fs.stat(child) else { continue }
+        let h = hash_file_or_link(child, st)
+        out.push(FileEntryFp {
+            rel: rel.clone(),
+            kind: stat_kind_code(st.kind),
+            size: st.len,
+            modified_ns: st.modified.ns,
+            content_hash: h,
+        })
+        if st.kind == .Dir {
+            walk_dir_fingerprint(child, rel, mut out, mut truncated)
+            if truncated { return }
+        }
+    }
+}
+
+pub fn capture_file_fingerprint(path: str) -> Option<FileFingerprint> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return .None }
+    let h = hash_file_or_link(path, st)
+    let entries: Vec<FileEntryFp> = []
+    let truncated = false
+    if st.kind == .Dir {
+        walk_dir_fingerprint(path, "", mut entries, mut truncated)
+    }
+    .Some(FileFingerprint {
+        kind: stat_kind_code(st.kind),
+        size: st.len,
+        modified_ns: st.modified.ns,
+        content_hash: h,
+        dir_entries: entries,
+        dir_truncated: truncated,
+    })
+}
+
+priv fn fingerprint_matches_disk(path: str, expected: FileFingerprint) -> bool needs { std.sys.Fs } {
+    let .Some(cur) = capture_file_fingerprint(path) else { return false }
+    cur == expected
+}
+
+priv fn copy_tree_safe(src: str, dst: str) needs { std.sys.Fs } fails { cp.fs.FsError } {
+    if undo_lstat_exists(dst) {
+        fail cp.fs.FsError { message: "Destination already exists: ${cp.core.path_basename(dst)}" }
+    }
+    let st = try {
+        std.sys.Fs.stat(src)?
+    } catch {
+        e => fail cp.fs.FsError { message: "Cannot stat '${cp.core.path_basename(src)}': ${e.kind}" }
+    }
+    match st.kind {
+        .File => {
+            let _ = try {
+                std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions {})?
+            } catch {
+                e => fail cp.fs.FsError { message: "Cannot copy '${cp.core.path_basename(src)}': ${e.kind}" }
+            }
+        }
+        .Symlink => {
+            let target = try {
+                std.sys.Fs.read_link(src)?
+            } catch {
+                e => fail cp.fs.FsError { message: "Cannot read symlink '${cp.core.path_basename(src)}': ${e.kind}" }
+            }
+            try {
+                std.sys.Fs.symlink(target, dst)?
+            } catch {
+                e => fail cp.fs.FsError { message: "Cannot recreate symlink '${cp.core.path_basename(dst)}': ${e.kind}" }
+            }
+        }
+        .Dir => {
+            try {
+                std.sys.Fs.create_dir_mode(dst, 493u32)?
+            } catch {
+                e => fail cp.fs.FsError { message: "Cannot create folder '${cp.core.path_basename(dst)}': ${e.kind}" }
+            }
+            let items = try {
+                std.sys.Fs.list(src)?
+            } catch {
+                e => fail cp.fs.FsError { message: "Cannot list folder '${cp.core.path_basename(src)}': ${e.kind}" }
+            }
+            for it in items {
+                copy_tree_safe(cp.core.join_path(src, it.name), cp.core.join_path(dst, it.name))?
+            }
+        }
+        .Other => fail cp.fs.FsError { message: "Unsupported file type: ${cp.core.path_basename(src)}" }
+    }
+}
+
+priv fn move_no_overwrite(src: str, dst: str) needs { std.sys.Fs } fails { cp.fs.FsError } {
+    if !undo_lstat_exists(src) {
+        fail cp.fs.FsError { message: "Missing item '${cp.core.path_basename(src)}'" }
+    }
+    if undo_lstat_exists(dst) {
+        fail cp.fs.FsError { message: "'${cp.core.path_basename(dst)}' already exists at destination" }
+    }
+    let parent = cp.core.path_parent(dst)
+    if !undo_is_dir(parent) {
+        fail cp.fs.FsError { message: "Folder '${cp.core.path_basename(parent)}' no longer exists" }
+    }
+    let rename_res = try std.sys.Fs.rename(src, dst)
+    match rename_res {
+        .Ok(_) => return
+        .Err(e) => {
+            if e.kind is .Other { code } && code == std.os.EXDEV {
+                // checked first so the cleanup below only ever removes our own partial copy
+                if undo_lstat_exists(dst) {
+                    fail cp.fs.FsError { message: "Destination already exists: ${cp.core.path_basename(dst)}" }
+                }
+                let cp_res = try { copy_tree_safe(src, dst)? }
+                if cp_res is .Err(ce) {
+                    if undo_lstat_exists(dst) {
+                        let _ = try std.sys.Fs.remove_tree(dst)
+                    }
+                    fail ce
+                }
+                try {
+                    std.sys.Fs.remove_tree(src)?
+                } catch {
+                    re => fail cp.fs.FsError { message: "Could not remove source after copy: ${re.kind}" }
+                }
+                return
+            }
+            fail cp.fs.FsError { message: "Could not move '${cp.core.path_basename(src)}': ${e.kind}" }
+        }
+    }
+}
+
+// ---------- Action Names & Stack Management ----------
+
+pub fn undo_action_name(rec: cp.core.UndoRecord) -> str {
+    let lbl = rec.label.trim()
+    if lbl.starts_with("Duplicate") { return "Duplicate" }
+    if lbl.starts_with("Copy") { return "Copy" }
+    if lbl.starts_with("Move ") && !lbl.contains("to Trash") { return "Move" }
+    if lbl.starts_with("Batch Rename") { return "Batch Rename" }
+    if lbl.starts_with("Rename") { return "Rename" }
+    if lbl.starts_with("Tidy") { return "Tidy Downloads" }
+    if lbl.starts_with("Make Alias") { return "Make Alias" }
+    if lbl.starts_with("Add Tag") { return "Add Tag" }
+    if lbl.starts_with("Remove Tag") { return "Remove Tag" }
+    if lbl.starts_with("Change Tags") { return "Change Tags" }
+    if lbl.starts_with("Save") { return "Save" }
+    if lbl.starts_with("Import") { return "Import" }
+    if lbl.starts_with("Compress") { return "Compress" }
+    for op in rec.ops {
+        match op {
+            .Trash { .. } => return "Move to Trash"
+            .Move { .. } => return "Move"
+            .Rename { .. } => return "Rename"
+            .CopyItem { .. } | .CopyCreated { .. } => return "Copy"
+            .CreateAlias { .. } => return "Make Alias"
+            .SetTags { .. } => return "Change Tags"
+            .WriteText { .. } => return "Save"
+            .CreateDir { .. } => ()
+        }
+    }
+    for op in rec.ops {
+        if op is .CreateDir { .. } { return "New Folder" }
+    }
+    if !lbl.is_empty() { lbl } else { "File Operation" }
+}
+
+pub fn top_undo_action_name(s: AppState) -> str {
+    if s.undo_stack.is_empty() { return "" }
+    undo_action_name(s.undo_stack[s.undo_stack.len() - 1u64])
+}
+
+pub fn top_redo_action_name(s: AppState) -> str {
+    if s.redo_stack.is_empty() { return "" }
+    undo_action_name(s.redo_stack[s.redo_stack.len() - 1u64])
+}
+
+/// Records an UndoRecord onto `s.undo_stack` and clears `s.redo_stack`.
+/// Ignores empty no-op records and assigns a unique monotonic id so sidecar metadata never collides.
+pub fn undo_record_push(mut s: AppState, move rec: cp.core.UndoRecord) {
+    if rec.ops.is_empty() {
+        return
+    }
+    let id = s.undo.next_id
+    s.undo.next_id += 1u64
+    rec.id = id
+    for dropped in s.redo_stack {
+        let _ = s.undo.meta.remove(dropped.id)
+    }
+    s.redo_stack.clear()
+    s.undo_stack.push(move rec)
+    s.undo.unfingerprinted_ids.push(id)
+}
+
+priv fn capture_meta_for_record(rec: cp.core.UndoRecord) -> UndoRecordMeta needs { std.sys.Fs } {
+    let meta = UndoRecordMeta {}
+    for op in rec.ops {
+        match op {
+            .CopyCreated { created } | .CopyItem { created, .. } => {
+                if capture_file_fingerprint(created) is .Some(fp) {
+                    meta.fingerprints.insert(created.clone(), move fp)
+                }
+            }
+            .CreateAlias { alias_path, .. } => {
+                if capture_file_fingerprint(alias_path) is .Some(fp) {
+                    meta.fingerprints.insert(alias_path.clone(), move fp)
+                }
+            }
+            .WriteText { path, .. } => {
+                if capture_file_fingerprint(path) is .Some(fp) {
+                    meta.fingerprints.insert(path.clone(), move fp)
+                }
+                if (try std.sys.Fs.read(path)) is .Ok(raw) {
+                    meta.write_next_bytes.insert(path.clone(), move raw)
+                }
+            }
+            _ => ()
+        }
+    }
+    meta
+}
+
+/// Captures filesystem fingerprints for any recently pushed undo records.
+/// Called at the end of `update`, `perform_drop`, and `flush_pending_macos_ops` so even callers
+/// using the stable `push_undo(mut s, move rec)` signature automatically get full modification checks.
+pub fn capture_pending_undo_fingerprints(mut s: AppState) needs { std.sys.Fs } {
+    if s.undo.unfingerprinted_ids.is_empty() { return }
+    let ids = std.mem.take(mut s.undo.unfingerprinted_ids)
+    for id in ids {
+        for rec in s.undo_stack {
+            if rec.id == id {
+                let meta = capture_meta_for_record(rec)
+                s.undo.meta.insert(id, move meta)
+                break
+            }
+        }
+    }
+}
+
+// ---------- Simulated Preflight & Safe Undo / Redo Execution ----------
+
+priv fn sim_exists(path: str, vacated: Set<str>, occupied: Set<str>) -> bool needs { std.sys.Fs } {
+    if occupied.contains(path) { return true }
+    if vacated.contains(path) { return false }
+    undo_lstat_exists(path)
+}
+
+priv fn sim_dir_exists(path: str, vacated: Set<str>, occupied_dirs: Set<str>) -> bool needs { std.sys.Fs } {
+    if occupied_dirs.contains(path) { return true }
+    if vacated.contains(path) { return false }
+    undo_is_dir(path)
+}
+
+priv fn preflight_undo(rec: cp.core.UndoRecord, meta_opt: Option<UndoRecordMeta>) -> Option<str> needs { std.sys.Fs } {
+    let vacated = Set.new<str>()
+    let occupied = Set.new<str>()
+    let occupied_dirs = Set.new<str>()
+    let action = undo_action_name(rec)
+
+    let idx = rec.ops.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        match rec.ops[idx] {
+            .Move { from, to } => {
+                let base = cp.core.path_basename(from)
+                if !sim_exists(to, vacated, occupied) {
+                    return .Some("Cannot undo ${action}: '${cp.core.path_basename(to)}' no longer exists")
+                }
+                if sim_exists(from, vacated, occupied) {
+                    return .Some("Cannot undo ${action}: '${base}' already exists at original location")
+                }
+                let parent = cp.core.path_parent(from)
+                if !sim_dir_exists(parent, vacated, occupied_dirs) {
+                    return .Some("Cannot undo ${action}: original folder '${cp.core.path_basename(parent)}' no longer exists")
+                }
+                let was_dir = undo_is_dir(to)
+                vacated.insert(to.clone())
+                let _ = occupied.remove(to)
+                occupied.insert(from.clone())
+                let _ = vacated.remove(from)
+                if was_dir { occupied_dirs.insert(from.clone()) }
+            }
+            .Rename { from, to } => {
+                let base = cp.core.path_basename(from)
+                if !sim_exists(to, vacated, occupied) {
+                    return .Some("Cannot undo ${action}: '${cp.core.path_basename(to)}' no longer exists")
+                }
+                if sim_exists(from, vacated, occupied) {
+                    return .Some("Cannot undo ${action}: '${base}' already exists")
+                }
+                let parent = cp.core.path_parent(from)
+                if !sim_dir_exists(parent, vacated, occupied_dirs) {
+                    return .Some("Cannot undo ${action}: folder '${cp.core.path_basename(parent)}' no longer exists")
+                }
+                let was_dir = undo_is_dir(to)
+                vacated.insert(to.clone())
+                let _ = occupied.remove(to)
+                occupied.insert(from.clone())
+                let _ = vacated.remove(from)
+                if was_dir { occupied_dirs.insert(from.clone()) }
+            }
+            .Trash { original, trashed } => {
+                let base = cp.core.path_basename(original)
+                if !sim_exists(trashed, vacated, occupied) {
+                    return .Some("Cannot undo Move to Trash: '${base}' is no longer in Trash")
+                }
+                if sim_exists(original, vacated, occupied) {
+                    return .Some("Cannot undo Move to Trash: '${base}' already exists at original location")
+                }
+                let parent = cp.core.path_parent(original)
+                if !sim_dir_exists(parent, vacated, occupied_dirs) {
+                    return .Some("Cannot undo Move to Trash: original folder '${cp.core.path_basename(parent)}' no longer exists")
+                }
+                let was_dir = undo_is_dir(trashed)
+                vacated.insert(trashed.clone())
+                let _ = occupied.remove(trashed)
+                occupied.insert(original.clone())
+                let _ = vacated.remove(original)
+                if was_dir { occupied_dirs.insert(original.clone()) }
+            }
+            .CopyCreated { created } | .CopyItem { created, .. } => {
+                let base = cp.core.path_basename(created)
+                if !sim_exists(created, vacated, occupied) {
+                    return .Some("Cannot undo ${action}: '${base}' no longer exists")
+                }
+                if meta_opt is .Some(m) {
+                    if m.fingerprints.get_view(created) is .Some(fp) {
+                        if !fingerprint_matches_disk(created, fp) {
+                            return .Some("Cannot undo ${action}: '${base}' was modified after copying")
+                        }
+                    }
+                }
+                vacated.insert(created.clone())
+                let _ = occupied.remove(created)
+            }
+            .CreateAlias { alias_path, .. } => {
+                let base = cp.core.path_basename(alias_path)
+                if !sim_exists(alias_path, vacated, occupied) {
+                    return .Some("Cannot undo Make Alias: '${base}' no longer exists")
+                }
+                if meta_opt is .Some(m) {
+                    if m.fingerprints.get_view(alias_path) is .Some(fp) {
+                        if !fingerprint_matches_disk(alias_path, fp) {
+                            return .Some("Cannot undo Make Alias: '${base}' was modified after creation")
+                        }
+                    }
+                }
+                vacated.insert(alias_path.clone())
+                let _ = occupied.remove(alias_path)
+            }
+            .CreateDir { dir } => {
+                let base = cp.core.path_basename(dir)
+                if !sim_exists(dir, vacated, occupied) || !undo_is_dir(dir) {
+                    return .Some("Cannot undo ${action}: folder '${base}' no longer exists")
+                }
+                let .Ok(kids) = try std.sys.Fs.list(dir) else {
+                    return .Some("Cannot undo ${action}: cannot inspect folder '${base}'")
+                }
+                for k in kids {
+                    let child = cp.core.join_path(dir, k.name)
+                    if sim_exists(child, vacated, occupied) {
+                        return .Some("Cannot undo ${action}: folder '${base}' is not empty")
+                    }
+                }
+                vacated.insert(dir.clone())
+                let _ = occupied.remove(dir)
+                let _ = occupied_dirs.remove(dir)
+            }
+            .SetTags { path, .. } => {
+                if !sim_exists(path, vacated, occupied) {
+                    return .Some("Cannot undo ${action}: '${cp.core.path_basename(path)}' no longer exists")
+                }
+            }
+            .WriteText { path, .. } => {
+                let base = cp.core.path_basename(path)
+                if !sim_exists(path, vacated, occupied) {
+                    return .Some("Cannot undo Save: '${base}' no longer exists")
+                }
+                if meta_opt is .Some(m) {
+                    if m.fingerprints.get_view(path) is .Some(fp) {
+                        if !fingerprint_matches_disk(path, fp) {
+                            return .Some("Cannot undo Save: '${base}' was modified externally")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn preflight_redo(rec: cp.core.UndoRecord, meta_opt: Option<UndoRecordMeta>) -> Option<str> needs { std.sys.Fs } {
+    let vacated = Set.new<str>()
+    let occupied = Set.new<str>()
+    let occupied_dirs = Set.new<str>()
+    let action = undo_action_name(rec)
+
+    for i in 0u64..rec.ops.len() {
+        match rec.ops[i] {
+            .Move { from, to } => {
+                if !sim_exists(from, vacated, occupied) {
+                    return .Some("Cannot redo ${action}: '${cp.core.path_basename(from)}' no longer exists")
+                }
+                if sim_exists(to, vacated, occupied) {
+                    return .Some("Cannot redo ${action}: '${cp.core.path_basename(to)}' already exists at destination")
+                }
+                let parent = cp.core.path_parent(to)
+                if !sim_dir_exists(parent, vacated, occupied_dirs) {
+                    return .Some("Cannot redo ${action}: destination folder '${cp.core.path_basename(parent)}' no longer exists")
+                }
+                let was_dir = undo_is_dir(from)
+                vacated.insert(from.clone())
+                let _ = occupied.remove(from)
+                occupied.insert(to.clone())
+                let _ = vacated.remove(to)
+                if was_dir { occupied_dirs.insert(to.clone()) }
+            }
+            .Rename { from, to } => {
+                if !sim_exists(from, vacated, occupied) {
+                    return .Some("Cannot redo ${action}: '${cp.core.path_basename(from)}' no longer exists")
+                }
+                if sim_exists(to, vacated, occupied) {
+                    return .Some("Cannot redo ${action}: '${cp.core.path_basename(to)}' already exists")
+                }
+                let parent = cp.core.path_parent(to)
+                if !sim_dir_exists(parent, vacated, occupied_dirs) {
+                    return .Some("Cannot redo ${action}: folder '${cp.core.path_basename(parent)}' no longer exists")
+                }
+                let was_dir = undo_is_dir(from)
+                vacated.insert(from.clone())
+                let _ = occupied.remove(from)
+                occupied.insert(to.clone())
+                let _ = vacated.remove(to)
+                if was_dir { occupied_dirs.insert(to.clone()) }
+            }
+            .Trash { original, trashed } => {
+                if !sim_exists(original, vacated, occupied) {
+                    return .Some("Cannot redo Move to Trash: '${cp.core.path_basename(original)}' no longer exists")
+                }
+                let tdir = cp.core.path_parent(trashed)
+                if !tdir.is_empty() && !sim_dir_exists(tdir, vacated, occupied_dirs) {
+                    // Local trash directory can be recreated if needed, but verify parent is writable on exec.
+                    ()
+                }
+                vacated.insert(original.clone())
+                let _ = occupied.remove(original)
+            }
+            .CopyItem { src, created } => {
+                if !sim_exists(src, vacated, occupied) {
+                    return .Some("Cannot redo ${action}: source '${cp.core.path_basename(src)}' no longer exists")
+                }
+                if sim_exists(created, vacated, occupied) {
+                    return .Some("Cannot redo ${action}: '${cp.core.path_basename(created)}' already exists")
+                }
+                let parent = cp.core.path_parent(created)
+                if !sim_dir_exists(parent, vacated, occupied_dirs) {
+                    return .Some("Cannot redo ${action}: destination folder '${cp.core.path_basename(parent)}' no longer exists")
+                }
+                occupied.insert(created.clone())
+                let _ = vacated.remove(created)
+                if undo_is_dir(src) { occupied_dirs.insert(created.clone()) }
+            }
+            .CopyCreated { created } => {
+                return .Some("Cannot redo ${action}: original source for '${cp.core.path_basename(created)}' is unavailable")
+            }
+            .CreateAlias { target, alias_path } => {
+                if !sim_exists(target, vacated, occupied) {
+                    return .Some("Cannot redo Make Alias: target '${cp.core.path_basename(target)}' no longer exists")
+                }
+                if sim_exists(alias_path, vacated, occupied) {
+                    return .Some("Cannot redo Make Alias: '${cp.core.path_basename(alias_path)}' already exists")
+                }
+                let parent = cp.core.path_parent(alias_path)
+                if !sim_dir_exists(parent, vacated, occupied_dirs) {
+                    return .Some("Cannot redo Make Alias: folder '${cp.core.path_basename(parent)}' no longer exists")
+                }
+                occupied.insert(alias_path.clone())
+                let _ = vacated.remove(alias_path)
+            }
+            .CreateDir { dir } => {
+                if sim_exists(dir, vacated, occupied) {
+                    return .Some("Cannot redo ${action}: folder '${cp.core.path_basename(dir)}' already exists")
+                }
+                let parent = cp.core.path_parent(dir)
+                if !sim_dir_exists(parent, vacated, occupied_dirs) {
+                    return .Some("Cannot redo ${action}: parent folder '${cp.core.path_basename(parent)}' no longer exists")
+                }
+                occupied.insert(dir.clone())
+                occupied_dirs.insert(dir.clone())
+                let _ = vacated.remove(dir)
+            }
+            .SetTags { path, .. } => {
+                if !sim_exists(path, vacated, occupied) {
+                    return .Some("Cannot redo ${action}: '${cp.core.path_basename(path)}' no longer exists")
+                }
+            }
+            .WriteText { path, .. } => {
+                if !sim_exists(path, vacated, occupied) {
+                    return .Some("Cannot redo Save: '${cp.core.path_basename(path)}' no longer exists")
+                }
+                let has_next = match meta_opt {
+                    .Some(m) => m.write_next_bytes.get_view(path).is_some()
+                    .None => false
+                }
+                if !has_next {
+                    return .Some("Cannot redo Save: saved contents unavailable")
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn undo_unique_path_in_dir(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let candidate = cp.core.join_path(dir, name)
+    if !undo_lstat_exists(candidate) {
+        return candidate
+    }
+    let (stem, ext) = split_stem_and_ext(name)
+    for n in 2u64..1000u64 {
+        let next = if ext.is_empty() { "${stem} ${n}" } else { "${stem} ${n}.${ext}" }
+        let cand = cp.core.join_path(dir, next)
+        if !undo_lstat_exists(cand) {
+            return cand
+        }
+    }
+    cp.core.join_path(dir, "${name}.copy")
+}
+
+priv fn refresh_after_undo_redo(mut s: AppState, focus_paths: Vec<str>) needs { std.sys.Fs } {
+    cloud_dir_cache_clear(mut s)
+    let prev_nr = s.cloud.native_ready
+    s.cloud.native_ready = false
+    if s.win_mgr.initialized && !s.win_mgr.windows.is_empty() {
+        refresh_all_windows_active_tabs(mut s)
+    } else {
+        refresh_all_panes(mut s)
+    }
+    s.cloud.native_ready = prev_nr
+    if prev_nr { cloud_schedule_async_meta(mut s, s.active_pane_idx) }
+    s.win_mgr.dirty_all_windows = true
+    if s.active_pane_idx < s.panes.len() && !focus_paths.is_empty() {
+        let pdir = s.panes[s.active_pane_idx].path
+        let sel: Vec<str> = []
+        for fp in focus_paths {
+            if cp.core.path_parent(fp) == pdir && undo_lstat_exists(fp) {
+                sel.push(fp.clone())
+            }
+        }
+        if !sel.is_empty() {
+            s.panes[s.active_pane_idx].selected_paths = sel
+        }
+    }
+}
+
+pub fn do_undo_safe(mut s: AppState) needs { std.sys.Fs } {
+    capture_pending_undo_fingerprints(mut s)
+    if s.undo_stack.is_empty() {
+        push_toast(mut s, "Nothing to undo", false)
+        return
+    }
+    let top_idx = s.undo_stack.len() - 1u64
+    let rec = s.undo_stack[top_idx].clone()
+    let meta_opt = s.undo.meta.get_cloned(rec.id)
+
+    if preflight_undo(rec, meta_opt) is .Some(conflict_msg) {
+        push_toast(mut s, conflict_msg, false)
+        return
+    }
+
+    let restored_paths: Vec<str> = []
+    let done_moves: Vec<(str, str)> = []
+    let new_meta = s.undo.meta.get_cloned(rec.id) ?? UndoRecordMeta {}
+    let exec_err: Option<str> = .None
+
+    let idx = rec.ops.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        match rec.ops[idx] {
+            .Move { from, to } => {
+                match try move_no_overwrite(to, from) {
+                    .Ok(_) => {
+                        done_moves.push((to.clone(), from.clone()))
+                        restored_paths.push(from.clone())
+                    }
+                    .Err(e) => { exec_err = .Some(e.message); break }
+                }
+            }
+            .Rename { from, to } => {
+                match try move_no_overwrite(to, from) {
+                    .Ok(_) => {
+                        done_moves.push((to.clone(), from.clone()))
+                        restored_paths.push(from.clone())
+                    }
+                    .Err(e) => { exec_err = .Some(e.message); break }
+                }
+            }
+            .Trash { original, trashed } => {
+                match try move_no_overwrite(trashed, original) {
+                    .Ok(_) => {
+                        done_moves.push((trashed.clone(), original.clone()))
+                        restored_paths.push(original.clone())
+                    }
+                    .Err(e) => { exec_err = .Some(e.message); break }
+                }
+            }
+            .CopyCreated { created } | .CopyItem { created, .. } => {
+                // To Trash, not deleted: the change check can miss edits deep inside a large folder.
+                if (try cp.fs.trash_entries_local([created.clone()], local_trash_dir(s), s.now_ns)) is .Err(e) {
+                    exec_err = .Some("Could not remove '${cp.core.path_basename(created)}': ${e.message}")
+                    break
+                }
+            }
+            .CreateAlias { alias_path, .. } => {
+                let res = try std.sys.Fs.remove(alias_path)
+                if res is .Err(e) {
+                    exec_err = .Some("Could not remove alias '${cp.core.path_basename(alias_path)}': ${e.kind}")
+                    break
+                }
+            }
+            .CreateDir { dir } => {
+                let res = try std.sys.Fs.remove(dir)
+                if res is .Err(e) {
+                    exec_err = .Some("Could not remove folder '${cp.core.path_basename(dir)}': ${e.kind}")
+                    break
+                }
+            }
+            .SetTags { path, prev_tags, next_tags } => {
+                store_set_tags(s.db_path, path, prev_tags)
+                tags_update_live_entries(mut s, path, prev_tags)
+                tags_enqueue_diff(mut s, path, next_tags, prev_tags)
+                restored_paths.push(path.clone())
+            }
+            .WriteText { path, prev_bytes } => {
+                if !new_meta.write_next_bytes.contains(path) {
+                    if (try std.sys.Fs.read_regular_bounded(path, 32u64 * 1024u64 * 1024u64)) is .Ok(cur_raw) {
+                        new_meta.write_next_bytes.insert(path.clone(), std.bytes.Bytes.into_vec(move cur_raw))
+                    }
+                }
+                let save_err: Option<SafeSaveError> = try {
+                    let _ = safe_save_or_create_fs(path, prev_bytes.view_of())?
+                    .None
+                } catch { e => .Some(e) }
+                if save_err is .Some(err) {
+                    exec_err = .Some("Could not restore '${cp.core.path_basename(path)}': ${err}")
+                    break
+                }
+                if capture_file_fingerprint(path) is .Some(fp) {
+                    new_meta.fingerprints.insert(path.clone(), move fp)
+                }
+                let prev_s = std.text.from_utf8_lossy(prev_bytes.view_of())
+                if s.md_open_path is .Some(mp) && mp == path {
+                    s.md_saved_text = prev_s.clone()
+                    s.md_text = prev_s
+                    s.md_dirty = false
+                    s.md_cursor = s.md_text.floor_char_boundary(std.num.min(s.md_cursor, s.md_text.len()))
+                    s.md_headings = cp.core.extract_markdown_headings(s.md_text)
+                    s.md_doc_rev += 1u64
+                    editor_sync_index(mut s)
+                    queue_markdown_svgs(mut s)
+                }
+                restored_paths.push(path.clone())
+            }
+        }
+    }
+
+    if exec_err is .Some(msg) {
+        // Best-effort rollback of any moves already applied before the unexpected error.
+        let rbi = done_moves.len()
+        while rbi > 0u64 {
+            rbi -= 1u64
+            let (orig_src, moved_dst) = done_moves[rbi]
+            if (try move_no_overwrite(moved_dst, orig_src)) is .Err(_) { () }
+        }
+        refresh_after_undo_redo(mut s, [])
+        push_toast(mut s, "Undo failed: ${msg}", false)
+        return
+    }
+
+    let popped = s.undo_stack.pop() ?? return
+    s.undo.meta.insert(popped.id, move new_meta)
+    let label = if popped.label.is_empty() { undo_action_name(popped) } else { popped.label.clone() }
+    s.redo_stack.push(move popped)
+    refresh_after_undo_redo(mut s, restored_paths)
+    push_toast(mut s, "Undid: ${label}", false)
+}
+
+pub fn do_redo_safe(mut s: AppState) needs { std.sys.Fs } {
+    capture_pending_undo_fingerprints(mut s)
+    if s.redo_stack.is_empty() {
+        push_toast(mut s, "Nothing to redo", false)
+        return
+    }
+    let top_idx = s.redo_stack.len() - 1u64
+    let rec = s.redo_stack[top_idx].clone()
+    let meta_opt = s.undo.meta.get_cloned(rec.id)
+
+    if preflight_redo(rec, meta_opt) is .Some(conflict_msg) {
+        push_toast(mut s, conflict_msg, false)
+        return
+    }
+
+    let new_meta = s.undo.meta.get_cloned(rec.id) ?? UndoRecordMeta {}
+    let updated_ops: Vec<cp.core.UndoFileOp> = Vec.with_capacity(rec.ops.len())
+    let focus_paths: Vec<str> = []
+    let exec_err: Option<str> = .None
+
+    for i in 0u64..rec.ops.len() {
+        match rec.ops[i] {
+            .Move { from, to } => {
+                match try move_no_overwrite(from, to) {
+                    .Ok(_) => {
+                        updated_ops.push(.Move { from: from.clone(), to: to.clone() })
+                        focus_paths.push(to.clone())
+                    }
+                    .Err(e) => { exec_err = .Some(e.message); break }
+                }
+            }
+            .Rename { from, to } => {
+                match try move_no_overwrite(from, to) {
+                    .Ok(_) => {
+                        updated_ops.push(.Rename { from: from.clone(), to: to.clone() })
+                        focus_paths.push(to.clone())
+                    }
+                    .Err(e) => { exec_err = .Some(e.message); break }
+                }
+            }
+            .Trash { original, trashed } => {
+                let trash_dir = cp.core.path_parent(trashed)
+                if !undo_is_dir(trash_dir) {
+                    if (try std.sys.Fs.make_dir_all(trash_dir)) is .Err(e) {
+                        exec_err = .Some("Could not access Trash folder: ${e.kind}")
+                        break
+                    }
+                }
+                let actual_trashed = if !undo_lstat_exists(trashed) {
+                    trashed.clone()
+                } else {
+                    undo_unique_path_in_dir(trash_dir, cp.core.path_basename(original))
+                }
+                match try move_no_overwrite(original, actual_trashed) {
+                    .Ok(_) => updated_ops.push(.Trash { original: original.clone(), trashed: actual_trashed })
+                    .Err(e) => { exec_err = .Some(e.message); break }
+                }
+            }
+            .CopyItem { src, created } => {
+                match try copy_tree_safe(src, created) {
+                    .Ok(_) => {
+                        if capture_file_fingerprint(created) is .Some(fp) {
+                            new_meta.fingerprints.insert(created.clone(), move fp)
+                        }
+                        updated_ops.push(.CopyItem { src: src.clone(), created: created.clone() })
+                        focus_paths.push(created.clone())
+                    }
+                    .Err(e) => { exec_err = .Some(e.message); break }
+                }
+            }
+            .CopyCreated { created } => {
+                exec_err = .Some("Original source for '${cp.core.path_basename(created)}' is unavailable")
+                break
+            }
+            .CreateAlias { target, alias_path } => {
+                let res = try std.sys.Fs.symlink(target, alias_path)
+                if res is .Err(e) {
+                    exec_err = .Some("Could not recreate alias '${cp.core.path_basename(alias_path)}': ${e.kind}")
+                    break
+                }
+                if capture_file_fingerprint(alias_path) is .Some(fp) {
+                    new_meta.fingerprints.insert(alias_path.clone(), move fp)
+                }
+                s.undo.pending_alias_upgrades.push((rec.id, target.clone(), alias_path.clone()))
+                updated_ops.push(.CreateAlias { target: target.clone(), alias_path: alias_path.clone() })
+                focus_paths.push(alias_path.clone())
+            }
+            .CreateDir { dir } => {
+                let res = try std.sys.Fs.create_dir_mode(dir, 493u32)
+                if res is .Err(e) {
+                    exec_err = .Some("Could not recreate folder '${cp.core.path_basename(dir)}': ${e.kind}")
+                    break
+                }
+                updated_ops.push(.CreateDir { dir: dir.clone() })
+                focus_paths.push(dir.clone())
+            }
+            .SetTags { path, prev_tags, next_tags } => {
+                store_set_tags(s.db_path, path, next_tags)
+                tags_update_live_entries(mut s, path, next_tags)
+                tags_enqueue_diff(mut s, path, prev_tags, next_tags)
+                updated_ops.push(.SetTags { path: path.clone(), prev_tags: prev_tags.clone(), next_tags: next_tags.clone() })
+                focus_paths.push(path.clone())
+            }
+            .WriteText { path, prev_bytes } => {
+                let next_opt = new_meta.write_next_bytes.get_cloned(path)
+                let .Some(next_b) = next_opt else {
+                    exec_err = .Some("Saved contents unavailable for '${cp.core.path_basename(path)}'")
+                    break
+                }
+                let save_err: Option<SafeSaveError> = try {
+                    let _ = safe_save_or_create_fs(path, next_b.view_of())?
+                    .None
+                } catch { e => .Some(e) }
+                if save_err is .Some(err) {
+                    exec_err = .Some("Could not redo save for '${cp.core.path_basename(path)}': ${err}")
+                    break
+                }
+                if capture_file_fingerprint(path) is .Some(fp) {
+                    new_meta.fingerprints.insert(path.clone(), move fp)
+                }
+                let next_s = std.text.from_utf8_lossy(next_b.view_of())
+                if s.md_open_path is .Some(mp) && mp == path {
+                    s.md_saved_text = next_s.clone()
+                    s.md_text = next_s
+                    s.md_dirty = false
+                    s.md_cursor = s.md_text.floor_char_boundary(std.num.min(s.md_cursor, s.md_text.len()))
+                    s.md_headings = cp.core.extract_markdown_headings(s.md_text)
+                    s.md_doc_rev += 1u64
+                    editor_sync_index(mut s)
+                    queue_markdown_svgs(mut s)
+                }
+                updated_ops.push(.WriteText { path: path.clone(), prev_bytes: prev_bytes.clone() })
+                focus_paths.push(path.clone())
+            }
+        }
+    }
+
+    if exec_err is .Some(msg) {
+        refresh_after_undo_redo(mut s, focus_paths)
+        push_toast(mut s, "Redo failed: ${msg}", false)
+        return
+    }
+
+    let popped = s.redo_stack.pop() ?? return
+    popped.ops = updated_ops
+    s.undo.meta.insert(popped.id, move new_meta)
+    let label = if popped.label.is_empty() { undo_action_name(popped) } else { popped.label.clone() }
+    s.undo_stack.push(move popped)
+    refresh_after_undo_redo(mut s, focus_paths)
+    push_toast(mut s, "Redid: ${label}", true)
+}
+
+// ---------- Undoable Operations: Tags, Aliases, Paste-Move, Batch Rename ----------
+
+pub fn undo_toggle_color_tag(mut s: AppState, path: str, tag: str) needs { std.sys.Fs } {
+    close_transient_menus(mut s)
+    let targets: Vec<str> = []
+    if s.active_pane_idx < s.panes.len() {
+        let sel = s.panes[s.active_pane_idx].selected_paths
+        if sel.len() >= 2u64 && sel.contains(path) {
+            for p in sel { targets.push(p.clone()) }
+        }
+    }
+    if targets.is_empty() {
+        targets.push(path.clone())
+    }
+
+    // Finder rule: if every target already has `tag`, remove it from all; otherwise add to those missing it.
+    let all_have = for p in targets {
+        if !tags_vec_contains_ci(tags_known_on_path(s, p), tag) {
+            break false
+        }
+    } else {
+        true
+    }
+
+    tags_set_on_targets(mut s, targets, tag, tag_color_for_name(s, tag), !all_have)
+}
+
+pub fn split_stem_and_ext(name: str) -> (str, str) {
+    let last_dot: Option<u64> = .None
+    let i: u64 = 1u64
+    while i < name.len() {
+        if name.byte(i) == 46u8 {
+            last_dot = .Some(i)
+        }
+        i += 1u64
+    }
+    match last_dot {
+        .Some(dot) if dot > 0u64 && dot + 1u64 < name.len() => (name[..dot].clone(), name[dot + 1u64..].clone())
+        _ => (name.clone(), "")
+    }
+}
+
+pub fn unique_alias_path(parent: str, base: str, is_dir: bool) -> str needs { std.sys.Fs } {
+    let (stem, ext) = if is_dir { (base.clone(), "") } else { split_stem_and_ext(base) }
+    let first_name = if ext.is_empty() { "${stem} alias" } else { "${stem} alias.${ext}" }
+    let first = cp.core.join_path(parent, first_name)
+    if !undo_lstat_exists(first) {
+        return first
+    }
+    for n in 2u64..1000u64 {
+        let cand_name = if ext.is_empty() { "${stem} alias ${n}" } else { "${stem} alias ${n}.${ext}" }
+        let cand = cp.core.join_path(parent, cand_name)
+        if !undo_lstat_exists(cand) {
+            return cand
+        }
+    }
+    cp.core.join_path(parent, "${base} alias")
+}
+
+pub fn do_make_alias_selected(mut s: AppState) needs { std.sys.Fs } {
+    close_transient_menus(mut s)
+    let sel = active_pane_selected(s)
+    if sel.is_empty() { return }
+    let ops: Vec<cp.core.UndoFileOp> = []
+    let created_paths: Vec<str> = []
+    for src in sel {
+        if !undo_lstat_exists(src) { continue }
+        let parent = cp.core.path_parent(src)
+        let base = cp.core.path_basename(src)
+        let is_d = undo_is_dir(src)
+        let alias_path = unique_alias_path(parent, base, is_d)
+        let res = try std.sys.Fs.symlink(src, alias_path)
+        if res is .Err(e) {
+            push_toast(mut s, "Make Alias failed: ${e.kind}", false)
+            return
+        }
+        ops.push(.CreateAlias { target: src.clone(), alias_path: alias_path.clone() })
+        created_paths.push(alias_path)
+    }
+    if ops.is_empty() { return }
+    let cnt = ops.len()
+    let label = if cnt == 1u64 { "Make Alias" } else { "Make Alias (${cnt} items)" }
+    let id = s.undo.next_id
+    let upgrades: Vec<(u64, str, str)> = []
+    for op in ops {
+        if op is .CreateAlias { target, alias_path } {
+            upgrades.push((id, target.clone(), alias_path.clone()))
+        }
+    }
+    push_undo(mut s, cp.core.UndoRecord {
+        id: 0u64,
+        label,
+        ops: move ops,
+        created_ns: s.now_ns,
+    })
+    capture_pending_undo_fingerprints(mut s)
+    for (uid, t, a) in upgrades {
+        s.undo.pending_alias_upgrades.push((uid, t.clone(), a.clone()))
+    }
+    refresh_after_undo_redo(mut s, created_paths)
+    push_toast(mut s, if cnt == 1u64 { "Created alias" } else { "Created ${cnt} aliases" }, true)
+}
+
+priv fn do_paste_move_into_active(mut s: AppState) needs { std.sys.Fs } {
+    clipboard_paste_into_active(mut s, true)
+}
+
+// ---------- Batch Rename Planning, Execution, and Modal ----------
+
+priv fn validate_batch_name(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Err("New filename cannot be empty") }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("/") {
+        return .Err("Invalid filename: '${trimmed}'")
+    }
+    .Ok(trimmed)
+}
+
+pub fn compute_batch_rename_pairs(
+    paths: Vec<str>,
+    mode: BatchRenameMode,
+    find_text: str,
+    replace_text: str,
+    add_text: str,
+    fmt_base: str,
+    fmt_start_str: str,
+) -> Result<Vec<(str, str)>, str> needs { std.sys.Fs } {
+    if paths.is_empty() { return .Err("No items selected") }
+    let parsed_start: Option<u64> = try std.num.parse_u64(fmt_start_str.trim())
+    let start_num: u64 = parsed_start ?? 1u64
+    let pairs: Vec<(str, str)> = []
+    let src_set = Set.new<str>()
+    for p in paths { src_set.insert(p.clone()) }
+    let seen_dsts = Set.new<str>()
+
+    for i in 0u64..paths.len() {
+        let src = paths[i]
+        if !undo_lstat_exists(src) {
+            return .Err("Source missing: '${cp.core.path_basename(src)}'")
+        }
+        let parent = cp.core.path_parent(src)
+        let base = cp.core.path_basename(src)
+        let is_d = undo_is_dir(src)
+        let (stem, ext) = if is_d { (base.clone(), "") } else { split_stem_and_ext(base) }
+        let raw_new = match mode {
+            .Replace => {
+                if find_text.is_empty() { base.clone() } else { base.replace(find_text, replace_text) }
+            }
+            .AddBefore => "${add_text}${base}"
+            .AddAfter => if ext.is_empty() { "${stem}${add_text}" } else { "${stem}${add_text}.${ext}" }
+            .Format => {
+                let b = if fmt_base.trim().is_empty() { "Item" } else { fmt_base.trim() }
+                let idx_n = start_num + i
+                if ext.is_empty() { "${b} ${idx_n}" } else { "${b} ${idx_n}.${ext}" }
+            }
+        }
+        let clean = match validate_batch_name(raw_new) {
+            .Ok(c) => c
+            .Err(err) => return .Err(err)
+        }
+        let dst = cp.core.join_path(parent, clean)
+        if seen_dsts.contains(dst) {
+            return .Err("Duplicate target name: '${clean}'")
+        }
+        seen_dsts.insert(dst.clone())
+        if dst != src && undo_lstat_exists(dst) && !src_set.contains(dst) {
+            return .Err("Target already exists: '${clean}'")
+        }
+        if dst != src {
+            pairs.push((src.clone(), dst))
+        }
+    }
+    .Ok(pairs)
+}
+
+pub fn execute_batch_rename_pairs(
+    pairs: Vec<(str, str)>,
+    now_ns: i64,
+) -> Result<cp.core.UndoRecord, str> needs { std.sys.Fs } {
+    if pairs.is_empty() {
+        return .Err("No filenames would change")
+    }
+    let src_set = Set.new<str>()
+    let dst_set = Set.new<str>()
+    for (src, dst) in pairs {
+        if !undo_lstat_exists(src) { return .Err("Missing '${cp.core.path_basename(src)}'") }
+        if dst_set.contains(dst) { return .Err("Duplicate destination '${cp.core.path_basename(dst)}'") }
+        src_set.insert(src.clone())
+        dst_set.insert(dst.clone())
+    }
+    for (src, dst) in pairs {
+        if dst != src && undo_lstat_exists(dst) && !src_set.contains(dst) {
+            return .Err("'${cp.core.path_basename(dst)}' already exists")
+        }
+    }
+
+    // Check if any target collides with another source in the same batch (swap/shift).
+    let has_overlap = for (_, dst) in pairs {
+        if src_set.contains(dst) {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let ops: Vec<cp.core.UndoFileOp> = []
+    if !has_overlap {
+        for (src, dst) in pairs {
+            match try move_no_overwrite(src, dst) {
+                .Ok(_) => ops.push(.Rename { from: src.clone(), to: dst.clone() })
+                .Err(e) => return .Err(e.message)
+            }
+        }
+    } else {
+        // Two-phase temp rename guarantees zero collisions even for swaps (a <-> b) and shifts (1->2, 2->3).
+        let temps: Vec<(str, str)> = []
+        for i in 0u64..pairs.len() {
+            let (src, dst) = pairs[i]
+            let parent = cp.core.path_parent(src)
+            let tmp = undo_unique_path_in_dir(parent, ".cp-batch-tmp-${now_ns}-${i}")
+            match try move_no_overwrite(src, tmp) {
+                .Ok(_) => {
+                    ops.push(.Rename { from: src.clone(), to: tmp.clone() })
+                    temps.push((tmp, dst.clone()))
+                }
+                .Err(e) => return .Err(e.message)
+            }
+        }
+        for (tmp, dst) in temps {
+            match try move_no_overwrite(tmp, dst) {
+                .Ok(_) => ops.push(.Rename { from: tmp.clone(), to: dst.clone() })
+                .Err(e) => return .Err(e.message)
+            }
+        }
+    }
+
+    let cnt = pairs.len()
+    let label = if cnt == 1u64 {
+        let (s0, d0) = pairs[0]
+        "Rename \"${cp.core.path_basename(s0)}\" to \"${cp.core.path_basename(d0)}\""
+    } else {
+        "Batch Rename ${cnt} items"
+    }
+    .Ok(cp.core.UndoRecord {
+        id: 0u64,
+        label,
+        ops,
+        created_ns: now_ns,
+    })
+}
+
+pub fn run_batch_rename_on_state(
+    mut s: AppState,
+    paths: Vec<str>,
+    mode: BatchRenameMode,
+    find_text: str,
+    replace_text: str,
+    add_text: str,
+    fmt_base: str,
+    fmt_start_str: str,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let pairs = match compute_batch_rename_pairs(paths, mode, find_text, replace_text, add_text, fmt_base, fmt_start_str) {
+        .Ok(ps) => ps
+        .Err(err) => return .Err(err)
+    }
+    let cnt = pairs.len()
+    let new_paths: Vec<str> = []
+    for (_, dst) in pairs { new_paths.push(dst.clone()) }
+    let rec = match execute_batch_rename_pairs(pairs, s.now_ns) {
+        .Ok(r) => r
+        .Err(err) => return .Err(err)
+    }
+    push_undo(mut s, move rec)
+    capture_pending_undo_fingerprints(mut s)
+    s.undo.batch_rename_open = false
+    refresh_after_undo_redo(mut s, new_paths)
+    push_toast(mut s, "Renamed ${cnt} items", true)
+    .Ok(cnt)
+}
+
+pub fn update_undo_msg(mut s: AppState, move msg: UndoMsg) needs { std.sys.Fs } {
+    match move msg {
+        .OpenBatchRename => {
+            close_transient_menus(mut s)
+            let sel = active_pane_selected(s)
+            if sel.len() < 2u64 {
+                if !sel.is_empty() && s.active_pane_idx < s.panes.len() {
+                    s.panes[s.active_pane_idx].renaming_path = .Some(sel[0].clone())
+                    s.panes[s.active_pane_idx].rename_input = cp.core.path_basename(sel[0])
+                }
+                return
+            }
+            s.undo.batch_paths = sel
+            s.undo.batch_rename_open = true
+        }
+        .CloseBatchRename => {
+            s.undo.batch_rename_open = false
+        }
+        .SetBatchMode(m) => {
+            s.undo.batch_mode = m
+        }
+        .SetBatchFind(v) => {
+            s.undo.batch_find = v
+        }
+        .SetBatchReplace(v) => {
+            s.undo.batch_replace = v
+        }
+        .SetBatchAdd(v) => {
+            s.undo.batch_add = v
+        }
+        .SetBatchFormatBase(v) => {
+            s.undo.batch_format_base = v
+        }
+        .SetBatchFormatStart(v) => {
+            s.undo.batch_format_start = v
+        }
+        .ConfirmBatchRename => {
+            let paths = s.undo.batch_paths.clone()
+            match run_batch_rename_on_state(
+                mut s,
+                paths,
+                s.undo.batch_mode,
+                s.undo.batch_find,
+                s.undo.batch_replace,
+                s.undo.batch_add,
+                s.undo.batch_format_base,
+                s.undo.batch_format_start,
+            ) {
+                .Ok(_) => ()
+                .Err(err) => push_toast(mut s, "Batch rename failed: ${err}", false)
+            }
+        }
+        .PasteMoveIntoActive => {
+            do_paste_move_into_active(mut s)
+        }
+    }
+}
+
+// ---------- Key Bindings & Modal UI ----------
+
+pub fn bind_undo_keys(s: AppState, mut v: ui.View<AppMsg>) {
+    if dialog_open(s) || s.ctx_menu_open || s.peek_open || s.import_state.folder_menu_open || s.undo.text_field_focused || s.active_tab == .MarkdownDoc || s.md_focused {
+        return
+    }
+    if s.active_tab == .Folder && s.active_pane_idx < s.panes.len() {
+        let pane = s.panes[s.active_pane_idx]
+        if pane.renaming_path.is_some() || pane.path_bar_editing {
+            return
+        }
+    }
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    let cmd_opt = ui.Mods { cmd: true, opt: true }
+    let ctrl = ui.Mods { ctrl: true }
+    v.key(.Char { ch: 122u32 }, cmd, .UndoLastOp)
+    v.key(.Char { ch: 122u32 }, cmd_shift, .RedoLastOp)
+    v.key(.Char { ch: 105u32 }, cmd, .GetInfoSelected)
+    v.key(.Char { ch: 73u32 }, cmd, .GetInfoSelected)
+    v.key(.Char { ch: 105u32 }, cmd_opt, .ToggleInspector)
+    v.key(.Char { ch: 73u32 }, cmd_opt, .ToggleInspector)
+    if s.active_tab == .Folder {
+        v.key(.Char { ch: 122u32 }, ctrl, .UndoLastOp)
+    }
+}
+
+pub fn draw_undo_overlays(s: AppState, mut v: ui.View<AppMsg>) {
+    if !s.undo.batch_rename_open { return }
+    let count = s.undo.batch_paths.len()
+    ov_shell(s, mut v, "batch_rename_modal", "Rename ${count} Items", 460.0, 0.0, false) { mut v =>
+        v.row("mode_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            ov_button(s, mut v, "m_replace", "Replace Text", s.undo.batch_mode == .Replace, .Undo(.SetBatchMode(.Replace)))
+            ov_button(s, mut v, "m_before", "Add Before", s.undo.batch_mode == .AddBefore, .Undo(.SetBatchMode(.AddBefore)))
+            ov_button(s, mut v, "m_after", "Add After", s.undo.batch_mode == .AddAfter, .Undo(.SetBatchMode(.AddAfter)))
+            ov_button(s, mut v, "m_format", "Format", s.undo.batch_mode == .Format, .Undo(.SetBatchMode(.Format)))
+        }
+        match s.undo.batch_mode {
+            .Replace => {
+                ov_label(s, mut v, "lbl_find", "Find")
+                ov_field(s, mut v, "find", "Text to find", s.undo.batch_find, { move t => .Undo(.SetBatchFind(move t)) })
+                ov_label(s, mut v, "lbl_rep", "Replace with")
+                ov_field(s, mut v, "replace", "Replacement text", s.undo.batch_replace, { move t => .Undo(.SetBatchReplace(move t)) })
+            }
+            .AddBefore | .AddAfter => {
+                ov_label(s, mut v, "lbl_add", if s.undo.batch_mode == .AddBefore { "Prefix to add" } else { "Suffix to add (before extension)" })
+                ov_field(s, mut v, "add", "Text to add", s.undo.batch_add, { move t => .Undo(.SetBatchAdd(move t)) })
+            }
+            .Format => {
+                ov_label(s, mut v, "lbl_base", "Base Name")
+                ov_field(s, mut v, "base", "Custom name", s.undo.batch_format_base, { move t => .Undo(.SetBatchFormatBase(move t)) })
+                ov_label(s, mut v, "lbl_start", "Start numbers at")
+                ov_field(s, mut v, "start", "1", s.undo.batch_format_start, { move t => .Undo(.SetBatchFormatStart(move t)) })
+            }
+        }
+        if !s.undo.batch_paths.is_empty() {
+            let sample = cp.core.path_basename(s.undo.batch_paths[0])
+            let (stem, ext) = split_stem_and_ext(sample)
+            let preview = match s.undo.batch_mode {
+                .Replace => if s.undo.batch_find.is_empty() { sample.clone() } else { sample.replace(s.undo.batch_find, s.undo.batch_replace) }
+                .AddBefore => "${s.undo.batch_add}${sample}"
+                .AddAfter => if ext.is_empty() { "${stem}${s.undo.batch_add}" } else { "${stem}${s.undo.batch_add}.${ext}" }
+                .Format => {
+                    let b = if s.undo.batch_format_base.trim().is_empty() { "Item" } else { s.undo.batch_format_base.trim() }
+                    let parsed_n: Option<u64> = try std.num.parse_u64(s.undo.batch_format_start.trim())
+                    let n = parsed_n ?? 1u64
+                    if ext.is_empty() { "${b} ${n}" } else { "${b} ${n}.${ext}" }
+                }
+            }
+            ov_copy(s, mut v, "preview", "Example: ${sample}  ->  ${preview}")
+        }
+        ov_footer(s, mut v, "Rename", .Undo(.CloseBatchRename), .Undo(.ConfirmBatchRename))
+    }
+}
+
+// ---------- Native macOS Bridge Flush & Edit Menu / NSUndoManager Sync ----------
+
+pub fn is_text_editing_state(s: AppState) -> bool {
+    if s.undo.text_field_focused || s.md_focused || s.active_tab == .MarkdownDoc {
+        return true
+    }
+    if dialog_open(s) {
+        return true
+    }
+    if s.active_pane_idx < s.panes.len() {
+        let pane = s.panes[s.active_pane_idx]
+        if pane.renaming_path.is_some() || pane.path_bar_editing {
+            return true
+        }
+    }
+    false
+}
+
+pub fn flush_undo_macos_ops(mut s: AppState) needs { std.sys.Fs, CpMacOs } {
+    capture_pending_undo_fingerprints(mut s)
+
+    // Flush multi-file tag xattr updates.
+    if !s.undo.pending_tag_updates.is_empty() {
+        let updates = std.mem.take(mut s.undo.pending_tag_updates)
+        for (p, tags_csv) in updates {
+            let pb = std.bytes.of_str(p)
+            let tb = std.bytes.of_str(tags_csv)
+            let _ = CpMacOs.set_tags(pb.view_of(), tb.view_of())
+        }
+    }
+
+    // Upgrade newly created symlink aliases to genuine macOS Finder Alias bookmark files
+    // (only if still unmodified, then immediately re-capture the bookmark file fingerprint).
+    if !s.undo.pending_alias_upgrades.is_empty() {
+        let upgrades = std.mem.take(mut s.undo.pending_alias_upgrades)
+        for (rec_id, target, alias_path) in upgrades {
+            if !undo_lstat_exists(target) || !undo_lstat_exists(alias_path) { continue }
+            let .Ok(st) = try std.sys.Fs.stat(alias_path) else { continue }
+            if st.kind != .Symlink { continue }
+            if (try std.sys.Fs.remove(alias_path)) is .Err(_) { continue }
+            let tb = std.bytes.of_str(target)
+            let ab = std.bytes.of_str(alias_path)
+            let rc = CpMacOs.create_alias(tb.view_of(), ab.view_of())
+            if rc <= 0 {
+                // Fall back to symlink if bookmark creation fails (e.g. non-local path).
+                if (try std.sys.Fs.symlink(target, alias_path)) is .Err(_) { continue }
+            }
+            if capture_file_fingerprint(alias_path) is .Some(fp) {
+                let m = s.undo.meta.get_cloned(rec_id) ?? UndoRecordMeta {}
+                m.fingerprints.insert(alias_path.clone(), move fp)
+                s.undo.meta.insert(rec_id, move m)
+            }
+        }
+    }
+
+    // Sync native macOS Edit menu & NSUndoManager.
+    let can_undo = !s.undo_stack.is_empty()
+    let undo_name = top_undo_action_name(s)
+    let can_redo = !s.redo_stack.is_empty()
+    let redo_name = top_redo_action_name(s)
+    let text_foc = is_text_editing_state(s)
+
+    if !s.undo.menu_synced
+        || s.undo.last_sync_can_undo != can_undo
+        || s.undo.last_sync_undo_name != undo_name
+        || s.undo.last_sync_can_redo != can_redo
+        || s.undo.last_sync_redo_name != redo_name
+        || s.undo.last_sync_text_focused != text_foc
+    {
+        let ub = std.bytes.of_str(undo_name)
+        let rb = std.bytes.of_str(redo_name)
+        let synced_rc = CpMacOs.undo_sync(
+            if can_undo { 1 } else { 0 },
+            ub.view_of(),
+            if can_redo { 1 } else { 0 },
+            rb.view_of(),
+            if text_foc { 1 } else { 0 },
+        )
+        s.undo.menu_synced = synced_rc > 0
+        s.undo.last_sync_can_undo = can_undo
+        s.undo.last_sync_undo_name = undo_name
+        s.undo.last_sync_can_redo = can_redo
+        s.undo.last_sync_redo_name = redo_name
+        s.undo.last_sync_text_focused = text_foc
+
+        let info_buf = std.Vec.zeroed_u8(512u64)
+        let n = CpMacOs.undo_menu_info(mut info_buf.view_of_mut())
+        if n > 0 {
+            let parts = std.text.from_utf8_lossy(info_buf.view_of()[..n.to_u64()]).split("\t")
+            if parts.len() >= 6u64 {
+                s.undo.last_menu_undo_title = parts[0].clone()
+                s.undo.last_menu_undo_enabled = parts[1] == "1"
+                s.undo.last_menu_redo_title = parts[2].clone()
+                s.undo.last_menu_redo_enabled = parts[3] == "1"
+                s.undo.last_ns_undo_title = parts[4].clone()
+                s.undo.last_ns_redo_title = parts[5].clone()
+            }
+        }
+    }
+}

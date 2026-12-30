@@ -1,0 +1,27 @@
+namespace cp.fs
+
+test "smart clean leaves Mail Downloads unticked by default" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_clean_mail")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = "${root}/home"
+        let downloads = "${home}/Downloads"
+        let mail_dl = "${home}/Library/Mail Downloads"
+        std.sys.Fs.make_dir_all(downloads)?
+        std.sys.Fs.make_dir_all(mail_dl)?
+        std.sys.write_text("${mail_dl}/attachment.pdf", "pdf-bytes-12345")?
+
+        let (_, candidates) = scan_smart_clean(home, downloads, 0i64)
+        let found_mail = false
+        for c in candidates {
+            if c.category == .MailAttachments {
+                found_mail = true
+                assert c.title == "Mail Downloads"
+                assert c.total_bytes == 15u64
+                assert !c.selected
+            }
+        }
+        assert found_mail
+    }
+}

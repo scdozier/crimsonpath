@@ -1,0 +1,583 @@
+namespace crimsonpath
+
+test "storage metrics compute accurate used/free fractions and low-space warning levels" {
+    let normal = compute_sidebar_storage(500_000_000_000u64, 200_000_000_000u64)
+    assert normal.total_bytes == 500_000_000_000u64
+    assert normal.free_bytes == 200_000_000_000u64
+    assert normal.used_bytes == 300_000_000_000u64
+    assert normal.used_frac > 0.59 && normal.used_frac < 0.61
+    assert normal.level == .Normal
+    assert normal.subtitle.contains("free of")
+
+    let low = compute_sidebar_storage(500_000_000_000u64, 60_000_000_000u64)
+    assert low.level == .Low
+
+    let crit = compute_sidebar_storage(500_000_000_000u64, 8_000_000_000u64)
+    assert crit.level == .Critical
+
+    let zero = compute_sidebar_storage(0u64, 0u64)
+    assert zero.level == .Normal
+    assert zero.subtitle == "Macintosh HD"
+}
+
+test "golden gate semantic palette stays neutral with zero purple tint and respects accessibility flags" {
+    let alpha: Vec<f32> = []
+    let light_rgb: Vec<u32> = [
+        0x007affu32, 0x1d1d1du32, 0x6e6e6eu32, 0x9a9a9au32,
+        0xecececu32, 0xffffffu32, 0xf5f5f5u32, 0xe0e0e0u32,
+        0xdcdcdcu32, 0x007affu32, 0x34c759u32, 0xff9500u32,
+        0xff3b30u32, 0x5856d6u32, 0xaf52deu32, 0xffffffu32,
+        0xffffffu32, 0x007affu32, 0xffffffu32, 0xffffffu32,
+        0xf5f5f5u32, 0xb0b0b0u32,
+    ]
+    let light = Theme.from_golden_gate_full(false, light_rgb.view_of(), alpha.view_of(), true, true)
+    assert light.reduce_transparency
+    assert light.increase_contrast
+    assert light.sidebar_bg.a == 0.0
+    assert light.glass_bg.a == 1.0
+    // Neutral surfaces must not drift blue/purple (b - r <= 0.01)
+    assert (light.toolbar_bg.b - light.toolbar_bg.r) <= 0.01
+    assert (light.card_bg.b - light.card_bg.r) <= 0.01
+    assert (light.hairline.b - light.hairline.r) <= 0.01
+
+    let dark_rgb: Vec<u32> = [
+        0x0a84ffu32, 0xe5e5e5u32, 0x9a9a9au32, 0x666666u32,
+        0x1e1e1eu32, 0x262626u32, 0x2a2a2au32, 0x3a3a3au32,
+        0x464646u32, 0x0a84ffu32, 0x30d158u32, 0xff9f0au32,
+        0xff453au32, 0x5e5ce6u32, 0xbf5af2u32, 0x323232u32,
+        0x1e1e1eu32, 0x0a84ffu32, 0xffffffu32, 0x1e1e1eu32,
+        0x252525u32, 0x484848u32,
+    ]
+    let dark = Theme.from_golden_gate_full(true, dark_rgb.view_of(), alpha.view_of(), false, false)
+    assert !dark.reduce_transparency
+    assert !dark.increase_contrast
+    assert dark.sidebar_bg.a == 0.0
+    assert (dark.toolbar_bg.b - dark.toolbar_bg.r) <= 0.01
+    assert (dark.card_bg.b - dark.card_bg.r) <= 0.01
+    assert (dark.sidebar_hover.b - dark.sidebar_hover.r) <= 0.01
+    assert dark.accent_rgb == 0x0a84ffu32
+
+    // Keep Finder's light list colors even when live Aqua tokens vary.
+    let mac27_light_rgb: Vec<u32> = [
+        0x007affu32, 0x272727u32, 0x808080u32, 0xbdbdbdu32,
+        0xffffffu32, 0xffffffu32, 0xf6f6f6u32, 0xe6e6e6u32,
+        0xdcdcdcu32, 0x0088ffu32, 0x34c759u32, 0xff9500u32,
+        0xff3b30u32, 0x5856d6u32, 0xaf52deu32, 0xffffffu32,
+        0xffffffu32, 0x0064e1u32, 0xffffffu32, 0xffffffu32,
+        0xf4f5f5u32, 0xe6e6e6u32,
+    ]
+    let finder_light = Theme.from_golden_gate_full(false, mac27_light_rgb.view_of(), alpha.view_of(), false, false)
+    assert finder_light.accent_rgb == 0x0670eau32
+    assert finder_light.accent == ui.Color.from_rgb(0x0670eau32, 1.0)
+    assert finder_light.text == ui.Color.from_rgb(0x202020u32, 1.0)
+    assert finder_light.text_secondary == ui.Color.from_rgb(0x808080u32, 1.0)
+    assert finder_light.alt_row_bg == ui.Color.from_rgb(0xf5f5f5u32, 1.0)
+
+    // Custom non-default user accent color in light mode is preserved verbatim
+    let custom_rgb = mac27_light_rgb.clone()
+    custom_rgb[0u64] = 0xaf52deu32
+    let custom_light = Theme.from_golden_gate_full(false, custom_rgb.view_of(), alpha.view_of(), false, false)
+    assert custom_light.accent_rgb == 0xaf52deu32
+}
+
+test "view mode and sort key bridge conversions round-trip cleanly" {
+    assert view_mode_from_i32(view_mode_to_i32(.Grid)) == .Grid
+    assert view_mode_from_i32(view_mode_to_i32(.List)) == .List
+    assert view_mode_from_i32(view_mode_to_i32(.GroupByKind)) == .GroupByKind
+    assert view_mode_from_i32(view_mode_to_i32(.GroupByDate)) == .GroupByDate
+
+    assert sort_key_from_i32(sort_key_to_i32(.Name)) == .Name
+    assert sort_key_from_i32(sort_key_to_i32(.Kind)) == .Kind
+    assert sort_key_from_i32(sort_key_to_i32(.DateModified)) == .DateModified
+    assert sort_key_from_i32(sort_key_to_i32(.DateAdded)) == .DateAdded
+    assert sort_key_from_i32(sort_key_to_i32(.Size)) == .Size
+}
+
+test "sidebar renders cleanly in active and inactive window states with empty and populated workspaces" {
+    provide { std.sys.Host } {
+        let s = make_test_state(false)
+        ensure_win_mgr_init(mut s)
+        s.workspaces = []
+        assert is_active_window_focused(s)
+        step_and_audit(s)
+
+        // Inactive window state must also pass layout audit cleanly
+        if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) {
+            s.win_mgr.windows[wi].focused = false
+        }
+        assert !is_active_window_focused(s)
+        step_and_audit(s)
+
+        // Dark inactive + active
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .ToggleTheme, mut cmds)
+        step_and_audit(s)
+        if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) {
+            s.win_mgr.windows[wi].focused = true
+        }
+        assert is_active_window_focused(s)
+        step_and_audit(s)
+    }
+}
+
+test "GLASS_EVT_TOGGLE_DL_SPACE toggles per-window Storage Overview and updates responsive browser width" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_glass_dl_toggle")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let dl = cp.core.join_path(root, "Downloads")
+        std.sys.Fs.make_dir_all(dl)?
+        std.sys.write_text(cp.core.join_path(dl, "cp2test-doc.pdf"), "pdf-body")?
+
+        let s = make_test_state(false)
+        ensure_win_mgr_init(mut s)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SetDownloadsDir(dl.clone()), mut cmds)
+        update(mut s, .OpenLocation(dl.clone()), mut cmds)
+        s.win_w = 1800.0
+        s.win_mgr.windows[0u64].cg_wid = 101
+
+        // Responsive width must match pages_downloads_space_panel_width(s), not hardcoded 226.0
+        assert s.dl_space_panel_open
+        assert pages_show_downloads_space_panel(s)
+        let expected_panel_w = pages_downloads_space_panel_width(s)
+        assert expected_panel_w == DL_SPACE_MAX_W
+        let sb_total = clamp_sidebar_w(s.sidebar_w) + SPLITTER_W
+        let w_with_panel = browser_content_width(s)
+        assert w_with_panel == 1800.0 - sb_total - expected_panel_w
+
+        // Open second window in Downloads so per-window isolation is verified
+        update(mut s, .Tab(.NewWindowAt(dl.clone())), mut cmds)
+        assert s.win_mgr.windows.len() == 2u64
+        let w2_id = s.win_mgr.active_win
+        if find_window_idx(s, w2_id) is .Some(wi2) {
+            s.win_mgr.windows[wi2].cg_wid = 202
+        }
+        assert s.dl_space_panel_open
+
+        // Send GLASS_EVT_TOGGLE_DL_SPACE targeting Window 1 (cg_wid 101)
+        let need_all = glass_apply_simple_event(mut s, GlassBridgeEvent { kind: GLASS_EVT_TOGGLE_DL_SPACE, cg_wid: 101 })
+        assert !need_all
+        assert s.win_mgr.active_win == .Main
+        assert !s.dl_space_panel_open
+        assert !pages_show_downloads_space_panel(s)
+
+        // Browser width expands by the responsive Downloads panel width when closed
+        s.panes[0u64].selected_paths = []
+        assert browser_content_width(s) == 1800.0 - sb_total
+
+        // Window 2 (cg_wid 202) MUST still have dl_space_panel_open == true
+        activate_window_into_state(mut s, w2_id)
+        assert s.dl_space_panel_open
+
+        // Toggle Window 1 back on via GLASS_EVT_TOGGLE_DL_SPACE
+        let _ = glass_apply_simple_event(mut s, GlassBridgeEvent { kind: GLASS_EVT_TOGGLE_DL_SPACE, cg_wid: 101 })
+        assert s.win_mgr.active_win == .Main
+        assert s.dl_space_panel_open
+        assert pages_show_downloads_space_panel(s)
+
+        // Verify redesigned More menu (ov_layout) in Downloads with selection & cascading submenus
+        s.panes[0u64].selected_paths = [cp.core.join_path(dl, "cp2test-doc.pdf")]
+        s.win_w = 1360.0
+        s.layout_popover_open = true
+        s.layout_submenu = 0u8
+        step_and_audit(s)
+        s.layout_submenu = 1u8
+        step_and_audit(s)
+        s.layout_submenu = 2u8
+        step_and_audit(s)
+        update(mut s, .ToggleTheme, mut cmds)
+        step_and_audit(s)
+
+        // Clicking Customize Toolbar sets pending_customize_toolbar and closes popover + submenu
+        update(mut s, .OpenCustomizeToolbar, mut cmds)
+        assert !s.layout_popover_open
+        assert s.layout_submenu == 0u8
+        assert s.pending_customize_toolbar
+
+        // Sidebar native SF symbols check
+        assert icon_symbol(.AppIcon) == "app"
+        assert icon_symbol(.Home) == "house"
+        assert icon_symbol(.Radio) == "dot.radiowaves.left.and.right"
+        assert icon_symbol(.HardDrive) == "internaldrive"
+        assert icon_symbol(.Cloud) == "icloud"
+    }
+}
+
+priv fn glass_test_on(mut s: AppState, move msg: AppMsg, move c: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    update(mut s, move msg, mut c)
+    c
+}
+
+priv fn assert_ov_layout_geometry(s: AppState, expect_sub: bool) {
+    let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    assert shell.quads > 0u64
+    assert shell.runs > 0u64
+    let violations = run_layout_audit(s)
+    assert violations.is_empty()
+
+    let root = ui.Id.root().child("cp_root").child("layout_popover")
+    let .Some(mr) = sess.scene.rect_of(root.child("placement").child("menu")) else {
+        assert false
+        return
+    }
+    let max_h = std.num.max(120.0, s.win_h - 66.0)
+    assert mr.w >= 180.0 && mr.w <= 252.5
+    assert mr.h >= 60.0 && mr.h <= max_h + 0.5
+    assert mr.x >= 0.0 && mr.x + mr.w <= s.win_w + 0.5
+    assert mr.y >= 49.5 && mr.y + mr.h <= s.win_h + 0.5
+
+    if expect_sub {
+        let .Some(sr) = sess.scene.rect_of(root.child("submenu_placement").child("submenu")) else {
+            assert false
+            return
+        }
+        assert sr.w >= 139.5
+        assert sr.h >= 40.0 && sr.h <= max_h + 0.5
+        assert sr.x >= 0.0 && sr.x + sr.w <= mr.x - 3.5
+        assert sr.y >= 49.5 && sr.y + sr.h <= s.win_h + 0.5
+    }
+}
+
+test "redesigned toolbar More menu and cascading submenus audit cleanly in light and dark modes across widths and states" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_more_menu_")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let dl = cp.core.join_path(root, "Downloads")
+        let sub = cp.core.join_path(dl, "SubFolder")
+        std.sys.Fs.make_dir_all(sub)?
+        let md_file = cp.core.join_path(dl, "notes.md")
+        let pdf_file = cp.core.join_path(dl, "report-2026-very-long-filename.pdf")
+        std.sys.write_text(md_file, "# Notes\nhello")?
+        std.sys.write_text(pdf_file, "pdf-body")?
+
+        let s = make_test_state(false)
+        ensure_win_mgr_init(mut s)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SetDownloadsDir(dl.clone()), mut cmds)
+        update(mut s, .OpenLocation(dl.clone()), mut cmds)
+        s.saved_layouts.push(cp.core.SavedLayout {
+            id: 42u64,
+            name: "Dev Dual",
+            summary: "Downloads + SubFolder",
+            arrangement: .SideBySide,
+            pane_paths: [dl.clone(), sub.clone()],
+        })
+
+        let widths: Vec<f32> = [1360.0, 1100.0, 900.0]
+        for dark_pass in 0u64..2u64 {
+            if dark_pass == 1u64 {
+                update(mut s, .ToggleTheme, mut cmds)
+            }
+            for w in widths {
+                s.win_w = w
+                s.win_h = 860.0
+
+                // 1. No selection, in Downloads
+                s.panes[0u64].selected_paths = []
+                s.clipboard_paths = []
+                s.layout_popover_open = true
+                s.layout_submenu = 0u8
+                assert_ov_layout_geometry(s, false)
+                s.layout_submenu = 1u8
+                assert_ov_layout_geometry(s, true)
+                s.layout_submenu = 2u8
+                assert_ov_layout_geometry(s, true)
+                s.layout_submenu = 3u8
+                assert_ov_layout_geometry(s, true)
+
+                // 2. Single file selection + clipboard + favorite tags + Open With submenu
+                s.panes[0u64].selected_paths = [md_file.clone()]
+                s.clipboard_paths = [pdf_file.clone()]
+                s.layout_submenu = 0u8
+                assert_ov_layout_geometry(s, false)
+                s.layout_submenu = 4u8
+                assert_ov_layout_geometry(s, true)
+
+                // 3. Multi-file selection + multi-pane
+                s.panes[0u64].selected_paths = [md_file.clone(), pdf_file.clone()]
+                s.clipboard_paths = [md_file.clone(), pdf_file.clone()]
+                update(mut s, .SetLayoutKind(.SideBySide), mut cmds)
+                s.layout_popover_open = true
+                s.layout_submenu = 2u8
+                assert_ov_layout_geometry(s, true)
+                s.layout_submenu = 4u8
+                assert_ov_layout_geometry(s, true)
+                update(mut s, .SetLayoutKind(.OnePane), mut cmds)
+
+                // 4. Plain folder selection with Open With submenu
+                s.panes[0u64].selected_paths = [sub.clone()]
+                s.layout_popover_open = true
+                s.layout_submenu = 4u8
+                assert_ov_layout_geometry(s, true)
+            }
+
+            // 5. Short window height caps cleanly without clipping
+            s.win_w = 1100.0
+            s.win_h = 460.0
+            s.panes[0u64].selected_paths = [pdf_file.clone()]
+            s.layout_popover_open = true
+            s.layout_submenu = 1u8
+            assert_ov_layout_geometry(s, true)
+        }
+    }
+}
+
+priv fn click_center_of(
+    mut sess: ui.Session<AppMsg>,
+    mut s: AppState,
+    id: ui.Id,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    let .Some(r) = sess.scene.rect_of(id) else {
+        assert false
+        return
+    }
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    let _ = sess.scene.input_with(mut s, .Move { x: cx, y: cy }, draw_app, glass_test_on)
+    let _ = sess.scene.input_with(mut s, .Down { x: cx, y: cy }, draw_app, glass_test_on)
+    let _ = sess.scene.input_with(mut s, .Up { x: cx, y: cy }, draw_app, glass_test_on)
+}
+
+priv fn hover_center_of(
+    mut sess: ui.Session<AppMsg>,
+    mut s: AppState,
+    id: ui.Id,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    let .Some(r) = sess.scene.rect_of(id) else {
+        assert false
+        return
+    }
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    let _ = sess.scene.input_with(mut s, .Move { x: cx, y: cy }, draw_app, glass_test_on)
+}
+
+test "toolbar More menu hover switches submenus clicks actions and defers Import from iPhone or iPad by one frame" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_more_ix_")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let work = cp.core.join_path(root, "Work")
+        std.sys.Fs.make_dir_all(work)?
+        let md_file = cp.core.join_path(work, "readme.md")
+        std.sys.write_text(md_file, "# Hello")?
+
+        let s = make_test_state(false)
+        ensure_win_mgr_init(mut s)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(work.clone()), mut cmds)
+        s.panes[0u64].selected_paths = [md_file.clone()]
+        s.win_w = 1360.0
+        s.win_h = 860.0
+
+        let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        let pop = ui.Id.root().child("cp_root").child("layout_popover")
+        let main_scroll = pop.child("placement").child("menu").child("layout_scroll")
+        let sub_scroll = pop.child("submenu_placement").child("submenu").child("submenu_scroll")
+
+        // Open More menu and hover between cascading submenu triggers smoothly
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        assert s.layout_popover_open
+        assert s.layout_submenu == 0u8
+
+        hover_center_of(mut sess, mut s, main_scroll.child("sort_by_sub"))
+        assert s.layout_submenu == 1u8
+        hover_center_of(mut sess, mut s, main_scroll.child("pane_layout_sub"))
+        assert s.layout_submenu == 2u8
+        hover_center_of(mut sess, mut s, main_scroll.child("icon_size_sub"))
+        assert s.layout_submenu == 3u8
+        hover_center_of(mut sess, mut s, main_scroll.child("open_with_sub"))
+        assert s.layout_submenu == 4u8
+        // Moving to a regular row closes the active submenu
+        hover_center_of(mut sess, mut s, main_scroll.child("toggle_hidden"))
+        assert s.layout_submenu == 0u8
+
+        // Sort By submenu: pick Date Created then Descending
+        hover_center_of(mut sess, mut s, main_scroll.child("sort_by_sub"))
+        assert s.layout_submenu == 1u8
+        click_center_of(mut sess, mut s, sub_scroll.child("sort_created"))
+        assert !s.layout_popover_open
+        assert s.layout_submenu == 0u8
+        assert s.panes[0u64].sort_key == .DateCreated
+
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        hover_center_of(mut sess, mut s, main_scroll.child("sort_by_sub"))
+        click_center_of(mut sess, mut s, sub_scroll.child("sort_asc"))
+        assert s.panes[0u64].sort_asc
+        assert !s.layout_popover_open
+
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        hover_center_of(mut sess, mut s, main_scroll.child("sort_by_sub"))
+        click_center_of(mut sess, mut s, sub_scroll.child("sort_desc"))
+        assert !s.panes[0u64].sort_asc
+        assert !s.layout_popover_open
+
+        // Use Groups toggles cleanly between grouped and ungrouped
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        click_center_of(mut sess, mut s, main_scroll.child("use_groups"))
+        assert s.panes[0u64].view_mode == .GroupByKind
+        assert !s.layout_popover_open
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        click_center_of(mut sess, mut s, main_scroll.child("use_groups"))
+        assert s.panes[0u64].view_mode != .GroupByKind && s.panes[0u64].view_mode != .GroupByDate
+
+        // Icon Size submenu
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        hover_center_of(mut sess, mut s, main_scroll.child("icon_size_sub"))
+        assert s.layout_submenu == 3u8
+        click_center_of(mut sess, mut s, sub_scroll.child("icon_lg"))
+        assert s.settings.icon_scale == .Large
+        assert !s.layout_popover_open
+
+        // Import from iPhone or iPad closes ov_layout first and defers native popup by 1 frame
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        s.layout_submenu = 1u8
+        assert device_import_can_offer(s)
+        click_center_of(mut sess, mut s, main_scroll.child("import_from_device"))
+        assert !s.layout_popover_open
+        assert s.layout_submenu == 0u8
+        assert s.import_state.pending_popup.is_some()
+        assert s.import_state.pending_popup_defer == 1u8
+        // Frame 1 tick does NOT fire popup yet so dismissed ov_layout frame renders cleanly
+        let first_tick = device_import_take_ready_popup(mut s.import_state)
+        assert first_tick.is_none()
+        assert s.import_state.pending_popup.is_some()
+        assert s.import_state.pending_popup_defer == 0u8
+        // Frame 2 tick fires the native popup cleanly positioned beneath toolbar/row
+        let second_tick = device_import_take_ready_popup(mut s.import_state)
+        assert second_tick is .Some((px, py)) && px > 0.0 && py >= 50.0
+        assert s.import_state.pending_popup.is_none()
+
+        // Open With submenu launches CrimsonPath Editor for Markdown file
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        hover_center_of(mut sess, mut s, main_scroll.child("open_with_sub"))
+        assert s.layout_submenu == 4u8
+        click_center_of(mut sess, mut s, sub_scroll.child("ow_builtin"))
+        assert !s.layout_popover_open
+        assert s.active_tab == .MarkdownDoc
+        assert s.md_open_path == .Some(md_file.clone())
+
+        // Return to Folder view and verify Pane Layout submenu actions (layout switch, Swap Panes, saved layout open/delete)
+        update(mut s, .CloseMarkdownDoc, mut cmds)
+        let other = cp.core.join_path(root, "Other")
+        std.sys.Fs.make_dir_all(other)?
+        let second_file = cp.core.join_path(work, "copy-src.txt")
+        std.sys.write_text(second_file, "copy-me")?
+        update(mut s, .OpenLocation(work.clone()), mut cmds)
+        s.panes[0u64].selected_paths = [md_file.clone()]
+
+        // Single-pane Swap Panes is disabled (click does not close or swap)
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        hover_center_of(mut sess, mut s, main_scroll.child("pane_layout_sub"))
+        assert s.layout_submenu == 2u8
+        click_center_of(mut sess, mut s, sub_scroll.child("swap_panes_btn"))
+        assert s.layout_popover_open
+        assert s.layout_kind == .OnePane
+
+        // Click Side by Side in Pane Layout submenu
+        click_center_of(mut sess, mut s, sub_scroll.child("arrangement_1"))
+        assert !s.layout_popover_open
+        assert s.layout_kind == .SideBySide
+        update(mut s, .FocusPane(1u64), mut cmds)
+        update(mut s, .OpenFolderInActivePane(other.clone()), mut cmds)
+        update(mut s, .FocusPane(0u64), mut cmds)
+
+        // Multi-pane Swap Panes works via submenu click
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        hover_center_of(mut sess, mut s, main_scroll.child("pane_layout_sub"))
+        click_center_of(mut sess, mut s, sub_scroll.child("swap_panes_btn"))
+        assert !s.layout_popover_open
+        assert s.panes[0u64].path == other
+        assert s.panes[1u64].path == work
+
+        // Saved layout open and hover-revealed delete button inside Pane Layout submenu
+        s.saved_layouts.push(cp.core.SavedLayout {
+            id: 701u64,
+            name: "Work + Other",
+            summary: "Work + Other",
+            arrangement: .Stacked,
+            pane_paths: [work.clone(), other.clone()],
+        })
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        hover_center_of(mut sess, mut s, main_scroll.child("pane_layout_sub"))
+        click_center_of(mut sess, mut s, sub_scroll.child("saved_701"))
+        assert !s.layout_popover_open
+        assert s.layout_kind == .Stacked
+        assert s.panes[0u64].path == work
+
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        hover_center_of(mut sess, mut s, main_scroll.child("pane_layout_sub"))
+        click_center_of(mut sess, mut s, sub_scroll.child("saved_701").child("del_slot").child("delete"))
+        assert s.saved_layouts.is_empty()
+
+        // Inline tag dots row toggles a color tag on selection
+        update(mut s, .SetLayoutKind(.OnePane), mut cmds)
+        s.panes[0u64].selected_paths = [md_file.clone()]
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        let first_dot = main_scroll.child("tag_dots_row").child("dots").child("dot_0")
+        hover_center_of(mut sess, mut s, first_dot)
+        assert s.tag_ui.ctx_hover_tag.is_some()
+        click_center_of(mut sess, mut s, first_dot)
+        assert !s.layout_popover_open
+        assert !tags_known_on_path(s, md_file).is_empty()
+
+        // Cached native Open With app list renders cleanly and queues launch
+        s.preview.openwith_cache_key = md_file.clone()
+        s.preview.openwith_cache_apps = [
+            ("TextEdit (default)", "/System/Applications/TextEdit.app", true),
+            ("CrimsonPath Editor", "crimsonpath://editor", false),
+            ("Zed", "/Applications/Zed.app", false),
+        ]
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        hover_center_of(mut sess, mut s, main_scroll.child("open_with_sub"))
+        assert s.layout_submenu == 4u8
+        assert_ov_layout_geometry(s, true)
+        click_center_of(mut sess, mut s, sub_scroll.child("ow_app_0"))
+        assert !s.layout_popover_open
+        assert s.pending_open_with == .Some((md_file.clone(), "/System/Applications/TextEdit.app"))
+
+        // Get Info and Paste Item rows in main menu
+        s.clipboard_paths = [second_file.clone()]
+        s.panes[0u64].selected_paths = []
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        click_center_of(mut sess, mut s, main_scroll.child("get_info_dir"))
+        assert !s.layout_popover_open
+
+        // Outside click on dismiss backdrop closes popover & resets submenu
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        s.layout_submenu = 2u8
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(mut s, .Down { x: 40.0, y: 200.0 }, draw_app, glass_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: 40.0, y: 200.0 }, draw_app, glass_test_on)
+        assert !s.layout_popover_open
+        assert s.layout_submenu == 0u8
+
+        // Escape key dismisses popover & resets submenu
+        update(mut s, .ToggleLayoutPopover, mut cmds)
+        s.layout_submenu = 3u8
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw_app, glass_test_on)
+        assert !s.layout_popover_open
+        assert s.layout_submenu == 0u8
+    }
+}

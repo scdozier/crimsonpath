@@ -1,0 +1,291 @@
+namespace cp.tools
+
+/// Measured APFS container & system volume sizes parsed from `diskutil apfs list -plist`.
+@derive(Eq, Show)
+pub struct ApfsDiskMeasure {
+    pub volume_name: str = "Macintosh HD"
+    pub total_bytes: u64 = 0u64
+    pub free_bytes: u64 = 0u64
+    pub used_bytes: u64 = 0u64
+    pub system_bytes: u64 = 0u64
+    pub measured: bool = false
+}
+
+priv struct ApfsVolInfo {
+    name: str
+    in_use: u64
+    roles: Vec<str>
+}
+
+priv struct ApfsContainerInfo {
+    ceiling: u64
+    free: u64
+    volumes: Vec<ApfsVolInfo>
+}
+
+priv fn plist_tag_text(line: str, open_tag: str, close_tag: str) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with(open_tag) || !trimmed.ends_with(close_tag) {
+        return .None
+    }
+    let start = open_tag.len()
+    let end = trimmed.len() - close_tag.len()
+    if end < start {
+        return .None
+    }
+    let inner: view str = trimmed[start..end]
+    .Some(inner.to_owned())
+}
+
+priv fn role_is_macos_system(role: str) -> bool {
+    role == "System"
+        || role == "Preboot"
+        || role == "Recovery"
+        || role == "VM"
+        || role == "Update"
+}
+
+priv fn container_has_boot_roles(c: ApfsContainerInfo) -> bool {
+    let has_sys = false
+    let has_data = false
+    for v in c.volumes {
+        for r in v.roles {
+            if r == "System" { has_sys = true }
+            if r == "Data" { has_data = true }
+        }
+    }
+    has_sys && has_data
+}
+
+/// Parses XML output of `diskutil apfs list -plist` into measured container and macOS system volume sizes.
+pub fn parse_apfs_list_plist(raw: str) -> ApfsDiskMeasure {
+    let containers: Vec<ApfsContainerInfo> = []
+    let lines = raw.lines()
+
+    let dict_depth = 0u64
+    let in_containers_arr = false
+    let in_volumes_arr = false
+    let in_roles_arr = false
+    let containers_arr_depth = 0u64
+    let volumes_arr_depth = 0u64
+    let roles_arr_depth = 0u64
+    let arr_depth = 0u64
+
+    let cur_key_d1 = ""
+    let cur_key_d2 = ""
+    let cur_key_d3 = ""
+
+    let cur_ceiling = 0u64
+    let cur_free = 0u64
+    let cur_vols: Vec<ApfsVolInfo> = []
+
+    let vol_name = ""
+    let vol_in_use = 0u64
+    let vol_roles: Vec<str> = []
+
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() {
+            continue
+        }
+        if ln == "<dict>" {
+            dict_depth += 1u64
+            if dict_depth == 2u64 && in_containers_arr {
+                cur_ceiling = 0u64
+                cur_free = 0u64
+                cur_vols = []
+                cur_key_d2 = ""
+            } else if dict_depth == 3u64 && in_volumes_arr {
+                vol_name = ""
+                vol_in_use = 0u64
+                vol_roles = []
+                cur_key_d3 = ""
+            }
+            continue
+        }
+        if ln == "</dict>" {
+            if dict_depth == 3u64 && in_volumes_arr {
+                cur_vols.push(ApfsVolInfo {
+                    name: vol_name.clone(),
+                    in_use: vol_in_use,
+                    roles: vol_roles.clone(),
+                })
+                cur_key_d3 = ""
+            } else if dict_depth == 2u64 && in_containers_arr {
+                containers.push(ApfsContainerInfo {
+                    ceiling: cur_ceiling,
+                    free: cur_free,
+                    volumes: cur_vols.clone(),
+                })
+                cur_key_d2 = ""
+            }
+            if dict_depth > 0u64 {
+                dict_depth -= 1u64
+            }
+            continue
+        }
+        if ln == "<array>" {
+            arr_depth += 1u64
+            if dict_depth == 1u64 && cur_key_d1 == "Containers" {
+                in_containers_arr = true
+                containers_arr_depth = arr_depth
+            } else if dict_depth == 2u64 && in_containers_arr && cur_key_d2 == "Volumes" {
+                in_volumes_arr = true
+                volumes_arr_depth = arr_depth
+            } else if dict_depth == 3u64 && in_volumes_arr && cur_key_d3 == "Roles" {
+                in_roles_arr = true
+                roles_arr_depth = arr_depth
+            }
+            continue
+        }
+        if ln == "</array>" {
+            if in_roles_arr && arr_depth == roles_arr_depth {
+                in_roles_arr = false
+            }
+            if in_volumes_arr && arr_depth == volumes_arr_depth {
+                in_volumes_arr = false
+            }
+            if in_containers_arr && arr_depth == containers_arr_depth {
+                in_containers_arr = false
+            }
+            if arr_depth > 0u64 {
+                arr_depth -= 1u64
+            }
+            continue
+        }
+        if plist_tag_text(ln, "<key>", "</key>") is .Some(k) {
+            if dict_depth == 1u64 {
+                cur_key_d1 = k
+            } else if dict_depth == 2u64 {
+                cur_key_d2 = k
+            } else if dict_depth == 3u64 {
+                cur_key_d3 = k
+            }
+            continue
+        }
+        if plist_tag_text(ln, "<integer>", "</integer>") is .Some(num_s) {
+            let v = std.text.parse_u64(num_s.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+            if dict_depth == 2u64 && in_containers_arr && !in_volumes_arr {
+                if cur_key_d2 == "CapacityCeiling" {
+                    cur_ceiling = v
+                } else if cur_key_d2 == "CapacityFree" {
+                    cur_free = v
+                }
+            } else if dict_depth == 3u64 && in_volumes_arr && !in_roles_arr {
+                if cur_key_d3 == "CapacityInUse" {
+                    vol_in_use = v
+                }
+            }
+            continue
+        }
+        if plist_tag_text(ln, "<string>", "</string>") is .Some(s) {
+            if dict_depth == 3u64 && in_volumes_arr {
+                if in_roles_arr {
+                    vol_roles.push(s)
+                } else if cur_key_d3 == "Name" {
+                    vol_name = s
+                }
+            }
+            continue
+        }
+    }
+
+    if containers.is_empty() {
+        return ApfsDiskMeasure {}
+    }
+
+    // Prefer the APFS container hosting the macOS System + Data volume group; otherwise pick the largest container.
+    let chosen_idx: Option<u64> = .None
+    for ci in 0u64..containers.len() {
+        if container_has_boot_roles(containers[ci]) {
+            chosen_idx = .Some(ci)
+            break
+        }
+    }
+    if chosen_idx.is_none() {
+        let best_i = 0u64
+        for ci in 1u64..containers.len() {
+            if containers[ci].ceiling > containers[best_i].ceiling {
+                best_i = ci
+            }
+        }
+        chosen_idx = .Some(best_i)
+    }
+    let .Some(idx) = chosen_idx else {
+        return ApfsDiskMeasure {}
+    }
+    let c = containers[idx]
+    if c.ceiling == 0u64 {
+        return ApfsDiskMeasure {}
+    }
+
+    let vol_title = "Macintosh HD"
+    let sys_bytes = 0u64
+    for v in c.volumes {
+        let is_sys = false
+        for r in v.roles {
+            if r == "System" && !v.name.trim().is_empty() {
+                vol_title = v.name.trim()
+            }
+            if role_is_macos_system(r) {
+                is_sys = true
+            }
+        }
+        if is_sys {
+            sys_bytes += v.in_use
+        }
+    }
+
+    let used = if c.ceiling >= c.free { c.ceiling - c.free } else { 0u64 }
+    ApfsDiskMeasure {
+        volume_name: vol_title,
+        total_bytes: c.ceiling,
+        free_bytes: c.free,
+        used_bytes: used,
+        system_bytes: sys_bytes,
+        measured: true,
+    }
+}
+
+/// Queries `diskutil apfs list -plist` to measure real APFS container and macOS system volume sizes.
+pub fn measure_apfs_disk() -> ApfsDiskMeasure needs { std.sys.Process } {
+    let timeout_ns: u64 = 5_000_000_000u64
+    let raw_opt = run_cmd_safe("diskutil", ["apfs", "list", "-plist"], timeout_ns)
+    match raw_opt {
+        .Some(raw) => parse_apfs_list_plist(raw),
+        .None => ApfsDiskMeasure {},
+    }
+}
+
+/// Populates `bd` using only measured disk numbers; any unmeasured used space is folded into `other_bytes`.
+pub fn apply_measured_disk_breakdown(
+    mut bd: cp.core.DiskBreakdown,
+    apfs: ApfsDiskMeasure,
+    fallback_total: u64,
+    fallback_free: u64,
+) {
+    if apfs.measured && apfs.total_bytes > 0u64 {
+        if !apfs.volume_name.is_empty() {
+            bd.volume_name = apfs.volume_name.clone()
+        }
+        bd.total_bytes = apfs.total_bytes
+        bd.free_bytes = apfs.free_bytes
+        bd.used_bytes = apfs.used_bytes
+        bd.system_bytes = apfs.system_bytes
+    } else if fallback_total > 0u64 {
+        bd.total_bytes = fallback_total
+        bd.free_bytes = fallback_free
+        bd.used_bytes = if fallback_total >= fallback_free { fallback_total - fallback_free } else { 0u64 }
+        bd.system_bytes = 0u64
+    } else {
+        bd.system_bytes = 0u64
+    }
+    // Never invent snapshot sizes.
+    bd.snapshots_bytes = 0u64
+    let accounted = bd.user_files_bytes + bd.apps_bytes + bd.system_bytes
+    bd.other_bytes = if bd.used_bytes > accounted {
+        bd.used_bytes - accounted
+    } else {
+        0u64
+    }
+}

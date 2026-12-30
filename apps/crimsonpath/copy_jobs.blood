@@ -1,0 +1,1204 @@
+namespace crimsonpath
+
+pub const COPY_JOB_COPY: u32 = 0u32
+pub const COPY_JOB_MOVE: u32 = 1u32
+pub const COPY_JOB_DUPLICATE: u32 = 2u32
+
+@derive(Copy, Eq, Show)
+pub enum CloseWarnTarget {
+    None
+    QuitApp
+    CloseWindow(WinId)
+}
+
+pub struct PlannedTransfer {
+    pub src: str = ""
+    pub dst: str = ""
+    pub is_move: bool = false
+    pub replace_existing: bool = false
+    pub force_cross_vol: bool = false
+}
+
+pub struct CopyPlanResult {
+    pub items: Vec<PlannedTransfer> = []
+    pub skipped_count: u64 = 0u64
+    pub canceled: bool = false
+}
+
+pub struct PendingCopyPlanRequest {
+    pub srcs: Vec<str> = []
+    pub dest_dir: str = ""
+    pub kind: u32 = 0u32
+    pub ask_conflicts: bool = true
+    pub force_cross_vol: bool = false
+}
+
+pub struct CopyJobsState {
+    pub native_ready: bool = false
+    pub copy_fd: Option<i32> = .None
+    pub active: bool = false
+    pub panel_visible: bool = false
+    pub panel_ever_shown: bool = false
+    pub active_job_id: u64 = 0u64
+    pub active_kind: u32 = 0u32
+    pub current_file: str = ""
+    pub active_label: str = ""
+    pub bytes_done: u64 = 0u64
+    pub bytes_total: u64 = 0u64
+    pub queued_count: u32 = 0u32
+    pub last_status: str = ""
+    pub jobs_completed: u64 = 0u64
+    pub pending_requests: Vec<PendingCopyPlanRequest> = []
+    pub in_flight_dsts: Vec<(u64, str)> = []
+    pub close_warn_open: bool = false
+    pub close_warn_target: CloseWarnTarget = .None
+    pub pending_cancel_active: bool = false
+    pub pending_cancel_all: bool = false
+    pub pending_cancel_all_and_finish: bool = false
+    pub conflict_override: Option<ConflictResolution> = .None
+}
+
+pub enum CopyJobMsg {
+    CancelActive
+    CancelAll
+    DismissCloseWarning
+    ConfirmCloseAndCancel
+}
+
+pub fn copy_jobs_has_active_work(s: AppState) -> bool {
+    s.copy_jobs.active
+        || s.copy_jobs.queued_count > 0u32
+        || !s.copy_jobs.pending_requests.is_empty()
+}
+
+pub fn copy_jobs_request_quit(mut s: AppState) {
+    if copy_jobs_has_active_work(s) {
+        s.copy_jobs.close_warn_open = true
+        s.copy_jobs.close_warn_target = .QuitApp
+        s.win_mgr.dirty_all_windows = true
+        return
+    }
+    s.quit_requested = true
+}
+
+pub fn copy_jobs_should_warn_close(mut s: AppState, wid: WinId) -> bool {
+    if copy_jobs_has_active_work(s) {
+        s.copy_jobs.close_warn_open = true
+        s.copy_jobs.close_warn_target = .CloseWindow(wid)
+        s.win_mgr.dirty_all_windows = true
+        return true
+    }
+    false
+}
+
+pub fn update_copy_job_msg(mut s: AppState, move msg: CopyJobMsg) {
+    match move msg {
+        .CancelActive => {
+            s.copy_jobs.pending_cancel_active = true
+        }
+        .CancelAll => {
+            s.copy_jobs.pending_cancel_all = true
+        }
+        .DismissCloseWarning => {
+            s.copy_jobs.close_warn_open = false
+            s.copy_jobs.close_warn_target = .None
+        }
+        .ConfirmCloseAndCancel => {
+            s.copy_jobs.pending_cancel_all_and_finish = true
+        }
+    }
+}
+
+// ---------- Path & Conflict Planning ----------
+
+priv fn copy_lstat_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    (try std.sys.Fs.stat(path)).is_ok()
+}
+
+priv fn copy_split_name_ext(base: str) -> (str, str) {
+    let i = base.len()
+    while i > 0u64 {
+        i -= 1u64
+        if base.byte(i) == '.' && i > 0u64 {
+            return (base[0u64..i].clone(), base[i..].clone())
+        }
+    }
+    (base.clone(), "")
+}
+
+priv fn copy_path_taken(
+    cand: str,
+    planned: Set<str>,
+    in_flight: Vec<(u64, str)>,
+) -> bool needs { std.sys.Fs } {
+    if planned.contains(cand) { return true }
+    let clean = drag_clean_path(cand)
+    for (_, dst) in in_flight {
+        if drag_clean_path(dst) == clean { return true }
+    }
+    copy_lstat_exists(cand)
+}
+
+priv fn copy_unique_name(
+    dir: str,
+    base: str,
+    suffix: str,
+    planned: Set<str>,
+    in_flight: Vec<(u64, str)>,
+) -> str needs { std.sys.Fs } {
+    let (stem, ext) = copy_split_name_ext(base)
+    let first = cp.core.join_path(dir, "${stem}${suffix}${ext}")
+    if !copy_path_taken(first, planned, in_flight) { return first }
+    let n: u64 = 2u64
+    while n < 100000u64 {
+        let cand = cp.core.join_path(dir, "${stem}${suffix} ${n}${ext}")
+        if !copy_path_taken(cand, planned, in_flight) { return cand }
+        n += 1u64
+    }
+    cp.core.join_path(dir, "${stem}${suffix} ${n}${ext}")
+}
+
+pub fn copy_plan_transfers(
+    srcs: Vec<str>,
+    dest_dir: str,
+    is_move: bool,
+    is_duplicate: bool,
+    force_cross_vol: bool,
+    in_flight: Vec<(u64, str)>,
+    override_policy: Option<ConflictResolution>,
+    ask_conflict: |str, str, i32, u64| -> (ConflictResolution, bool),
+) -> CopyPlanResult needs { std.sys.Fs } {
+    let clean_dest = drag_clean_path(dest_dir)
+    if clean_dest.is_empty() || !dir_exists(clean_dest) {
+        return CopyPlanResult {}
+    }
+
+    let op_kind: i32 = if is_move { DRAG_OP_MOVE } else { DRAG_OP_COPY }
+    let items: Vec<PlannedTransfer> = []
+    let planned_dsts = Set.new<str>()
+    let apply_all_policy: Option<ConflictResolution> = override_policy
+    let skipped_count: u64 = 0u64
+
+    let canceled = for i in 0u64..srcs.len() {
+        let src = drag_clean_path(srcs[i])
+        if src.is_empty() || !copy_lstat_exists(src) { continue }
+        if drag_is_same_or_descendant(src, clean_dest) { continue }
+
+        let parent = drag_clean_path(cp.core.path_parent(src))
+        let same_dir = (parent == clean_dest)
+        if is_move && same_dir { continue }
+
+        let base = cp.core.path_basename(src)
+        if is_duplicate || (!is_move && same_dir) {
+            // Duplicate and pasting a copy into its own folder keep auto-renaming without prompting.
+            let dst = copy_unique_name(clean_dest, base, " copy", planned_dsts, in_flight)
+            planned_dsts.insert(dst.clone())
+            items.push(PlannedTransfer {
+                src,
+                dst,
+                is_move: false,
+                replace_existing: false,
+                force_cross_vol: false,
+            })
+            continue
+        }
+
+        let desired = cp.core.join_path(clean_dest, base)
+        let final_dst = desired.clone()
+        let replace_existing = false
+
+        if copy_path_taken(final_dst, planned_dsts, in_flight) {
+            let remaining = srcs.len() - i
+            let choice = match apply_all_policy {
+                .Some(pol) => pol
+                .None => {
+                    let (picked, all) = ask_conflict(base, clean_dest, op_kind, remaining)
+                    if all { apply_all_policy = .Some(picked) }
+                    picked
+                }
+            }
+            match choice {
+                .Replace => {
+                    replace_existing = true
+                }
+                .KeepBoth => {
+                    let suf = if is_move { " 2" } else { " copy" }
+                    final_dst = copy_unique_name(clean_dest, base, suf, planned_dsts, in_flight)
+                }
+                .Skip => {
+                    skipped_count += 1u64
+                    continue
+                }
+                .Cancel => {
+                    break true
+                }
+            }
+        }
+
+        planned_dsts.insert(final_dst.clone())
+        items.push(PlannedTransfer {
+            src,
+            dst: final_dst,
+            is_move,
+            replace_existing,
+            force_cross_vol,
+        })
+    } else {
+        false
+    }
+
+    if canceled {
+        return CopyPlanResult { items: [], skipped_count: 0u64, canceled: true }
+    }
+    CopyPlanResult { items, skipped_count, canceled: false }
+}
+
+priv fn effective_conflict_override(s: AppState) -> Option<ConflictResolution> {
+    if s.copy_jobs.conflict_override.is_some() {
+        return s.copy_jobs.conflict_override
+    }
+    s.drag.conflict_override
+}
+
+priv fn make_job_label(kind: u32, count: u64) -> str {
+    let noun = if count == 1u64 { "1 item" } else { "${count} items" }
+    if kind == COPY_JOB_DUPLICATE {
+        "Duplicate ${noun}"
+    } else if kind == COPY_JOB_MOVE {
+        "Move ${noun}"
+    } else {
+        "Copy ${noun}"
+    }
+}
+
+priv fn serialize_plan_tsv(items: Vec<PlannedTransfer>) -> str {
+    let buf = std.bytes.Bytes.with_capacity(items.len() * 96u64)
+    for it in items {
+        let k = if it.is_move {
+            if it.force_cross_vol { "X" } else { "M" }
+        } else {
+            "C"
+        }
+        let r = if it.replace_existing { "1" } else { "0" }
+        buf.push_str("${k}\t${r}\t${it.src}\t${it.dst}\n")
+    }
+    buf.to_str() ?? ""
+}
+
+// ---------- High-Level Request Entrypoints (called from engine_ops / input / drag) ----------
+
+pub fn copy_jobs_request_duplicate(mut s: AppState) needs { std.sys.Fs } {
+    let sel = active_pane_selected(s)
+    if sel.is_empty() { return }
+    let dst = cp.core.path_parent(sel[0])
+    if dst.is_empty() || !dir_exists(dst) { return }
+    if s.copy_jobs.native_ready {
+        s.copy_jobs.pending_requests.push(PendingCopyPlanRequest {
+            srcs: sel,
+            dest_dir: dst,
+            kind: COPY_JOB_DUPLICATE,
+            ask_conflicts: false,
+            force_cross_vol: false,
+        })
+        return
+    }
+    copy_jobs_run_sync_with_conflicts(mut s, sel, dst, false, true)
+}
+
+pub fn copy_jobs_request_copy_to_other_pane(mut s: AppState) needs { std.sys.Fs } {
+    let sel = active_pane_selected(s)
+    let .Some(other) = other_pane_idx(s) else {
+        push_toast(mut s, "Open 2+ panes to Copy (F5)", false)
+        return
+    }
+    if sel.is_empty() { return }
+    let dst = s.panes[other].path.clone()
+    if dst.is_empty() || is_virtual_finder_path(dst) || !dir_exists(dst) { return }
+    if s.copy_jobs.native_ready {
+        s.copy_jobs.pending_requests.push(PendingCopyPlanRequest {
+            srcs: sel,
+            dest_dir: dst,
+            kind: COPY_JOB_COPY,
+            ask_conflicts: true,
+            force_cross_vol: false,
+        })
+        return
+    }
+    copy_jobs_run_sync_with_conflicts(mut s, sel, dst, false, false)
+}
+
+pub fn copy_jobs_request_move_to_other_pane(mut s: AppState) needs { std.sys.Fs } {
+    let sel = active_pane_selected(s)
+    let .Some(other) = other_pane_idx(s) else {
+        push_toast(mut s, "Open 2+ panes to Move (F6)", false)
+        return
+    }
+    if sel.is_empty() { return }
+    let dst = s.panes[other].path.clone()
+    if dst.is_empty() || is_virtual_finder_path(dst) || !dir_exists(dst) { return }
+    if s.copy_jobs.native_ready {
+        s.copy_jobs.pending_requests.push(PendingCopyPlanRequest {
+            srcs: sel,
+            dest_dir: dst,
+            kind: COPY_JOB_MOVE,
+            ask_conflicts: true,
+            force_cross_vol: false,
+        })
+        return
+    }
+    copy_jobs_run_sync_with_conflicts(mut s, sel, dst, true, false)
+}
+
+pub fn copy_jobs_request_drop(mut s: AppState, paths: Vec<str>, dir: str, copying: bool) needs { std.sys.Fs } {
+    if paths.is_empty() || dir.is_empty() || !dir_exists(dir) { return }
+    if s.copy_jobs.native_ready {
+        s.copy_jobs.pending_requests.push(PendingCopyPlanRequest {
+            srcs: paths.clone(),
+            dest_dir: dir.clone(),
+            kind: if copying { COPY_JOB_COPY } else { COPY_JOB_MOVE },
+            ask_conflicts: true,
+            force_cross_vol: false,
+        })
+        return
+    }
+    copy_jobs_run_sync_with_conflicts(mut s, paths, dir, !copying, false)
+}
+
+// Synchronous fallback used only in pure-Blood unit tests where run_desktop_runner never initialized CpCopy.
+pub fn copy_jobs_run_sync_with_conflicts(
+    mut s: AppState,
+    srcs: Vec<str>,
+    dest_dir: str,
+    is_move: bool,
+    is_duplicate: bool,
+) needs { std.sys.Fs } {
+    let pol = effective_conflict_override(s) ?? .KeepBoth
+    let plan = copy_plan_transfers(
+        srcs,
+        dest_dir,
+        is_move,
+        is_duplicate,
+        false,
+        [],
+        .Some(pol),
+        { _, _, _, _ => (pol, true) },
+    )
+    if plan.canceled {
+        push_toast(mut s, "Operation cancelled", false)
+        return
+    }
+    if plan.items.is_empty() {
+        if plan.skipped_count > 0u64 {
+            push_toast(mut s, "Skipped ${plan.skipped_count} existing item(s)", false)
+        }
+        return
+    }
+
+    let ops: Vec<cp.core.UndoFileOp> = []
+    let done: u64 = 0u64
+    for it in plan.items {
+        let displaced: Option<cp.core.UndoFileOp> = .None
+        if it.replace_existing && copy_lstat_exists(it.dst) {
+            match try cp.fs.trash_entries_local([it.dst.clone()], local_trash_dir(s), s.now_ns) {
+                .Ok(trec) => {
+                    if !trec.ops.is_empty() {
+                        displaced = .Some(trec.ops[0].clone())
+                    }
+                }
+                .Err(e) => {
+                    push_toast(mut s, "Replace failed: ${e.message}", false)
+                    continue
+                }
+            }
+        }
+        if it.is_move {
+            match try move_no_overwrite(it.src, it.dst) {
+                .Ok(_) => {
+                    if move displaced is .Some(d) { ops.push(move d) }
+                    ops.push(.Move { from: it.src.clone(), to: it.dst.clone() })
+                    done += 1u64
+                }
+                .Err(e) => {
+                    if move displaced is .Some(d) {
+                        if d is .Trash { original, trashed } {
+                            let _ = try std.sys.Fs.rename(trashed, original)
+                        }
+                    }
+                    push_toast(mut s, "Move failed: ${e.message}", false)
+                }
+            }
+        } else {
+            match try copy_tree_safe(it.src, it.dst) {
+                .Ok(_) => {
+                    if move displaced is .Some(d) { ops.push(move d) }
+                    ops.push(.CopyItem { src: it.src.clone(), created: it.dst.clone() })
+                    done += 1u64
+                }
+                .Err(e) => {
+                    if move displaced is .Some(d) {
+                        if d is .Trash { original, trashed } {
+                            let _ = try std.sys.Fs.rename(trashed, original)
+                        }
+                    }
+                    push_toast(mut s, "Copy failed: ${e.message}", false)
+                }
+            }
+        }
+    }
+
+    if !ops.is_empty() {
+        let kind = if is_duplicate { COPY_JOB_DUPLICATE } else if is_move { COPY_JOB_MOVE } else { COPY_JOB_COPY }
+        let rec = cp.core.UndoRecord {
+            id: if s.now_ns > 0i64 { s.now_ns.to_u64() } else { 1u64 },
+            label: make_job_label(kind, done),
+            ops: move ops,
+            created_ns: s.now_ns,
+        }
+        push_undo(mut s, move rec)
+        capture_pending_undo_fingerprints(mut s)
+        refresh_all_panes(mut s)
+        let verb = if is_duplicate { "Duplicated" } else if is_move { "Moved" } else { "Copied" }
+        push_toast(mut s, "${verb} ${done} item(s)", true)
+    }
+}
+
+// ---------- Native Background Enqueue, Progress Polling, Completion & Undo ----------
+
+pub fn copy_jobs_submit_planned(
+    mut s: AppState,
+    items: Vec<PlannedTransfer>,
+    dest_dir: str,
+    kind: u32,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, CpCopy } {
+    if items.is_empty() { return 0u64 }
+    let label = make_job_label(kind, items.len())
+    let tsv = serialize_plan_tsv(items)
+    let lb = std.bytes.of_str(label)
+    let db = std.bytes.of_str(dest_dir)
+    let tb = std.bytes.of_str(local_trash_dir(s))
+    let ib = std.bytes.of_str(tsv)
+    let qa_flag: i32 = if s.qa_audit_mode { 1 } else { 0 }
+    let jid = CpCopy.submit_job(kind, lb.view_of(), db.view_of(), tb.view_of(), qa_flag, ib.view_of())
+    if jid == 0u64 { return 0u64 }
+    for it in items {
+        s.copy_jobs.in_flight_dsts.push((jid, it.dst.clone()))
+    }
+    if !s.copy_jobs.active {
+        s.copy_jobs.active = true
+        s.copy_jobs.active_job_id = jid
+        s.copy_jobs.active_kind = kind
+        s.copy_jobs.active_label = label
+    } else {
+        s.copy_jobs.queued_count += 1u32
+    }
+    jid
+}
+
+pub fn copy_jobs_enqueue_with_conflicts(
+    mut s: AppState,
+    srcs: Vec<str>,
+    dest_dir: str,
+    is_move: bool,
+    is_duplicate: bool,
+    force_cross_vol: bool,
+) needs { std.sys.Fs, std.sys.Clock, CpCopy, CpDrag } {
+    let plan = copy_plan_transfers(
+        srcs,
+        dest_dir,
+        is_move,
+        is_duplicate,
+        force_cross_vol,
+        s.copy_jobs.in_flight_dsts,
+        effective_conflict_override(s),
+        { name, ddir, op, rem =>
+            let nb = std.bytes.of_str(name)
+            let db = std.bytes.of_str(ddir)
+            let apply_all: i32 = 0
+            let code = CpDrag.confirm_conflict(nb.view_of(), db.view_of(), op, rem.to_i32(), mut apply_all)
+            let res: ConflictResolution = if code == 1 {
+                .Replace
+            } else if code == 2 {
+                .KeepBoth
+            } else if code == 3 {
+                .Skip
+            } else {
+                .Cancel
+            }
+            (res, apply_all != 0)
+        },
+    )
+    if plan.canceled {
+        s.copy_jobs.last_status = "cancelled"
+        push_toast(mut s, "Operation cancelled", false)
+        return
+    }
+    if plan.items.is_empty() {
+        if plan.skipped_count > 0u64 {
+            s.copy_jobs.last_status = "skipped"
+            push_toast(mut s, "Skipped ${plan.skipped_count} existing item(s)", false)
+        }
+        return
+    }
+    let kind = if is_duplicate { COPY_JOB_DUPLICATE } else if is_move { COPY_JOB_MOVE } else { COPY_JOB_COPY }
+    let _ = copy_jobs_submit_planned(mut s, plan.items, dest_dir, kind)
+}
+
+priv fn remove_in_flight_job(mut s: AppState, job_id: u64) {
+    let kept: Vec<(u64, str)> = []
+    for (jid, dst) in s.copy_jobs.in_flight_dsts {
+        if jid != job_id {
+            kept.push((jid, dst.clone()))
+        }
+    }
+    s.copy_jobs.in_flight_dsts = kept
+}
+
+priv fn apply_completed_job_tsv(mut s: AppState, tsv: str) needs { std.sys.Fs, std.sys.Clock } {
+    let lines = tsv.split("\n")
+    if lines.is_empty() { return }
+    let hdr = lines[0].split("\t")
+    if hdr.len() < 7u64 || hdr[0] != "JOB" { return }
+
+    let job_id_opt: Option<u64> = try std.num.parse_u64(hdr[1])
+    let job_id: u64 = job_id_opt ?? 0u64
+    let status = hdr[2].clone()
+    let kind_opt: Option<u64> = try std.num.parse_u64(hdr[3])
+    let kind: u32 = (kind_opt ?? 0u64).to_u32()
+    let dest_dir = hdr[4].clone()
+    let orig_label = hdr[5].clone()
+    let err_msg = hdr[6].clone()
+
+    remove_in_flight_job(mut s, job_id)
+    s.copy_jobs.last_status = status.clone()
+    s.copy_jobs.jobs_completed += 1u64
+
+    let ops: Vec<cp.core.UndoFileOp> = []
+    let item_count: u64 = 0u64
+    for i in 1u64..lines.len() {
+        let ln = lines[i]
+        if ln.is_empty() { continue }
+        let cols = ln.split("\t")
+        if cols.len() < 3u64 { continue }
+        let tag = cols[0]
+        if tag == "TRASH" {
+            ops.push(.Trash { original: cols[1].clone(), trashed: cols[2].clone() })
+        } else if tag == "COPY" {
+            ops.push(.CopyItem { src: cols[1].clone(), created: cols[2].clone() })
+            item_count += 1u64
+        } else if tag == "MOVE" {
+            ops.push(.Move { from: cols[1].clone(), to: cols[2].clone() })
+            item_count += 1u64
+        }
+    }
+
+    s.now_ns = std.time.wall_ns()
+    if !ops.is_empty() {
+        let lbl = if item_count > 0u64 { make_job_label(kind, item_count) } else { orig_label }
+        let rec = cp.core.UndoRecord {
+            id: if s.now_ns > 0i64 { s.now_ns.to_u64() } else { 1u64 },
+            label: lbl,
+            ops: move ops,
+            created_ns: s.now_ns,
+        }
+        push_undo(mut s, move rec)
+        capture_pending_undo_fingerprints(mut s)
+    }
+
+    cloud_dir_cache_clear(mut s)
+    let prev_nr = s.cloud.native_ready
+    s.cloud.native_ready = false
+    if s.win_mgr.initialized && !s.win_mgr.windows.is_empty() {
+        refresh_all_windows_active_tabs(mut s)
+    } else {
+        refresh_all_panes(mut s)
+    }
+    s.cloud.native_ready = prev_nr
+    if prev_nr { cloud_schedule_async_meta(mut s, s.active_pane_idx) }
+    s.win_mgr.dirty_all_windows = true
+
+    let dest_name = cp.core.path_basename(dest_dir)
+    if status == "cancelled" {
+        if item_count > 0u64 {
+            let verb = if kind == COPY_JOB_MOVE { "moved" } else { "copied" }
+            push_toast(mut s, "Cancelled (${item_count} item(s) ${verb})", true)
+        } else {
+            push_toast(mut s, "Copy cancelled", false)
+        }
+    } else if status == "error" && !err_msg.is_empty() {
+        push_toast(mut s, err_msg, item_count > 0u64)
+    } else if item_count > 0u64 {
+        if kind == COPY_JOB_DUPLICATE {
+            push_toast(mut s, "Duplicated ${item_count} item(s)", true)
+        } else if kind == COPY_JOB_MOVE {
+            push_toast(mut s, "Moved ${item_count} item(s) to ${dest_name}", true)
+        } else {
+            push_toast(mut s, "Copied ${item_count} item(s) to ${dest_name}", true)
+        }
+    }
+}
+
+pub fn copy_jobs_drain_completed(mut s: AppState) -> bool needs { std.sys.Fs, std.sys.Clock, CpCopy } {
+    let any = false
+    let buf = std.Vec.zeroed_u8(262144u64)
+    loop {
+        let n = CpCopy.pop_completed(mut buf.view_of_mut())
+        if n < -1 {
+            let need = (-n).to_u64()
+            if need > buf.len() && need <= 16_777_216u64 {
+                buf = std.Vec.zeroed_u8(need)
+                n = CpCopy.pop_completed(mut buf.view_of_mut())
+            }
+        }
+        if n <= 0 { break }
+        let tsv = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        apply_completed_job_tsv(mut s, tsv)
+        any = true
+    }
+    any
+}
+
+/// Flushes clipboard/copy requests and drains background progress & completions.
+/// Returns true ONLY when visible UI state changed (guarantees zero redraws when idle or < 0.3s).
+pub fn copy_jobs_flush_and_drain(mut s: AppState) -> bool needs { std.sys.Fs, std.sys.Clock, CpCopy, CpDrag } {
+    let visual_changed = false
+
+    let _ = clipboard_flush_pending(mut s)
+
+    if s.copy_jobs.pending_cancel_active {
+        s.copy_jobs.pending_cancel_active = false
+        let _ = CpCopy.cancel_active()
+        visual_changed = true
+    }
+    if s.copy_jobs.pending_cancel_all {
+        s.copy_jobs.pending_cancel_all = false
+        let _ = CpCopy.cancel_all()
+        s.copy_jobs.in_flight_dsts.clear()
+        visual_changed = true
+    }
+    if s.copy_jobs.pending_cancel_all_and_finish {
+        s.copy_jobs.pending_cancel_all_and_finish = false
+        let _ = CpCopy.cancel_all()
+        let _ = CpCopy.wait_idle(3000)
+        let _ = copy_jobs_drain_completed(mut s)
+        s.copy_jobs.in_flight_dsts.clear()
+        s.copy_jobs.active = false
+        s.copy_jobs.panel_visible = false
+        s.copy_jobs.queued_count = 0u32
+        s.copy_jobs.close_warn_open = false
+        let target = s.copy_jobs.close_warn_target
+        s.copy_jobs.close_warn_target = .None
+        match target {
+            .QuitApp => { s.quit_requested = true }
+            .CloseWindow(wid) => { close_window_by_id(mut s, wid) }
+            .None => {}
+        }
+        return true
+    }
+
+    let reqs = std.mem.take(mut s.copy_jobs.pending_requests)
+    for req in reqs {
+        let is_move = req.kind == COPY_JOB_MOVE
+        let is_dup = req.kind == COPY_JOB_DUPLICATE
+        copy_jobs_enqueue_with_conflicts(mut s, req.srcs, req.dest_dir, is_move, is_dup, req.force_cross_vol)
+    }
+
+    let prog = CopyProgressC {}
+    let file_buf = std.Vec.zeroed_u8(1024u64)
+    let label_buf = std.Vec.zeroed_u8(512u64)
+    let _ = CpCopy.poll_progress(mut prog, mut file_buf.view_of_mut(), mut label_buf.view_of_mut())
+
+    let new_active = prog.active != 0u32
+    let new_visible = new_active && prog.panel_visible != 0u32
+    let new_file = if prog.file_len > 0u32 {
+        std.text.from_utf8_lossy(file_buf.view_of()[..prog.file_len.to_u64()])
+    } else {
+        ""
+    }
+    let new_label = if prog.label_len > 0u32 {
+        std.text.from_utf8_lossy(label_buf.view_of()[..prog.label_len.to_u64()])
+    } else {
+        ""
+    }
+
+    if new_visible != s.copy_jobs.panel_visible {
+        visual_changed = true
+    } else if new_visible && (
+        prog.bytes_done != s.copy_jobs.bytes_done
+            || prog.bytes_total != s.copy_jobs.bytes_total
+            || prog.queued_count != s.copy_jobs.queued_count
+            || new_file != s.copy_jobs.current_file
+            || prog.active_job_id != s.copy_jobs.active_job_id
+    ) {
+        visual_changed = true
+    }
+
+    s.copy_jobs.active = new_active
+    s.copy_jobs.panel_visible = new_visible
+    if new_visible { s.copy_jobs.panel_ever_shown = true }
+    s.copy_jobs.active_job_id = prog.active_job_id
+    s.copy_jobs.active_kind = prog.kind
+    s.copy_jobs.bytes_done = prog.bytes_done
+    s.copy_jobs.bytes_total = prog.bytes_total
+    s.copy_jobs.queued_count = prog.queued_count
+    s.copy_jobs.current_file = new_file
+    s.copy_jobs.active_label = new_label
+
+    if prog.completed_ready > 0u32 {
+        if copy_jobs_drain_completed(mut s) {
+            visual_changed = true
+        }
+    }
+
+    if s.copy_jobs.close_warn_open && !copy_jobs_has_active_work(s) {
+        s.copy_jobs.close_warn_open = false
+        s.copy_jobs.close_warn_target = .None
+        visual_changed = true
+    }
+
+    visual_changed
+}
+
+// ---------- Progress Panel & Mid-Copy Close/Quit Warning UI ----------
+
+priv fn truncate_middle(name: str, max_bytes: u64) -> str {
+    if name.len() <= max_bytes || max_bytes < 10u64 {
+        return name.clone()
+    }
+    let head = name.floor_char_boundary((max_bytes - 3u64) / 2u64)
+    let tail_start = name.floor_char_boundary(name.len() - (max_bytes - 3u64 - head))
+    "${name[0u64..head]}…${name[tail_start..]}"
+}
+
+priv fn draw_copy_progress_panel(s: AppState, mut v: ui.View<AppMsg>) {
+    if !s.copy_jobs.panel_visible { return }
+    let th = s.theme
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    let card_bg = if th.dark {
+        ui.Color.from_rgb(0x232329u32, 0.96)
+    } else {
+        ui.Color.from_rgb(0xfcfcfdu32, 0.97)
+    }
+    let card_st = v.style(ui.Style {
+        bg: .Some(card_bg),
+        border: .Some(chrome_outer_contour(th)),
+        border_w: 1.0,
+        corners: .Squircle,
+        radius: 12.0,
+        shadow_blur: 22.0,
+        shadow_dy: 8.0,
+        shadow_alpha: if th.dark { 0.40 } else { 0.16 },
+    })
+
+    let card_w = std.num.min(344.0, std.num.max(240.0, s.win_w - 32.0))
+    let bar_w = std.num.max(120.0, card_w - 28.0)
+    let done = s.copy_jobs.bytes_done
+    let total = s.copy_jobs.bytes_total
+    let frac: f32 = if total > 0u64 {
+        std.num.clamp(done.to_f64() / total.to_f64(), 0.0, 1.0).to_f32()
+    } else {
+        0.0
+    }
+    let pct: u64 = (frac.to_f64() * 100.0).to_u64()
+    let fill_w = std.num.max(if frac > 0.0 { 4.0 } else { 0.0 }, bar_w * frac)
+
+    let verb = if s.copy_jobs.active_kind == COPY_JOB_DUPLICATE {
+        "Duplicating"
+    } else if s.copy_jobs.active_kind == COPY_JOB_MOVE {
+        "Moving"
+    } else {
+        "Copying"
+    }
+    let title = if s.copy_jobs.queued_count > 0u32 {
+        "${verb} (+${s.copy_jobs.queued_count})"
+    } else {
+        verb
+    }
+    let fname = if s.copy_jobs.current_file.is_empty() {
+        "Preparing…"
+    } else {
+        truncate_middle(s.copy_jobs.current_file, 36u64)
+    }
+    let bytes_lbl = if total > 0u64 {
+        "${cp.core.format_bytes(done)} of ${cp.core.format_bytes(total)}"
+    } else {
+        "Preparing…"
+    }
+
+    let title_st = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) })
+    let file_st = v.style(ui.Style { color: .Some(th.text_secondary), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let meta_st = v.style(ui.Style { color: .Some(th.text_muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let track_bg = if th.dark {
+        ui.Color.from_rgb(0xffffffu32, 0.12)
+    } else {
+        ui.Color.from_rgb(0x000000u32, 0.10)
+    }
+    let track_st = v.style(ui.Style { bg: .Some(track_bg), radius: 3.0 })
+    let fill_st = v.style(ui.Style { bg: .Some(th.accent), radius: 3.0 })
+    let cancel_st = md_chip(s, mut v, th.card_alt_bg, th.text_secondary)
+
+    v.col("copy_progress_layer", ui.Box {
+        style: layer,
+        h: ui.Sizing.fill(),
+        align: .End,
+        justify: .End,
+        pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 38.0, specified: true },
+    }) { mut v =>
+        v.col("copy_progress_card", ui.Box {
+            style: card_st,
+            w: ui.Sizing.fixed(card_w),
+            h: ui.Sizing.hug(),
+            gap: 7.0,
+            pad: ui.Insets.all(14.0),
+        }) { mut v =>
+            v.describe(0u8, "${title}: ${fname}, ${bytes_lbl}")
+            v.row("copy_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                v.text_box("copy_title", title, ui.Sizing.fill(), ui.Sizing.hug(), title_st)
+                v.row("copy_btns", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 6.0 }) { mut v =>
+                    if s.copy_jobs.queued_count > 0u32 {
+                        v.button_box("copy_cancel_all", "Cancel All", ui.Sizing.hug(), ui.Sizing.hug(), cancel_st, .CopyJob(.CancelAll))
+                        v.describe(0u8, "Cancel all queued file operations")
+                    }
+                    v.button_box("copy_cancel", "Cancel", ui.Sizing.hug(), ui.Sizing.hug(), cancel_st, .CopyJob(.CancelActive))
+                    v.describe(0u8, "Cancel current file operation")
+                }
+            }
+            v.text_box("copy_file", fname, ui.Sizing.fill(), ui.Sizing.hug(), file_st)
+            v.row("copy_bar_track", ui.Box {
+                style: track_st,
+                w: ui.Sizing.fixed(bar_w),
+                h: ui.Sizing.fixed(6.0),
+            }) { mut v =>
+                v.describe(0u8, "Progress ${pct} percent")
+                if fill_w > 0.0 {
+                    v.rect("copy_bar_fill", ui.Box {
+                        style: fill_st,
+                        w: ui.Sizing.fixed(fill_w),
+                        h: ui.Sizing.fixed(6.0),
+                    })
+                }
+            }
+            v.row("copy_meta", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                v.text_box("copy_bytes", bytes_lbl, ui.Sizing.fill(), ui.Sizing.hug(), meta_st)
+                v.text_box("copy_pct", "${pct}%", ui.Sizing.hug(), ui.Sizing.hug(), meta_st)
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { button: .Left, .. } => ui.Reply.Take,
+                _ => ui.Reply.Pass,
+            }
+        }
+    }
+}
+
+priv fn draw_copy_close_warn_modal(s: AppState, mut v: ui.View<AppMsg>) {
+    if !s.copy_jobs.close_warn_open { return }
+    let is_quit = s.copy_jobs.close_warn_target == .QuitApp
+    let action_btn = if is_quit { "Stop & Quit" } else { "Stop & Close" }
+    let summary = if s.copy_jobs.bytes_total > 0u64 {
+        "${cp.core.format_bytes(s.copy_jobs.bytes_done)} of ${cp.core.format_bytes(s.copy_jobs.bytes_total)}"
+    } else if !s.copy_jobs.current_file.is_empty() {
+        s.copy_jobs.current_file.clone()
+    } else {
+        "in progress"
+    }
+    let body = if is_quit {
+        "A file operation (${summary}) is still running. Quitting now will cancel it and remove any partially written file."
+    } else {
+        "A file operation (${summary}) is still running. Closing this window will cancel it and remove any partially written file."
+    }
+
+    ov_shell(s, mut v, "copy_close_warn", "File Operation in Progress", 450.0, 0.0, false) { mut v =>
+        v.describe_dialog()
+        ov_copy(s, mut v, "warn_body", body)
+        let danger_st = md_chip(s, mut v, s.theme.danger, s.theme.on_accent)
+        v.row("warn_footer", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ov_button(s, mut v, "keep_copying", "Keep Copying", false, .CopyJob(.DismissCloseWarning))
+            v.describe(0u8, "Keep copying and cancel closing")
+            v.button_styled("confirm_stop", action_btn, danger_st, .CopyJob(.ConfirmCloseAndCancel))
+            v.describe(0u8, "${action_btn} and cancel active file operations")
+        }
+    }
+}
+
+pub fn draw_copy_jobs_overlays(s: AppState, mut v: ui.View<AppMsg>) {
+    draw_copy_progress_panel(s, mut v)
+    draw_copy_close_warn_modal(s, mut v)
+}
+
+// ---------- Unit Tests ----------
+
+test "conflict planning handles Replace, Keep Both, Skip, Cancel, Apply to all, and Duplicate auto-rename" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_plan")?
+        defer { tmp.close_quiet() }
+        let src_dir = cp.core.join_path(tmp.path(), "src")
+        let dst_dir = cp.core.join_path(tmp.path(), "dst")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(dst_dir)?
+
+        let s1 = cp.core.join_path(src_dir, "a.txt")
+        let s2 = cp.core.join_path(src_dir, "b.txt")
+        let d1 = cp.core.join_path(dst_dir, "a.txt")
+        let d2 = cp.core.join_path(dst_dir, "b.txt")
+        std.sys.write_text(s1, "new-a")?
+        std.sys.write_text(s2, "new-b")?
+        std.sys.write_text(d1, "old-a")?
+        std.sys.write_text(d2, "old-b")?
+
+        // Apply-to-all Replace asks only once for 2 conflicting files.
+        let prompts: u64 = 0u64
+        let p_rep = copy_plan_transfers(
+            [s1.clone(), s2.clone()],
+            dst_dir.clone(),
+            false,
+            false,
+            false,
+            [],
+            .None,
+            { _, _, _, _ =>
+                prompts += 1u64
+                (.Replace, true)
+            },
+        )
+        assert !p_rep.canceled
+        assert prompts == 1u64
+        assert p_rep.items.len() == 2u64
+        assert p_rep.items[0].replace_existing && p_rep.items[1].replace_existing
+
+        // Keep Both generates unique copy names.
+        let p_kb = copy_plan_transfers(
+            [s1.clone()],
+            dst_dir.clone(),
+            false,
+            false,
+            false,
+            [],
+            .Some(.KeepBoth),
+            { _, _, _, _ => (.KeepBoth, false) },
+        )
+        assert p_kb.items.len() == 1u64
+        assert !p_kb.items[0].replace_existing
+        assert cp.core.path_basename(p_kb.items[0].dst) == "a copy.txt"
+
+        // Skip skips conflicting items.
+        let p_sk = copy_plan_transfers(
+            [s1.clone(), s2.clone()],
+            dst_dir.clone(),
+            false,
+            false,
+            false,
+            [],
+            .Some(.Skip),
+            { _, _, _, _ => (.Skip, false) },
+        )
+        assert !p_sk.canceled && p_sk.items.is_empty() && p_sk.skipped_count == 2u64
+
+        // Cancel aborts entire batch.
+        let p_can = copy_plan_transfers(
+            [s1.clone(), s2.clone()],
+            dst_dir.clone(),
+            false,
+            false,
+            false,
+            [],
+            .Some(.Cancel),
+            { _, _, _, _ => (.Cancel, false) },
+        )
+        assert p_can.canceled && p_can.items.is_empty()
+
+        // Duplicate never prompts and auto-renames.
+        let dup_prompts: u64 = 0u64
+        let p_dup = copy_plan_transfers(
+            [s1.clone()],
+            src_dir.clone(),
+            false,
+            true,
+            false,
+            [],
+            .None,
+            { _, _, _, _ =>
+                dup_prompts += 1u64
+                (.Cancel, false)
+            },
+        )
+        assert dup_prompts == 0u64
+        assert p_dup.items.len() == 1u64
+        assert cp.core.path_basename(p_dup.items[0].dst) == "a copy.txt"
+    }
+}
+
+test "background copy queue: small copy hides panel, Replace trashes & undoes, Cancel cleans partial only" {
+    provide { std.sys.Host, CpCopy, CpDrag } {
+        let _ = CpCopy.init(1)
+        let _ = CpCopy.set_test_delay_ms(0)
+        defer { let _ = CpCopy.set_test_delay_ms(0) }
+
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_bg")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let db = cp.core.join_path(root, ".test.db")
+        let src_dir = cp.core.join_path(root, "src")
+        let dst_dir = cp.core.join_path(root, "dst")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(dst_dir)?
+
+        let f1 = cp.core.join_path(src_dir, "small.txt")
+        let d1 = cp.core.join_path(dst_dir, "small.txt")
+        std.sys.write_text(f1, "new-content")?
+        std.sys.write_text(d1, "original-content")?
+
+        let s = open_app_state(db, root, 1_767_000_000_000_000_000i64, true)
+        s.copy_jobs.native_ready = true
+
+        // 1. Small copy with Replace finishes in < 0.3s -> NO progress panel shown, old file moved to Trash, Undo restores old file!
+        s.copy_jobs.conflict_override = .Some(.Replace)
+        copy_jobs_enqueue_with_conflicts(mut s, [f1.clone()], dst_dir.clone(), false, false, false)
+        assert CpCopy.wait_idle(5000) == 1
+        let _ = copy_jobs_flush_and_drain(mut s)
+        assert !s.copy_jobs.panel_ever_shown
+        assert std.sys.Fs.read_text(d1)? == "new-content"
+        assert s.undo_stack.len() == 1u64
+        do_undo_safe(mut s)
+        assert std.sys.Fs.read_text(d1)? == "original-content"
+
+        // 2. Cross-volume move copies via copyfile and removes source; Undo moves it back!
+        let f_mv = cp.core.join_path(src_dir, "xvol.txt")
+        let d_mv = cp.core.join_path(dst_dir, "xvol.txt")
+        std.sys.write_text(f_mv, "cross-vol-body")?
+        s.copy_jobs.conflict_override = .None
+        copy_jobs_enqueue_with_conflicts(mut s, [f_mv.clone()], dst_dir.clone(), true, false, true)
+        assert CpCopy.wait_idle(5000) == 1
+        let _ = copy_jobs_flush_and_drain(mut s)
+        assert !std.sys.Fs.exists(f_mv)?
+        assert std.sys.Fs.read_text(d_mv)? == "cross-vol-body"
+        do_undo_safe(mut s)
+        assert std.sys.Fs.read_text(f_mv)? == "cross-vol-body"
+        assert !std.sys.Fs.exists(d_mv)?
+
+        // 3. Paced multi-file copy -> panel appears after 0.3s, mid-copy Cancel removes ONLY partial file 2,
+        //    preserves finished file 1 and pre-existing files, and Undo removes file 1!
+        let first_ok = cp.core.join_path(src_dir, "first.bin")
+        let big_two = cp.core.join_path(src_dir, "second_big.bin")
+        let pre_exist = cp.core.join_path(dst_dir, "second_big.bin")
+        std.sys.write_text(first_ok, "done-first")?
+        let big_buf = std.Vec.filled<u8>(3u64 * 1024u64 * 1024u64, 65u8)
+        std.sys.Fs.write(big_two, big_buf)?
+        std.sys.write_text(pre_exist, "do-not-touch")?
+
+        let _ = CpCopy.set_test_delay_ms(180)
+        s.copy_jobs.conflict_override = .Some(.Replace)
+        s.copy_jobs.panel_ever_shown = false
+        copy_jobs_enqueue_with_conflicts(mut s, [first_ok.clone(), big_two.clone()], dst_dir.clone(), false, false, false)
+
+        // Wait until panel becomes visible (> 300ms) while job is still mid-copy on second_big.bin.
+        let saw_panel = false
+        for _ in 0u64..80u64 {
+            let _ = copy_jobs_flush_and_drain(mut s)
+            if s.copy_jobs.panel_visible {
+                saw_panel = true
+                break
+            }
+            std.time.sleep(std.time.millis(25))
+        }
+        assert saw_panel
+
+        // Mid-copy close/quit warning triggers while active!
+        assert copy_jobs_should_warn_close(mut s, .Main)
+        assert s.copy_jobs.close_warn_open
+        update_copy_job_msg(mut s, .DismissCloseWarning)
+        assert !s.copy_jobs.close_warn_open
+
+        // Cancel active job mid-write.
+        update_copy_job_msg(mut s, .CancelActive)
+        let _ = copy_jobs_flush_and_drain(mut s)
+        assert CpCopy.wait_idle(5000) == 1
+        let _ = CpCopy.set_test_delay_ms(0)
+        let _ = copy_jobs_flush_and_drain(mut s)
+
+        // Pre-existing file at dst/second_big.bin was NEVER damaged or removed!
+        assert std.sys.Fs.read_text(pre_exist)? == "do-not-touch"
+        // First completed file is on disk, and Undo of the cancelled copy removes ONLY what this job created!
+        let dst_first = cp.core.join_path(dst_dir, "first.bin")
+        assert std.sys.Fs.read_text(dst_first)? == "done-first"
+        assert s.copy_jobs.last_status == "cancelled"
+        do_undo_safe(mut s)
+        assert !std.sys.Fs.exists(dst_first)?
+        assert std.sys.Fs.read_text(pre_exist)? == "do-not-touch"
+    }
+}
+
+test "multiple copy jobs queue in FIFO order and directory cancel removes only the partial file" {
+    provide { std.sys.Host, CpCopy, CpDrag } {
+        let _ = CpCopy.init(1)
+        let _ = CpCopy.set_test_delay_ms(0)
+        defer { let _ = CpCopy.set_test_delay_ms(0) }
+
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_queue")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let db = cp.core.join_path(root, ".test.db")
+        let src = cp.core.join_path(root, "src")
+        let dst1 = cp.core.join_path(root, "dst1")
+        let dst2 = cp.core.join_path(root, "dst2")
+        let tree = cp.core.join_path(src, "folder")
+        std.sys.Fs.make_dir_all(tree)?
+        std.sys.Fs.make_dir_all(dst1)?
+        std.sys.Fs.make_dir_all(dst2)?
+
+        let big_buf = std.Vec.filled<u8>(2u64 * 1024u64 * 1024u64, 66u8)
+        let j1_src = cp.core.join_path(src, "j1.bin")
+        let j2_src = cp.core.join_path(src, "j2.bin")
+        std.sys.Fs.write(j1_src, big_buf)?
+        std.sys.Fs.write(j2_src, big_buf)?
+
+        let s = open_app_state(db, root, 1_767_000_000_000_000_000i64, true)
+        s.copy_jobs.native_ready = true
+
+        // 1. Enqueue two jobs while paced so job 2 queues behind job 1.
+        let _ = CpCopy.set_test_delay_ms(80)
+        copy_jobs_enqueue_with_conflicts(mut s, [j1_src.clone()], dst1.clone(), false, false, false)
+        copy_jobs_enqueue_with_conflicts(mut s, [j2_src.clone()], dst2.clone(), false, false, false)
+        assert s.copy_jobs.queued_count >= 1u32
+        let _ = CpCopy.set_test_delay_ms(0)
+        assert CpCopy.wait_idle(5000) == 1
+        let _ = copy_jobs_flush_and_drain(mut s)
+        assert std.sys.Fs.exists(cp.core.join_path(dst1, "j1.bin"))?
+        assert std.sys.Fs.exists(cp.core.join_path(dst2, "j2.bin"))?
+        assert s.copy_jobs.jobs_completed >= 2u64
+        assert s.undo_stack.len() == 2u64
+
+        // Undo removes job 2 first, then job 1.
+        do_undo_safe(mut s)
+        assert !std.sys.Fs.exists(cp.core.join_path(dst2, "j2.bin"))?
+        assert std.sys.Fs.exists(cp.core.join_path(dst1, "j1.bin"))?
+        do_undo_safe(mut s)
+        assert !std.sys.Fs.exists(cp.core.join_path(dst1, "j1.bin"))?
+
+        // 2. Directory copy cancelled mid-file removes partial file and Undo removes the created folder.
+        let d_a = cp.core.join_path(tree, "01_small.txt")
+        let d_b = cp.core.join_path(tree, "02_big.bin")
+        std.sys.write_text(d_a, "small-ok")?
+        std.sys.Fs.write(d_b, std.Vec.filled<u8>(4u64 * 1024u64 * 1024u64, 67u8))?
+
+        let _ = CpCopy.set_test_delay_ms(120)
+        copy_jobs_enqueue_with_conflicts(mut s, [tree.clone()], dst1.clone(), false, false, false)
+        std.time.sleep(std.time.millis(150))
+        update_copy_job_msg(mut s, .CancelActive)
+        let _ = copy_jobs_flush_and_drain(mut s)
+        assert CpCopy.wait_idle(5000) == 1
+        let _ = CpCopy.set_test_delay_ms(0)
+        let _ = copy_jobs_flush_and_drain(mut s)
+
+        let dst_tree = cp.core.join_path(dst1, "folder")
+        let dst_b = cp.core.join_path(dst_tree, "02_big.bin")
+        // Partial big file must not remain on disk.
+        assert !std.sys.Fs.exists(dst_b)?
+        if std.sys.Fs.exists(dst_tree)? {
+            // If folder was created with 01_small.txt before cancel, Undo removes it cleanly.
+            do_undo_safe(mut s)
+            assert !std.sys.Fs.exists(dst_tree)?
+        }
+    }
+}

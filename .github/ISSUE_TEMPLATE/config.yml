@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Architecture overview
+    url: https://github.com/scdozier/crimsonpath/blob/main/ARCHITECTURE.md
+    about: Workspace layout, TEA runtime, native macOS bridges, and memory bounds.
+  - name: Contributing guide
+    url: https://github.com/scdozier/crimsonpath/blob/main/CONTRIBUTING.md
+    about: Blood 0.0.26 setup, test isolation rules, and verification commands.
+  - name: Security policy
+    url: https://github.com/scdozier/crimsonpath/blob/main/SECURITY.md
+    about: Private vulnerability reporting, security boundaries, and download verification.

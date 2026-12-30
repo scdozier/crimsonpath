@@ -1,0 +1,1528 @@
+namespace crimsonpath
+
+// Brief: other pages that look behind
+// 1. Free Up Space: lead with reclaimable headline ("You could free X") + safe/review split; secondary disk bar
+// 2. Installed: real per-package descriptions + why-it-is-here, scanned off the UI thread
+// 3. Downloads: 7 coloured kind filter tiles (documents, images, installers, archives, video, audio, other)
+//    + "Storage Overview" right-rail side panel
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DlKind {
+    Documents
+    Images
+    Installers
+    Archives
+    Video
+    Audio
+    Other
+}
+
+pub fn DlKind.all() -> Vec<DlKind> {
+    [.Documents, .Images, .Installers, .Archives, .Video, .Audio, .Other]
+}
+
+pub fn DlKind.label(k: DlKind) -> str {
+    match k {
+        .Documents => "Documents"
+        .Images => "Images"
+        .Installers => "Installers"
+        .Archives => "Archives"
+        .Video => "Video"
+        .Audio => "Audio"
+        .Other => "Other"
+    }
+}
+
+pub fn DlKind.short_key(k: DlKind) -> str {
+    match k {
+        .Documents => "documents"
+        .Images => "images"
+        .Installers => "installers"
+        .Archives => "archives"
+        .Video => "video"
+        .Audio => "audio"
+        .Other => "other"
+    }
+}
+
+pub fn DlKind.from_name(raw: str) -> Option<DlKind> {
+    let low = cp.core.ascii_lower(raw.trim())
+    if low == "documents" || low == "docs" { .Some(.Documents) }
+    else if low == "images" || low == "image" { .Some(.Images) }
+    else if low == "installers" || low == "installer" { .Some(.Installers) }
+    else if low == "archives" || low == "archive" { .Some(.Archives) }
+    else if low == "video" || low == "videos" { .Some(.Video) }
+    else if low == "audio" || low == "music" { .Some(.Audio) }
+    else if low == "other" { .Some(.Other) }
+    else { .None }
+}
+
+pub fn DlKind.icon(k: DlKind) -> IconKind {
+    match k {
+        .Documents => .FileText
+        .Images => .Image
+        .Installers => .Package
+        .Archives => .Archive
+        .Video => .Film
+        .Audio => .Music
+        .Other => .Layers
+    }
+}
+
+pub fn DlKind.color(k: DlKind, dark: bool) -> ui.Color {
+    let rgb = match k {
+        .Documents => if dark { 0x60a5fau32 } else { 0x2563ebu32 }
+        .Images => if dark { 0x38bdf8u32 } else { 0x0284c7u32 }
+        .Installers => if dark { 0xa78bfau32 } else { 0x7c3aedu32 }
+        .Archives => if dark { 0xfb923cu32 } else { 0xd97706u32 }
+        .Video => if dark { 0xf472b6u32 } else { 0xdb2777u32 }
+        .Audio => if dark { 0x34d399u32 } else { 0x059669u32 }
+        .Other => if dark { 0x94a3b8u32 } else { 0x64748bu32 }
+    }
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+pub fn pages_classify_dl_kind(cat: cp.core.FileCategory) -> DlKind {
+    match cat {
+        .Document | .Pdf | .Markdown | .Spreadsheet | .Presentation | .Code => .Documents
+        .Image => .Images
+        .Installer | .Application => .Installers
+        .Archive => .Archives
+        .Video => .Video
+        .Audio => .Audio
+        .Other | .Folder => .Other
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DlKindBucket {
+    pub kind: DlKind = .Other
+    pub count: u64 = 0u64
+    pub bytes: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct DlLargeItem {
+    pub path: str = ""
+    pub name: str = ""
+    pub kind: DlKind = .Other
+    pub bytes: u64 = 0u64
+}
+
+pub struct PagesPkgReq {
+    pub gen: u64 = 0u64
+    pub home: str = ""
+}
+
+pub struct PagesPkgRes {
+    pub gen: u64 = 0u64
+    pub tools: Vec<cp.core.ToolSummary> = []
+    pub pkgs: Vec<cp.core.InstalledPkg> = []
+    pub done: bool = true
+}
+
+pub struct PagesState {
+    // Installed packages off-UI-thread scan state
+    pub pkg_worker_active: bool = false
+    pub pkg_scan_pending: bool = false
+    pub pkg_scanning: bool = false
+    pub pkg_scan_gen: u64 = 0u64
+
+    // Free Up Space off-UI-thread scan & honest disk measurement state
+    pub cleanup_worker_active: bool = false
+    pub clean_scan_pending: bool = false
+    pub clean_scanning: bool = false
+    pub clean_scan_gen: u64 = 0u64
+    pub disk_measuring: bool = false
+    pub disk_apps_folded: bool = false
+    pub disk_user_files_folded: bool = false
+    pub clean_rescan_after_trash: bool = false
+    pub cleanup: CleanupRuntime = CleanupRuntime {}
+
+    // Downloads kind filter + collapsible strip state (Storage Overview panel state is per-window on AppState)
+    pub dl_kind_filter: Option<DlKind> = .None
+    pub dl_filter_strip_collapsed: bool = false
+}
+
+pub enum PagesMsg {
+    // Downloads
+    ToggleDownloadsKind(DlKind)
+    ClearDownloadsKind
+    ToggleDownloadsSpacePanel
+    ToggleDownloadsFilterStrip
+    SelectDownloadsItem(str)
+    // Free Up Space per-file Review & Safe Docker / OrbStack cleanup
+    ToggleCleanItem { cand_id: u64, idx: u64 }
+    SetCleanGroupAll { cand_id: u64, selected: bool }
+    ToggleDockerItem(str)
+    ToggleDockerGroup(u8)
+    RequestDockerCleanConfirm
+    CancelDockerCleanConfirm
+    ConfirmDockerCleanRun
+}
+
+// ---------- Path helpers ----------
+
+priv fn pages_clean_dir(path: str) -> str {
+    let p = path.trim()
+    while p.len() > 1u64 && p.ends_with("/") {
+        let head: view str = p[0u64..(p.len() - 1u64)]
+        p = head.to_owned()
+    }
+    p
+}
+
+pub fn pages_is_downloads_path(s: AppState, path: str) -> bool {
+    let dl = pages_clean_dir(s.settings.downloads_dir)
+    if dl.is_empty() {
+        return false
+    }
+    pages_clean_dir(path) == dl
+}
+
+pub fn pages_entry_bytes(pane: PaneState, ent: cp.core.FsEntry) -> u64 {
+    if cp.core.FsEntry.is_expandable_dir(ent) {
+        pane.dir_bytes.lookup(ent.path) ?? ent.size_bytes
+    } else {
+        ent.size_bytes
+    }
+}
+
+pub fn pages_downloads_entry_matches(s: AppState, pane: PaneState, ent: cp.core.FsEntry) -> bool {
+    let .Some(want) = s.pages.dl_kind_filter else {
+        return true
+    }
+    if !pages_is_downloads_path(s, pane.path) {
+        return true
+    }
+    pages_classify_dl_kind(ent.category) == want
+}
+
+pub const DL_SPACE_MIN_W: f32 = 200.0
+pub const DL_SPACE_MAX_W: f32 = 256.0
+
+pub fn pages_show_downloads_space_panel(s: AppState) -> bool {
+    if !s.dl_space_panel_open {
+        return false
+    }
+    if s.active_tab != .Folder || s.layout_kind != .OnePane {
+        return false
+    }
+    match active_pane_view(s) {
+        .Some(pane) => pages_is_downloads_path(s, pane.path)
+        .None => false
+    }
+}
+
+/// Computes the responsive Storage Overview panel width from window/available width, clamped to [200, 256] pt.
+pub fn pages_downloads_space_panel_width(s: AppState) -> f32 {
+    let win_w = if std.f32.is_finite(s.win_w) && s.win_w > 200.0 { s.win_w } else { 1360.0 }
+    let sb = if s.settings.sidebar_hidden { 0.0 } else { clamp_sidebar_w(s.sidebar_w) + SPLITTER_W }
+    let avail = std.num.max(200.0, win_w - sb)
+    std.num.clamp(avail * 0.21, DL_SPACE_MIN_W, DL_SPACE_MAX_W)
+}
+
+/// Computes the inner bar track width inside Storage Overview for a given panel width.
+pub fn pages_downloads_space_bar_width(panel_w: f32) -> f32 {
+    std.num.max(80.0, panel_w - 42.0)
+}
+
+/// Filters Downloads category buckets for card display: hides zero-count categories unless currently active.
+pub fn pages_downloads_visible_buckets(
+    buckets: Vec<DlKindBucket>,
+    active_filter: Option<DlKind>,
+) -> Vec<DlKindBucket> {
+    let out: Vec<DlKindBucket> = []
+    for bk in buckets {
+        if bk.count > 0u64 || active_filter == .Some(bk.kind) {
+            out.push(bk)
+        }
+    }
+    out
+}
+
+/// Resolves the matching `FsEntry` in `pane.entries` for a Largest Item row, or synthesizes a safe fallback.
+pub fn pages_downloads_entry_for_large_item(pane: PaneState, it: DlLargeItem) -> cp.core.FsEntry {
+    for ent in pane.entries {
+        if ent.path == it.path {
+            return ent.clone()
+        }
+    }
+    let ext = cp.core.file_extension(it.name)
+    let (cat, _) = cp.core.classify_file(it.name, false)
+    cp.core.FsEntry {
+        name: it.name.clone(),
+        display_name: it.name.clone(),
+        path: it.path.clone(),
+        is_dir: false,
+        is_app: ext == "app",
+        category: cat,
+        ext,
+        size_bytes: it.bytes,
+        size_known: true,
+    }
+}
+
+priv fn pages_is_compound_tar_ext(ext_low: str) -> bool {
+    ext_low == "gz" || ext_low == "bz2" || ext_low == "xz" || ext_low == "zst"
+}
+
+/// Splits a filename into `(stem, ext_with_dot)` when it has a plausible extension
+/// (including compound `.tar.*` extensions). Dotfiles without a second dot return `(name, "")`.
+pub fn pages_split_filename_ext(name: str) -> (str, str) {
+    if name.is_empty() || name == "." || name == ".." {
+        return (name.clone(), "")
+    }
+    let last_dot: Option<u64> = .None
+    let i = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = name.byte(i)
+        if b == '/' {
+            break
+        }
+        if b == '.' {
+            if i > 0u64 && name.byte(i - 1u64) != '/' {
+                last_dot = .Some(i)
+            }
+            break
+        }
+    }
+    let .Some(dot_ix) = last_dot else {
+        return (name.clone(), "")
+    }
+    if dot_ix + 1u64 >= name.len() {
+        return (name.clone(), "")
+    }
+    let ext_slice: view str = name[(dot_ix + 1u64)..]
+    let ext_chars: u64 = 0u64
+    for ch in ext_slice.chars() {
+        if ch == 32u32 || ch == 9u32 || ch == 10u32 || ch == 47u32 {
+            return (name.clone(), "")
+        }
+        ext_chars += 1u64
+    }
+    if ext_chars == 0u64 || ext_chars > 14u64 {
+        return (name.clone(), "")
+    }
+    let split_ix = dot_ix
+    if dot_ix > 4u64 && name.is_char_boundary(dot_ix - 4u64) && pages_is_compound_tar_ext(cp.core.ascii_lower(ext_slice.to_owned())) {
+        let prev_slice: view str = name[(dot_ix - 4u64)..dot_ix]
+        if cp.core.ascii_lower(prev_slice.to_owned()) == ".tar" {
+            split_ix = dot_ix - 4u64
+        }
+    }
+    if split_ix == 0u64 {
+        return (name.clone(), "")
+    }
+    let stem: view str = name[0u64..split_ix]
+    let ext_with_dot: view str = name[split_ix..]
+    (stem.to_owned(), ext_with_dot.to_owned())
+}
+
+priv fn pages_utf8_boundaries(s: str) -> Vec<u64> {
+    let bounds: Vec<u64> = []
+    for i in 0u64..=s.len() {
+        if s.is_char_boundary(i) {
+            bounds.push(i)
+        }
+    }
+    bounds
+}
+
+priv fn pages_format_middle_truncated(
+    name: str,
+    bounds: Vec<u64>,
+    stem_chars: u64,
+    keep_stem_chars: u64,
+) -> str {
+    let n = if bounds.len() > 0u64 { bounds.len() - 1u64 } else { 0u64 }
+    if keep_stem_chars >= stem_chars || n == 0u64 {
+        return name.clone()
+    }
+    let has_ext = stem_chars < n
+    if keep_stem_chars == 0u64 {
+        if has_ext {
+            let ext_start = bounds[stem_chars]
+            return "…${name[ext_start..]}"
+        }
+        return "…"
+    }
+    let head = if has_ext {
+        if keep_stem_chars <= 3u64 {
+            keep_stem_chars
+        } else {
+            (keep_stem_chars * 2u64 + 1u64) / 3u64
+        }
+    } else {
+        (keep_stem_chars + 1u64) / 2u64
+    }
+    let tail = keep_stem_chars - head
+    let head_end = bounds[head]
+    let tail_start = bounds[stem_chars - tail]
+    "${name[0u64..head_end]}…${name[tail_start..]}"
+}
+
+/// Unicode-safe middle filename truncation preserving extensions, driven by a width measurement callback.
+/// Returns `(display_name, was_truncated)`.
+pub fn pages_truncate_filename_middle_with(
+    name: str,
+    max_w: f32,
+    measure: |str| -> f32,
+) -> (str, bool) {
+    if name.is_empty() || !std.f32.is_finite(max_w) || max_w <= 0.0 {
+        return (name.clone(), false)
+    }
+    if measure(name) <= max_w {
+        return (name.clone(), false)
+    }
+    let bounds = pages_utf8_boundaries(name)
+    let n = if bounds.len() > 0u64 { bounds.len() - 1u64 } else { 0u64 }
+    if n <= 1u64 {
+        return (name.clone(), false)
+    }
+    let (stem, _ext) = pages_split_filename_ext(name)
+    let stem_bytes = stem.len()
+    let stem_chars: u64 = n
+    for ci in 0u64..bounds.len() {
+        if bounds[ci] == stem_bytes {
+            stem_chars = ci
+            break
+        }
+    }
+
+    if stem_chars < n && stem_chars >= 2u64 {
+        let min_cand = pages_format_middle_truncated(name, bounds, stem_chars, 1u64)
+        if measure(min_cand) <= max_w {
+            let lo: u64 = 1u64
+            let hi: u64 = stem_chars - 1u64
+            let best: u64 = 1u64
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2u64
+                let cand = pages_format_middle_truncated(name, bounds, stem_chars, mid)
+                if measure(cand) <= max_w {
+                    best = mid
+                    lo = mid + 1u64
+                } else {
+                    if mid == 0u64 { break }
+                    hi = mid - 1u64
+                }
+            }
+            return (pages_format_middle_truncated(name, bounds, stem_chars, best), true)
+        }
+    }
+
+    if n >= 2u64 {
+        let min_all = pages_format_middle_truncated(name, bounds, n, 1u64)
+        if measure(min_all) <= max_w {
+            let lo: u64 = 1u64
+            let hi: u64 = n - 1u64
+            let best: u64 = 1u64
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2u64
+                let cand = pages_format_middle_truncated(name, bounds, n, mid)
+                if measure(cand) <= max_w {
+                    best = mid
+                    lo = mid + 1u64
+                } else {
+                    if mid == 0u64 { break }
+                    hi = mid - 1u64
+                }
+            }
+            return (pages_format_middle_truncated(name, bounds, n, best), true)
+        }
+    }
+
+    let one = "${name[0u64..bounds[1u64]]}…"
+    if measure(one) <= max_w {
+        (one, true)
+    } else {
+        ("…", true)
+    }
+}
+
+/// Unicode-safe middle filename truncation measured against `v.measure_text` with the given font.
+pub fn pages_truncate_filename_middle_view(
+    name: str,
+    max_w: f32,
+    font: ui.Font,
+    mut v: ui.View<AppMsg>,
+) -> (str, bool) {
+    pages_truncate_filename_middle_with(name, max_w) { s => v.measure_text(s, font) }
+}
+
+pub fn pages_downloads_kind_stats(pane: PaneState) -> (Vec<DlKindBucket>, u64, u64) {
+    let kinds = DlKind.all()
+    let buckets: Vec<DlKindBucket> = []
+    for k in kinds {
+        buckets.push(DlKindBucket { kind: k, count: 0u64, bytes: 0u64 })
+    }
+    let total_bytes: u64 = 0u64
+    let total_count: u64 = 0u64
+    for ent in pane.entries {
+        let k = pages_classify_dl_kind(ent.category)
+        let b = pages_entry_bytes(pane, ent)
+        total_bytes += b
+        total_count += 1u64
+        for bi in 0u64..buckets.len() {
+            if buckets[bi].kind == k {
+                buckets[bi].count += 1u64
+                buckets[bi].bytes += b
+                break
+            }
+        }
+    }
+    (buckets, total_count, total_bytes)
+}
+
+pub fn pages_downloads_largest_items(pane: PaneState, limit: u64) -> Vec<DlLargeItem> {
+    let items: Vec<DlLargeItem> = []
+    for ent in pane.entries {
+        let b = pages_entry_bytes(pane, ent)
+        items.push(DlLargeItem {
+            path: ent.path.clone(),
+            name: cp.core.FsEntry.shown_name(ent),
+            kind: pages_classify_dl_kind(ent.category),
+            bytes: b,
+        })
+    }
+    items.sort_by(|a: DlLargeItem, b: DlLargeItem| -> std.Ordering {
+        if a.bytes > b.bytes { .Less }
+        else if a.bytes < b.bytes { .Greater }
+        else if a.name < b.name { .Less }
+        else if a.name > b.name { .Greater }
+        else { .Equal }
+    })
+    if items.len() > limit {
+        items.slice(0u64, limit)
+    } else {
+        items
+    }
+}
+
+// ---------- Off-UI-thread Installed Packages worker ----------
+
+pub fn pages_schedule_packages_scan(mut s: AppState) {
+    s.pages.pkg_scan_gen += 1u64
+    s.pages.pkg_scan_pending = true
+    s.pages.pkg_scanning = true
+}
+
+pub fn pages_apply_packages_result(mut s: AppState, gen: u64, move tools: Vec<cp.core.ToolSummary>, move pkgs: Vec<cp.core.InstalledPkg>, done: bool) {
+    if gen < s.pages.pkg_scan_gen {
+        return
+    }
+    let sorted = move pkgs
+    sorted.sort_by(|a: cp.core.InstalledPkg, b: cp.core.InstalledPkg| -> std.Ordering {
+        if a.size_bytes > b.size_bytes { .Less } else if a.size_bytes < b.size_bytes { .Greater } else { .Equal }
+    })
+    s.pkg_tools = move tools
+    s.pkg_list = move sorted
+    s.pkg_scanned = true
+    s.pages.pkg_scanning = !done
+    if s.pkg_list.is_empty() {
+        s.pkg_selected_idx = .None
+    } else if s.pkg_selected_idx is .Some(i) && i < s.pkg_list.len() {
+        // Keep current selection when valid
+    } else {
+        s.pkg_selected_idx = .Some(0u64)
+    }
+}
+
+pub fn pages_pkg_bg_worker(
+    req_ch: std.sync.Channel<PagesPkgReq>,
+    res_sink: std.sync.Sink<PagesPkgRes>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, CpDevtoolsWake } {
+    loop {
+        let req = req_ch.recv() catch { std.sync.ChannelClosed => break }
+        // Pass 1 (~20ms, pure local files): Homebrew Cellar/Caskroom + Cargo + Go
+        let (tools_local, pkgs_local) = cp.tools.scan_installed_packages_local(req.home)
+        let pkgs_base = pkgs_local.clone()
+        let _ = res_sink.send(PagesPkgRes { gen: req.gen, tools: move tools_local, pkgs: move pkgs_local, done: false })
+        let _ = CpDevtoolsWake.wake()
+        // Pass 2 (parallel bulk offline): npm root + pip dist-info + brew info v2 for Casks
+        let (tools_all, pkgs_all) = cp.tools.scan_installed_packages_complete(req.home, move pkgs_base)
+        let _ = res_sink.send(PagesPkgRes { gen: req.gen, tools: move tools_all, pkgs: move pkgs_all, done: true })
+        let _ = CpDevtoolsWake.wake()
+    }
+}
+
+pub fn pages_drain_pkg_worker(
+    mut s: AppState,
+    req_sink: std.sync.Sink<PagesPkgReq>,
+    res_ch: std.sync.Channel<PagesPkgRes>,
+) -> bool {
+    let changed = false
+    if s.pages.pkg_scan_pending {
+        s.pages.pkg_scan_pending = false
+        let _ = req_sink.send(PagesPkgReq { gen: s.pages.pkg_scan_gen, home: s.home_dir.clone() })
+        changed = true
+    }
+    loop {
+        match res_ch.try_recv() {
+            .Ok(res) => {
+                pages_apply_packages_result(mut s, res.gen, move res.tools, move res.pkgs, res.done)
+                changed = true
+            }
+            .Err(_) => break
+        }
+    }
+    changed
+}
+
+pub fn handle_pages_msg(mut s: AppState, move pm: PagesMsg) needs { std.sys.Fs } {
+    match move pm {
+        .ToggleDownloadsKind(k) => {
+            if s.pages.dl_kind_filter == .Some(k) {
+                s.pages.dl_kind_filter = .None
+            } else {
+                s.pages.dl_kind_filter = .Some(k)
+            }
+            if s.active_pane_idx < s.panes.len() {
+                s.panes[s.active_pane_idx].scroll_y = 0.0
+            }
+        }
+        .ClearDownloadsKind => {
+            s.pages.dl_kind_filter = .None
+            if s.active_pane_idx < s.panes.len() {
+                s.panes[s.active_pane_idx].scroll_y = 0.0
+            }
+        }
+        .ToggleDownloadsSpacePanel => {
+            close_transient_menus(mut s)
+            s.dl_space_panel_open = !s.dl_space_panel_open
+        }
+        .ToggleDownloadsFilterStrip => {
+            s.pages.dl_filter_strip_collapsed = !s.pages.dl_filter_strip_collapsed
+        }
+        .SelectDownloadsItem(path) => {
+            if s.active_pane_idx < s.panes.len() {
+                // If filtered out by current kind filter, clear filter so item is visible
+                if s.pages.dl_kind_filter.is_some() {
+                    let found_visible = for ent in s.panes[s.active_pane_idx].entries {
+                        if ent.path == path && pages_downloads_entry_matches(s, s.panes[s.active_pane_idx], ent) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !found_visible {
+                        s.pages.dl_kind_filter = .None
+                    }
+                }
+                s.panes[s.active_pane_idx].selected_paths = [path.clone()]
+                browser_ensure_path_visible(mut s, s.active_pane_idx, path)
+            }
+        }
+        .ToggleCleanItem { cand_id, idx } => {
+            cleanup_toggle_item(mut s, cand_id, idx)
+        }
+        .SetCleanGroupAll { cand_id, selected } => {
+            cleanup_set_group_all(mut s, cand_id, selected)
+        }
+        .ToggleDockerItem(item_id) => {
+            cleanup_toggle_docker_item(mut s, item_id)
+        }
+        .ToggleDockerGroup(group) => {
+            cleanup_toggle_docker_group(mut s, group)
+        }
+        .RequestDockerCleanConfirm => {
+            let (cnt, _) = cleanup_docker_selection_summary(s)
+            if cnt > 0u64 {
+                s.pages.cleanup.docker_confirm_open = true
+            }
+        }
+        .CancelDockerCleanConfirm => {
+            s.pages.cleanup.docker_confirm_open = false
+        }
+        .ConfirmDockerCleanRun => {
+            cleanup_confirm_docker_run(mut s)
+        }
+    }
+}
+
+// ---------- Shared compact UI helpers ----------
+
+priv fn pg_text(mut v: ui.View<AppMsg>, key: str, text: str, color: ui.Color, pt: f32, face: u8) {
+    let st = v.style(ui.Style { color: .Some(color), font: ui.Font.sized(pt, face) })
+    v.text_box(key, text, ui.Sizing.fill(), ui.Sizing.hug(), st)
+}
+
+priv fn pg_text_cap(mut v: ui.View<AppMsg>, key: str, text: str, w: ui.Sizing, color: ui.Color, pt: f32, face: u8) {
+    let st = v.style(ui.Style { color: .Some(color), text_trim: .Cap, font: ui.Font.sized(pt, face) })
+    v.text_box(key, text, w, ui.Sizing.hug(), st)
+}
+
+priv fn pg_button(mut v: ui.View<AppMsg>, key: str, label: str, a11y: str, t: Theme, primary: bool, move msg: AppMsg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if primary { t.primary_fill } else { t.card_alt_bg }),
+        color: .Some(if primary { t.on_accent } else { t.text }),
+        hover_bg: .Some(if primary { t.accent_bright } else { t.card_hover }),
+        pressed_bg: .Some(if primary { t.primary_fill } else { t.text.with_alpha(0.16) }),
+        border: .Some(if primary { t.on_accent.with_alpha(0.18) } else { t.text.with_alpha(0.13) }),
+        border_w: 0.75,
+        corners: .Capsule,
+        pad: ui.Insets.xy(10.0, 5.0),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+    })
+    v.button_styled(key, label, st, move msg)
+    v.describe(if primary { ui.SELECTED } else { 0u8 }, a11y)
+}
+
+priv fn pg_card(mut v: ui.View<AppMsg>, t: Theme, selected: bool) -> ui.Box {
+    let style = v.style(ui.Style {
+        bg: .Some(if selected { t.card_selected } else { t.card_bg }),
+        border: .Some(if selected { t.accent } else { chrome_soft_divider(t) }),
+        border_w: 1.0,
+        hover_bg: .Some(t.card_hover),
+        corners: .Squircle,
+        radius: 11.0,
+    })
+    ui.Box { style, gap: 8.0, pad: ui.Insets.all(14.0) }
+}
+
+priv fn pg_pill(mut v: ui.View<AppMsg>, key: str, label: str, ink: ui.Color, bg: ui.Color) {
+    let style = v.style(ui.Style {
+        color: .Some(ink),
+        bg: .Some(bg),
+        corners: .Capsule,
+        pad: ui.Insets.xy(8.0, 3.0),
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+    })
+    v.text_box(key, label, ui.Sizing.hug(), ui.Sizing.hug(), style)
+}
+
+priv fn pg_rect(mut v: ui.View<AppMsg>, key: str, color: ui.Color, w: ui.Sizing, h: f32) {
+    let style = v.style(ui.Style { bg: .Some(color), radius: 4.0 })
+    v.rect(key, ui.Box { style, w, h: ui.Sizing.fixed(h) })
+}
+
+// =========================================================================
+// 1. FREE UP SPACE — Reclaimable total headline + Safe / Review split
+// =========================================================================
+
+pub struct FreeSpaceSummary {
+    pub reclaimable_bytes: u64 = 0u64
+    pub all_safe_count: u64 = 0u64
+    pub all_safe_bytes: u64 = 0u64
+    pub all_review_count: u64 = 0u64
+    pub all_review_bytes: u64 = 0u64
+    pub sel_safe_count: u64 = 0u64
+    pub sel_safe_bytes: u64 = 0u64
+    pub sel_review_count: u64 = 0u64
+    pub sel_review_bytes: u64 = 0u64
+    pub sel_total_bytes: u64 = 0u64
+}
+
+pub fn pages_free_space_summary(s: AppState) -> FreeSpaceSummary {
+    let out = FreeSpaceSummary {}
+    for c in s.clean_candidates {
+        let (sel_cnt, sel_bytes, _, _) = cleanup_candidate_selection(s, c)
+        if c.safety == .SafeToClear {
+            out.all_safe_count += 1u64
+            out.all_safe_bytes += c.total_bytes
+            if sel_cnt > 0u64 {
+                out.sel_safe_count += 1u64
+                out.sel_safe_bytes += sel_bytes
+                out.sel_total_bytes += sel_bytes
+            }
+        } else {
+            out.all_review_count += 1u64
+            out.all_review_bytes += c.total_bytes
+            if sel_cnt > 0u64 {
+                out.sel_review_count += 1u64
+                out.sel_review_bytes += sel_bytes
+                out.sel_total_bytes += sel_bytes
+            }
+        }
+    }
+    let docker_reclaim = if s.pages.cleanup.docker_report.status == .Ready {
+        s.pages.cleanup.docker_report.reclaimable_bytes
+    } else {
+        0u64
+    }
+    let from_cands = out.all_safe_bytes + out.all_review_bytes + docker_reclaim
+    out.reclaimable_bytes = if from_cands > 0u64 { from_cands } else { s.disk_breakdown.reclaimable_bytes }
+    out
+}
+
+pub fn pages_free_space_headline(summary: FreeSpaceSummary) -> str {
+    if summary.reclaimable_bytes > 0u64 {
+        "You could free ${cp.core.format_bytes(summary.reclaimable_bytes)}"
+    } else {
+        "Nothing reclaimable right now"
+    }
+}
+
+pub fn pages_draw_smart_clean_view(s: AppState, mut v: ui.View<AppMsg>) {
+    let t = s.theme
+    let sum = pages_free_space_summary(s)
+
+    let page_st = v.style(ui.Style { bg: .Some(t.canvas_bg) })
+    let page = ui.Box { style: page_st, h: ui.Sizing.fill(), gap: 14.0, pad: ui.Insets.all(22.0) }
+
+    v.scroll("smart_clean", page) { mut v =>
+        // Lead Hero Card: Reclaimable headline + Safe / Review split + Trash actions
+        let hero_st = v.style(ui.Style {
+            bg: .Some(t.card_bg),
+            border: .Some(chrome_soft_divider(t)),
+            border_w: 1.0,
+            corners: .Squircle,
+            radius: 13.0,
+        })
+        v.col("reclaim_hero", ui.Box { style: hero_st, gap: 12.0, pad: ui.Insets.all(18.0) }) { mut v =>
+            v.row("hero_top", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.col("headline_col", ui.Box { gap: 4.0 }) { mut v =>
+                    pg_text(mut v, "eyebrow", "Free Up Space", t.text_muted, 12.0, ui.FACE_SEMIBOLD)
+                    pg_text(mut v, "headline", pages_free_space_headline(sum), t.text, 28.0, ui.FACE_BOLD)
+                    v.describe_heading()
+                    cleanup_draw_scan_status(s, mut v)
+                }
+                pg_button(mut v, "scan", "Rescan", "Rescan storage for reclaimable files", t, false, .RescanSmartClean)
+            }
+
+            // Safe / Review split directly beneath the headline
+            let safe_card_st = v.style(ui.Style {
+                bg: .Some(t.green_soft),
+                border: .Some(t.green.with_alpha(if t.dark { 0.35 } else { 0.28 })),
+                border_w: 1.0,
+                radius: 9.0,
+            })
+            let review_card_st = v.style(ui.Style {
+                bg: .Some(t.warning_soft),
+                border: .Some(t.warning.with_alpha(if t.dark { 0.35 } else { 0.28 })),
+                border_w: 1.0,
+                radius: 9.0,
+            })
+            v.grid("safety_split", ui.Box { gap: 10.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+                v.col("safe_split", ui.Box { style: safe_card_st, gap: 3.0, pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+                    v.row("hdr", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        pg_rect(mut v, "dot", t.green, ui.Sizing.fixed(7.0), 7.0)
+                        pg_text(mut v, "lbl", "Safe to clear", t.green, 11.5, ui.FACE_SEMIBOLD)
+                    }
+                    let safe_w = if sum.all_safe_count == 1u64 { "category" } else { "categories" }
+                    pg_text(mut v, "val", "${cp.core.format_bytes(sum.all_safe_bytes)}  ·  ${sum.all_safe_count} ${safe_w}", t.text, 14.5, ui.FACE_SEMIBOLD)
+                }
+                v.col("review_split", ui.Box { style: review_card_st, gap: 3.0, pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+                    v.row("hdr", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        pg_rect(mut v, "dot", t.warning, ui.Sizing.fixed(7.0), 7.0)
+                        pg_text(mut v, "lbl", "Review first", t.warning, 11.5, ui.FACE_SEMIBOLD)
+                    }
+                    let rev_w = if sum.all_review_count == 1u64 { "category" } else { "categories" }
+                    pg_text(mut v, "val", "${cp.core.format_bytes(sum.all_review_bytes)}  ·  ${sum.all_review_count} ${rev_w}", t.text, 14.5, ui.FACE_SEMIBOLD)
+                }
+            }
+
+            // Action row (unchanged selection/removal flow)
+            v.row("reclaim_actions", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+                v.col("sel_copy", ui.Box { gap: 2.0 }) { mut v =>
+                    pg_text(mut v, "selected_amt", "Selected: ${cp.core.format_bytes(sum.sel_total_bytes)}", if sum.sel_total_bytes > 0u64 { t.text } else { t.text_muted }, 13.5, ui.FACE_SEMIBOLD)
+                    pg_text(mut v, "trash_note", "Selected items move to the Trash and can be undone.", t.text_muted, 11.5, ui.FACE_REGULAR)
+                }
+                if sum.sel_safe_count > 0u64 {
+                    let lbl = "Trash ${sum.sel_safe_count} Safe (${cp.core.format_bytes(sum.sel_safe_bytes)})"
+                    pg_button(mut v, "clean", lbl, "Move ${sum.sel_safe_count} safe categories to Trash, ${cp.core.format_bytes(sum.sel_safe_bytes)}", t, true, .RequestCleanRun(.SafeToClear))
+                }
+                if sum.sel_review_count > 0u64 {
+                    let lbl = "Trash ${sum.sel_review_count} Review (${cp.core.format_bytes(sum.sel_review_bytes)})"
+                    pg_button(mut v, "clean_review", lbl, "Move ${sum.sel_review_count} review categories to Trash, ${cp.core.format_bytes(sum.sel_review_bytes)}", t, sum.sel_safe_count == 0u64, .RequestCleanRun(.YourCall))
+                }
+            }
+        }
+
+        // Secondary Disk Bar (honest off-UI-thread measurement; never shows truncated counts)
+        cleanup_draw_disk_bar(s, mut v)
+
+        // Candidate groups (same defaults, same selection & removal mechanics)
+        let groups: Vec<(cp.core.CleanSafety, str)> = [(.SafeToClear, "Safe to clear"), (.YourCall, "Review")]
+        for (safety, label) in groups {
+            let safe = safety == .SafeToClear
+            let ink = if safe { t.green } else { t.warning }
+            let tint = if safe { t.green_soft } else { t.warning_soft }
+            let total = 0u64
+            let count = 0u64
+            for c in s.clean_candidates { if c.safety == safety { total += c.total_bytes; count += 1u64 } }
+            v.row("heading_${label}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                pg_text(mut v, "name", label, t.text, 14.5, ui.FACE_SEMIBOLD)
+                pg_pill(mut v, "total", cp.core.format_bytes(total), ink, tint)
+            }
+            if count == 0u64 {
+                pg_text(mut v, "empty_${label}", "No items found", t.text_muted, 12.0, ui.FACE_REGULAR)
+            }
+            for c in s.clean_candidates {
+                if c.safety != safety { continue }
+                let (sel_cnt, sel_bytes, _, _) = cleanup_candidate_selection(s, c)
+                let total_items = c.paths.len()
+                let is_partial = total_items > 1u64 && sel_cnt > 0u64 && sel_cnt < total_items
+                let is_all_sel = sel_cnt > 0u64 && !is_partial
+                let box = pg_card(mut v, t, false)
+                v.col("candidate_${c.id}", box) { mut v =>
+                    v.row("summary", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        let id = c.id
+                        let cb_st = v.style(ui.Style {
+                            bg: .Some(if is_all_sel { t.accent } else if is_partial { t.accent_soft } else { t.card_bg }),
+                            border: .Some(if sel_cnt > 0u64 { t.accent } else { t.text_muted }),
+                            border_w: 1.5,
+                            radius: 5.0,
+                        })
+                        v.row("selected", ui.Box { style: cb_st, w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                            v.on_click(.ToggleCleanCandidate(id))
+                            v.describe(if sel_cnt > 0u64 { ui.CHECKED } else { 0u8 }, "Include ${c.title} (${cp.core.format_bytes(c.total_bytes)})")
+                            if is_all_sel {
+                                icon_view(mut v, "tick", .Check, 12.0, t.on_accent)
+                            } else if is_partial {
+                                pg_rect(mut v, "part", t.accent, ui.Sizing.fixed(8.0), 2.0)
+                            }
+                        }
+                        v.col("details", ui.Box { gap: 2.0 }) { mut v =>
+                            let title_txt = if is_partial {
+                                "${c.title}  ·  ${sel_cnt} of ${total_items} selected (${cp.core.format_bytes(sel_bytes)})"
+                            } else {
+                                c.title.clone()
+                            }
+                            pg_text(mut v, "name", title_txt, t.text, 13.0, ui.FACE_SEMIBOLD)
+                            let reason_line = if !safe && !c.paths.is_empty() {
+                                let dup_short = cp.core.compact_path(c.paths[0], s.home_dir)
+                                if !c.kept_paths.is_empty() {
+                                    let keep_short = cp.core.compact_path(c.kept_paths[0], s.home_dir)
+                                    let extra = if c.paths.len() > 1u64 { " (+ ${c.paths.len() - 1u64} more)" } else { "" }
+                                    "Trash: ${dup_short}  ·  Keep: ${keep_short}${extra}"
+                                } else {
+                                    c.reason.clone()
+                                }
+                            } else {
+                                c.reason.clone()
+                            }
+                            pg_text(mut v, "reason", reason_line, t.text_secondary, 12.0, ui.FACE_REGULAR)
+                        }
+                        pg_pill(mut v, "size", cp.core.format_bytes(c.total_bytes), t.text, t.card_alt_bg)
+                        chrome_icon(mut v, t, "expand", if c.expanded { .ChevronDown } else { .ChevronRight }, "", .ToggleCleanExpand(c.id))
+                        v.describe(0u8, if c.expanded { "Collapse ${c.title} items" } else { "Expand ${c.title} items" })
+                    }
+                    if c.expanded {
+                        cleanup_draw_candidate_items(s, c, mut v)
+                    }
+                }
+            }
+        }
+
+        // Safe Docker & OrbStack cleanup section (unchecked by default; protected Volumes)
+        cleanup_draw_docker_section(s, mut v)
+    }
+}
+
+// =========================================================================
+// 2. INSTALLED — Real descriptions + Why it's here + async scan state
+// =========================================================================
+
+priv fn pg_pkg_tool_pill(mut v: ui.View<AppMsg>, t: Theme, tool: cp.core.PackageTool) {
+    pg_pill(mut v, "tool", "${tool.short_code()}  ${tool.label()}", parse_hex_color(tool.badge_hex(), t.accent), t.card_alt_bg)
+}
+
+pub fn pages_sorted_filtered_packages(s: AppState) -> Vec<cp.core.InstalledPkg> {
+    let pkgs = cp.tools.filter_packages(s.pkg_list, s.pkg_filter, s.pkg_tool_filter, s.pkg_query)
+    pkgs.sort_by(|a: cp.core.InstalledPkg, b: cp.core.InstalledPkg| -> std.Ordering {
+        if a.size_bytes > b.size_bytes { .Less } else if a.size_bytes < b.size_bytes { .Greater } else { .Equal }
+    })
+    pkgs
+}
+
+pub fn pages_draw_installed_view(s: AppState, mut v: ui.View<AppMsg>) {
+    let t = s.theme
+    let bytes = 0u64
+    let tool_count = 0u64
+    for tool in s.pkg_tools {
+        bytes += tool.total_bytes
+        if tool.count > 0u64 { tool_count += 1u64 }
+    }
+    let pkgs = pages_sorted_filtered_packages(s)
+
+    let page_st = v.style(ui.Style { bg: .Some(t.canvas_bg) })
+    let page = ui.Box { style: page_st, h: ui.Sizing.fill(), gap: 14.0, pad: ui.Insets.all(22.0) }
+
+    v.scroll("installed", page) { mut v =>
+        v.row("header", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.col("heading", ui.Box { gap: 3.0 }) { mut v =>
+                let title_str = if s.pages.pkg_scanning && s.pkg_list.is_empty() {
+                    "Scanning packages…"
+                } else {
+                    "${s.pkg_list.len()} packages"
+                }
+                pg_text(mut v, "title", title_str, t.text, 22.0, ui.FACE_BOLD)
+                v.describe_heading()
+                let sub_str = if s.pages.pkg_scanning && s.pkg_list.is_empty() {
+                    "Reading local metadata from Homebrew, npm, pip, and Cargo off the UI thread…"
+                } else if s.pages.pkg_scanning {
+                    "${cp.core.format_bytes(bytes)} across ${tool_count} package managers · enriching metadata…"
+                } else {
+                    "${cp.core.format_bytes(bytes)} across ${tool_count} package managers"
+                }
+                pg_text(mut v, "subtitle", sub_str, t.text_muted, 12.5, ui.FACE_REGULAR)
+            }
+            pg_button(mut v, "save", "Export…", "Export installed packages list", t, false, .ExportPkgList)
+            let ref_lbl = if s.pages.pkg_scanning { "Scanning…" } else { "Refresh" }
+            pg_button(mut v, "refresh", ref_lbl, "Refresh installed packages", t, true, .RescanPackages)
+        }
+
+        let tools: Vec<cp.core.PackageTool> = [.Homebrew, .Npm, .Pip, .Cargo, .Go]
+        let active_tools: Vec<(cp.core.PackageTool, u64, u64)> = []
+        let empty_names: Vec<str> = []
+        for tool in tools {
+            let count = 0u64
+            let size = 0u64
+            for summary in s.pkg_tools {
+                if summary.tool == tool { count = summary.count; size = summary.total_bytes; break }
+            }
+            if count > 0u64 || s.pkg_tool_filter == .Some(tool) {
+                active_tools.push((tool, count, size))
+            } else {
+                empty_names.push(tool.label())
+            }
+        }
+        if !active_tools.is_empty() {
+            let tool_cols = Vec.filled(active_tools.len(), ui.GridTrack.Fr { n: 1.0 })
+            v.grid("tools", ui.Box { gap: 8.0 }, tool_cols) { mut v =>
+                for (tool, count, size) in active_tools {
+                    let selected = s.pkg_tool_filter == .Some(tool)
+                    let card = pg_card(mut v, t, selected)
+                    v.col(tool.label(), card) { mut v =>
+                        v.on_click(.SetPkgToolFilter(if selected { .None } else { .Some(tool) }))
+                        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Filter by ${tool.label()}: ${count} packages, ${cp.core.format_bytes(size)}")
+                        pg_pkg_tool_pill(mut v, t, tool)
+                        pg_text(mut v, "total", "${count} · ${cp.core.format_bytes(size)}", t.text_secondary, 12.0, ui.FACE_REGULAR)
+                    }
+                }
+            }
+        }
+        if !empty_names.is_empty() && !s.pages.pkg_scanning {
+            pg_text(mut v, "empty_tools", "Also scans: ${std.text.join(empty_names, ", ")} (none detected)", t.text_muted, 11.0, ui.FACE_REGULAR)
+        }
+
+        let filters: Vec<(cp.core.PackageFilter, str)> = [
+            (.All, "All"),
+            (.Apps, "Apps"),
+            (.YouInstalled, "You installed"),
+            (.CameWithOthers, "Came with others"),
+            (.Caches, "Caches"),
+            (.Duplicates, "Duplicates"),
+            (.NotRunLately, "Not run lately"),
+        ]
+        v.row("filters", ui.Box { gap: 5.0 }) { mut v =>
+            for (filter, label) in filters {
+                pg_button(mut v, label, label, "Filter packages: ${label}", t, s.pkg_filter == filter, .SetPkgFilter(filter))
+            }
+        }
+
+        let field_st = v.style(ui.Style {
+            bg: .Some(t.field_bg),
+            color: .Some(t.text),
+            border: .Some(t.field_border),
+            border_w: 1.0,
+            radius: 8.0,
+            pad: ui.Insets.xy(10.0, 5.0),
+        })
+        v.field("query", "Search packages, descriptions, or dependents", s.pkg_query, ui.FieldSpec { w: ui.Sizing.fill(), h: ui.Sizing.fixed(32.0), style: field_st }, { move text =>
+            AppMsg.SetPkgQuery(text)
+        })
+
+        v.grid("split", ui.Box { gap: 12.0 }, [ui.GridTrack.Fr { n: 2.3 }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+            let table = pg_card(mut v, t, false)
+            let columns: Vec<ui.GridTrack> = [.Fr { n: 2.5 }, .Fr { n: 0.9 }, .Fr { n: 1.8 }, .Fr { n: 0.7 }]
+            v.col("table", table) { mut v =>
+                v.grid("headers", ui.Box { gap: 8.0, pad: ui.Insets.xy(6.0, 2.0) }, columns) { mut v =>
+                    pg_text(mut v, "Package", "Package", t.text_muted, 11.5, ui.FACE_SEMIBOLD)
+                    pg_text(mut v, "Manager", "Manager", t.text_muted, 11.5, ui.FACE_SEMIBOLD)
+                    pg_text(mut v, "Why", "Why it's here", t.text_muted, 11.5, ui.FACE_SEMIBOLD)
+                    let r_hdr = v.style(ui.Style { color: .Some(t.text_muted), text_align: .Some(.Right), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
+                    v.text_box("Size", "Size ↓", ui.Sizing.fill(), ui.Sizing.hug(), r_hdr)
+                }
+                pg_rect(mut v, "hdr_rule", chrome_soft_divider(t), ui.Sizing.fill(), 1.0)
+                if pkgs.is_empty() {
+                    let empty_msg = if s.pages.pkg_scanning { "Scanning local package metadata…" } else { "No matching packages" }
+                    pg_text(mut v, "empty", empty_msg, t.text_muted, 13.0, ui.FACE_REGULAR)
+                }
+                let size_st = v.style(ui.Style { color: .Some(t.text_secondary), text_align: .Some(.Right), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+                for i in 0u64..pkgs.len() {
+                    let pkg = pkgs[i]
+                    let selected = s.pkg_selected_idx == .Some(i)
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(if selected { t.card_selected } else { ui.Color.clear() }),
+                        hover_bg: .Some(t.card_hover),
+                        radius: 6.0,
+                    })
+                    v.grid("row_${i}", ui.Box { style: row_st, gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 6.0) }, columns) { mut v =>
+                        v.on_click(.SelectPkg(i))
+                        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "${pkg.name}, ${pkg.tool.label()}, ${pkg.why_here}: ${pkg.description}")
+                        v.col("name_desc", ui.Box { gap: 2.0 }) { mut v =>
+                            pg_text_cap(mut v, "name", pkg.name, ui.Sizing.fill(), t.text, 13.0, ui.FACE_MEDIUM)
+                            if !pkg.description.is_empty() {
+                                pg_text_cap(mut v, "desc", pkg.description, ui.Sizing.fill(), t.text_muted, 11.5, ui.FACE_REGULAR)
+                            }
+                        }
+                        pg_text_cap(mut v, "tool", pkg.tool.label(), ui.Sizing.fill(), t.text_secondary, 12.0, ui.FACE_REGULAR)
+                        let why_col = if pkg.you_installed { t.text_secondary } else { t.text_muted }
+                        pg_text_cap(mut v, "why", pkg.why_here, ui.Sizing.fill(), why_col, 12.0, ui.FACE_REGULAR)
+                        v.text_box("size", cp.core.format_bytes(pkg.size_bytes), ui.Sizing.fill(), ui.Sizing.hug(), size_st)
+                    }
+                }
+            }
+
+            let inspector = pg_card(mut v, t, false)
+            v.col("inspector", inspector) { mut v =>
+                pg_text(mut v, "heading", "Details", t.text_muted, 11.5, ui.FACE_SEMIBOLD)
+                if s.pkg_selected_idx is .Some(i) && i < pkgs.len() {
+                    let pkg = pkgs[i]
+                    pg_text(mut v, "name", pkg.name, t.text, 16.0, ui.FACE_BOLD)
+                    pg_pkg_tool_pill(mut v, t, pkg.tool)
+                    let ver_txt = if pkg.version.is_empty() { "—" } else { pkg.version }
+                    let date_part = if pkg.installed_str.is_empty() { "" } else { " · ${pkg.installed_str}" }
+                    pg_text(mut v, "version", "Version ${ver_txt} · ${cp.core.format_bytes(pkg.size_bytes)}${date_part}", t.text_secondary, 12.0, ui.FACE_REGULAR)
+                    pg_rect(mut v, "d_rule1", chrome_soft_divider(t), ui.Sizing.fill(), 1.0)
+                    pg_text(mut v, "desc_lbl", "Description", t.text_muted, 11.0, ui.FACE_SEMIBOLD)
+                    pg_text(mut v, "description", if pkg.description.is_empty() { "No local description available" } else { pkg.description }, t.text, 12.5, ui.FACE_REGULAR)
+                    pg_text(mut v, "why_lbl", "Why it's here", t.text_muted, 11.0, ui.FACE_SEMIBOLD)
+                    pg_text(mut v, "why", pkg.why_here, t.text_secondary, 12.5, ui.FACE_MEDIUM)
+                    if !pkg.install_path.is_empty() {
+                        pg_text(mut v, "path_lbl", "Location", t.text_muted, 11.0, ui.FACE_SEMIBOLD)
+                        pg_text(mut v, "path", cp.core.compact_path(pkg.install_path, s.home_dir), t.text_muted, 11.0, ui.FACE_REGULAR)
+                    }
+                    if !pkg.uninstall_cmd.is_empty() {
+                        let cmd_box = v.style(ui.Style { bg: .Some(t.code_bg), border: .Some(t.hairline), border_w: 1.0, radius: 7.0 })
+                        let mono = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(11.5, ui.FACE_MONO) })
+                        v.col("cmd_wrap", ui.Box { style: cmd_box, pad: ui.Insets.xy(9.0, 6.0) }) { mut v =>
+                            v.text_box("uninstall", pkg.uninstall_cmd, ui.Sizing.fill(), ui.Sizing.hug(), mono)
+                        }
+                        pg_button(mut v, "copy", "Copy Uninstall Command", "Copy uninstall command for ${pkg.name}", t, false, .CopyPkgUninstall(i))
+                    }
+                } else {
+                    pg_text(mut v, "empty", "Select a package to see its description and why it is installed.", t.text_muted, 13.0, ui.FACE_REGULAR)
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 3. DOWNLOADS — Coloured kind filter tiles + "Storage Overview" panel
+// =========================================================================
+
+priv fn pg_glass_pill_button(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    label: str,
+    a11y: str,
+    th: Theme,
+    icon: Option<IconKind>,
+    move msg: AppMsg,
+) {
+    let pill_bg = if th.reduce_transparency {
+        th.card_alt_bg
+    } else if th.dark {
+        ui.Color.from_rgb(0x34343eu32, 0.52)
+    } else {
+        ui.Color.from_rgb(0xffffffu32, 0.64)
+    }
+    let pill_hover = if th.reduce_transparency {
+        th.card_hover
+    } else if th.dark {
+        ui.Color.from_rgb(0x42424eu32, 0.68)
+    } else {
+        ui.Color.from_rgb(0xffffffu32, 0.84)
+    }
+    let pill_pressed = if th.dark {
+        ui.Color.from_rgb(0x4e4e5cu32, 0.78)
+    } else {
+        ui.Color.from_rgb(0xe8e8eeu32, 0.88)
+    }
+    let outer = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(if th.dark { 0x000000u32 } else { 0xffffffu32 }, 0.01)),
+        border: .Some(chrome_outer_contour(th)),
+        border_w: 0.5,
+        corners: .Capsule,
+        shadow_blur: 6.0,
+        shadow_dy: 1.0,
+        shadow_alpha: if th.dark { 0.24 } else { 0.07 },
+    })
+    let inner = v.style(ui.Style {
+        bg: .Some(pill_bg),
+        hover_bg: .Some(pill_hover),
+        pressed_bg: .Some(pill_pressed),
+        border: .Some(chrome_glass_rim_ink(th).with_alpha(if th.dark { 0.22 } else { 0.78 })),
+        border_w: 0.85,
+        corners: .Capsule,
+        glass: .Pill,
+        glass_rim: .Some(chrome_pill_rim(th)),
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(th.text),
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+    })
+    v.row("${key}_wrap", ui.Box { w: ui.Sizing.fill(), justify: .Center, pad: ui.Insets { left: 0.0, right: 0.0, top: 2.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.row(key, ui.Box { style: outer, w: ui.Sizing.hug(), h: ui.Sizing.fixed(28.0), align: .Center }) { mut v =>
+            v.row("glass", ui.Box { style: inner, w: ui.Sizing.hug(), h: ui.Sizing.fill(), align: .Center, justify: .Center, gap: 5.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.on_click(move msg)
+                v.describe(0u8, a11y)
+                if icon is .Some(ic) {
+                    icon_view_weighted(mut v, "ic", ic, 13.0, 11.5, ui.FACE_MEDIUM, th.accent)
+                }
+                v.text_box("lbl", label, ui.Sizing.hug(), ui.Sizing.hug(), lbl_st)
+            }
+        }
+    }
+}
+
+pub fn pages_draw_downloads_kind_tiles(s: AppState, pane: PaneState, width: f32, mut v: ui.View<AppMsg>) {
+    if !pages_is_downloads_path(s, pane.path) {
+        return
+    }
+    let th = s.theme
+    let (buckets, total_count, total_bytes) = pages_downloads_kind_stats(pane)
+    let visible = pages_downloads_visible_buckets(buckets, s.pages.dl_kind_filter)
+    let collapsed = s.pages.dl_filter_strip_collapsed
+    let show_restore_space = !s.dl_space_panel_open && s.layout_kind == .OnePane
+    let bar_pad = if collapsed {
+        ui.Insets { left: 10.0, right: 10.0, top: 4.0, bottom: 4.0, specified: true }
+    } else {
+        ui.Insets { left: 10.0, right: 10.0, top: 6.0, bottom: 5.0, specified: true }
+    }
+
+    v.col("dl_kind_bar", ui.Box { gap: 5.0, pad: bar_pad }) { mut v =>
+        v.row("dl_filter_meta", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            let tog_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear()),
+                hover_bg: .Some(th.card_hover),
+                pressed_bg: .Some(th.text.with_alpha(0.12)),
+                corners: .Capsule,
+                pad: ui.Insets.xy(6.0, 2.0),
+            })
+            v.row("toggle_dl_strip", ui.Box { style: tog_st, w: ui.Sizing.hug(), h: ui.Sizing.hug(), gap: 4.0, align: .Center }) { mut v =>
+                v.on_click(.Pages(.ToggleDownloadsFilterStrip))
+                v.describe(0u8, if collapsed { "Expand Downloads category filters" } else { "Collapse Downloads category filters" })
+                icon_view_weighted(mut v, "chev", if collapsed { .ChevronRight } else { .ChevronDown }, 12.0, 10.5, ui.FACE_SEMIBOLD, th.text_muted)
+                pg_text_cap(mut v, "lbl", "Categories", ui.Sizing.hug(), th.text_secondary, 11.0, ui.FACE_SEMIBOLD)
+            }
+
+            if s.pages.dl_kind_filter is .Some(fk) {
+                let fcol = DlKind.color(fk, th.dark)
+                let chip_lbl = if width < 360.0 { DlKind.label(fk) } else { "Filtered: ${DlKind.label(fk)}" }
+                pg_pill(mut v, "active_kind", chip_lbl, fcol, fcol.with_alpha(if th.dark { 0.18 } else { 0.11 }))
+                let clr_st = v.style(ui.Style {
+                    bg: .Some(th.card_alt_bg),
+                    hover_bg: .Some(th.card_hover),
+                    color: .Some(th.text),
+                    corners: .Capsule,
+                    pad: ui.Insets.xy(8.0, 2.0),
+                    font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+                })
+                let clr_lbl = if width < 360.0 { "Clear" } else { "Show All (${total_count})" }
+                v.button_styled("clear_dl_kind", clr_lbl, clr_st, .Pages(.ClearDownloadsKind))
+                v.describe(0u8, "Clear Downloads kind filter and show all ${total_count} items")
+            } else {
+                let item_w = if total_count == 1u64 { "item" } else { "items" }
+                pg_text_cap(mut v, "dl_sum", "${total_count} ${item_w} · ${cp.core.format_bytes(total_bytes)}", ui.Sizing.hug(), th.text_muted, 11.0, ui.FACE_REGULAR)
+            }
+
+            v.spacer("sp", ui.Sizing.fill(), ui.Sizing.fixed(1.0))
+
+            if show_restore_space {
+                let sp_st = v.style(ui.Style {
+                    bg: .Some(th.card_alt_bg),
+                    hover_bg: .Some(th.card_hover),
+                    border: .Some(chrome_soft_divider(th)),
+                    border_w: 0.75,
+                    color: .Some(th.text_secondary),
+                    corners: .Capsule,
+                    pad: ui.Insets.xy(8.0, 2.0),
+                    font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+                })
+                v.button_styled("show_dl_space", "Storage Overview", sp_st, .Pages(.ToggleDownloadsSpacePanel))
+                v.describe(0u8, "Show Storage Overview side panel")
+            }
+        }
+
+        if !collapsed && !visible.is_empty() {
+            let max_cols = if width >= 680.0 { 7u64 } else if width >= 440.0 { 4u64 } else { 2u64 }
+            let cols_n = std.num.max(1u64, std.num.min(max_cols, visible.len()))
+            let tracks = Vec.filled(cols_n, ui.GridTrack.Fr { n: 1.0 })
+            v.grid("dl_kind_tiles", ui.Box { gap: 5.0 }, tracks) { mut v =>
+                for bi in 0u64..visible.len() {
+                    let bk = visible[bi]
+                    let col = DlKind.color(bk.kind, th.dark)
+                    let active = s.pages.dl_kind_filter == .Some(bk.kind)
+                    let bg_alpha: f32 = if active {
+                        if th.dark { 0.20 } else { 0.13 }
+                    } else {
+                        if th.dark { 0.09 } else { 0.055 }
+                    }
+                    let hover_alpha: f32 = if th.dark { 0.15 } else { 0.095 }
+                    let border_col = if active {
+                        col.with_alpha(if th.dark { 0.80 } else { 0.65 })
+                    } else {
+                        col.with_alpha(if th.dark { 0.20 } else { 0.14 })
+                    }
+                    let tile_st = v.style(ui.Style {
+                        bg: .Some(col.with_alpha(bg_alpha)),
+                        hover_bg: .Some(col.with_alpha(hover_alpha)),
+                        border: .Some(border_col),
+                        border_w: if active { 1.25 } else { 0.75 },
+                        radius: 8.0,
+                    })
+                    let lbl = DlKind.label(bk.kind)
+                    let sz_txt = cp.core.format_bytes(bk.bytes)
+                    let item_w = if bk.count == 1u64 { "item" } else { "items" }
+                    let a11y = "Filter Downloads by ${lbl}: ${bk.count} ${item_w}, ${sz_txt}${if active { ", selected" } else { "" }}"
+                    v.col("dl_tile_${DlKind.short_key(bk.kind)}", ui.Box { style: tile_st, gap: 2.0, pad: ui.Insets.xy(8.0, 4.5) }) { mut v =>
+                        v.on_click(.Pages(.ToggleDownloadsKind(bk.kind)))
+                        v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, a11y)
+                        v.row("top", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                            icon_view_weighted(mut v, "ic", DlKind.icon(bk.kind), 13.0, 11.0, ui.FACE_SEMIBOLD, col)
+                            pg_text_cap(mut v, "name", lbl, ui.Sizing.fill(), th.text, 11.0, ui.FACE_SEMIBOLD)
+                        }
+                        v.row("meta", ui.Box { gap: 4.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            pg_text_cap(mut v, "cnt", "${bk.count}", ui.Sizing.hug(), if active { col } else { th.text_secondary }, 11.5, ui.FACE_BOLD)
+                            pg_text_cap(mut v, "sz", sz_txt, ui.Sizing.hug(), th.text_muted, 10.0, ui.FACE_REGULAR)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    chrome_rule(mut v, th)
+}
+
+pub fn pages_draw_downloads_space_panel(s: AppState, mut v: ui.View<AppMsg>) {
+    if !pages_show_downloads_space_panel(s) {
+        return
+    }
+    let .Some(pane) = active_pane_view(s) else { return }
+    let th = s.theme
+    let panel_w = pages_downloads_space_panel_width(s)
+    let bar_w = pages_downloads_space_bar_width(panel_w)
+    let (buckets, total_count, total_bytes) = pages_downloads_kind_stats(pane)
+    let largest = pages_downloads_largest_items(pane, 6u64)
+
+    // Sort kinds by bytes descending for the breakdown list
+    let by_size: Vec<DlKindBucket> = []
+    for bk in buckets {
+        if bk.count > 0u64 {
+            by_size.push(bk)
+        }
+    }
+    by_size.sort_by(|a: DlKindBucket, b: DlKindBucket| -> std.Ordering {
+        if a.bytes > b.bytes { .Less }
+        else if a.bytes < b.bytes { .Greater }
+        else if a.count > b.count { .Less }
+        else if a.count < b.count { .Greater }
+        else { .Equal }
+    })
+
+    let bg = v.style(ui.Style { bg: .Some(th.card_bg), clip_children: true })
+    v.row("dl_space_wrap", ui.Box { w: ui.Sizing.fixed(panel_w), h: ui.Sizing.fill() }) { mut v =>
+        let rule = v.style(ui.Style { bg: .Some(chrome_soft_divider(th)) })
+        v.rect("left_rule", ui.Box { style: rule, w: ui.Sizing.fixed(1.0), h: ui.Sizing.fill() })
+        v.col("dl_space_panel", ui.Box { style: bg, w: ui.Sizing.fill(), h: ui.Sizing.fill(), gap: 10.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            v.row("header", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                pg_text_cap(mut v, "title", "Storage Overview", ui.Sizing.fill(), th.text_secondary, 12.0, ui.FACE_SEMIBOLD)
+                chrome_icon(mut v, th, "hide_space", .X, "", .Pages(.ToggleDownloadsSpacePanel))
+                v.describe(0u8, "Hide Storage Overview panel")
+            }
+
+            // Total size + mini stacked coloured bar
+            v.col("total_box", ui.Box { gap: 5.0 }) { mut v =>
+                pg_text_cap(mut v, "total_sz", cp.core.format_bytes(total_bytes), ui.Sizing.fill(), th.text, 20.0, ui.FACE_BOLD)
+                let item_w = if total_count == 1u64 { "item" } else { "items" }
+                pg_text_cap(mut v, "total_cnt", "${total_count} ${item_w} in ${cp.core.path_basename(pane.path)}", ui.Sizing.fill(), th.text_muted, 11.0, ui.FACE_REGULAR)
+
+                let bar_tracks: Vec<ui.GridTrack> = []
+                let bar_cols: Vec<ui.Color> = []
+                for bk in by_size {
+                    if bk.bytes > 0u64 {
+                        bar_tracks.push(.Fr { n: bk.bytes.to_f32() })
+                        bar_cols.push(DlKind.color(bk.kind, th.dark))
+                    }
+                }
+                if !bar_tracks.is_empty() {
+                    let bar_st = v.style(ui.Style { bg: .Some(th.card_alt_bg), radius: 4.0, clip_children: true })
+                    v.grid("stack_bar", ui.Box { style: bar_st, gap: 1.5 }, bar_tracks) { mut v =>
+                        for ci in 0u64..bar_cols.len() {
+                            pg_rect(mut v, "seg_${ci}", bar_cols[ci], ui.Sizing.fill(), 7.0)
+                        }
+                    }
+                }
+            }
+
+            v.scroll("space_scroll", ui.Box { h: ui.Sizing.fill(), gap: 10.0 }) { mut v =>
+                // Breakdown by kind
+                pg_text_cap(mut v, "by_kind_hdr", "BY KIND", ui.Sizing.fill(), th.text_muted, 10.5, ui.FACE_SEMIBOLD)
+                if by_size.is_empty() {
+                    pg_text(mut v, "empty_kinds", "No files in this folder", th.text_muted, 12.0, ui.FACE_REGULAR)
+                } else {
+                    for ki in 0u64..by_size.len() {
+                        let bk = by_size[ki]
+                        let col = DlKind.color(bk.kind, th.dark)
+                        let active = s.pages.dl_kind_filter == .Some(bk.kind)
+                        let pct = if total_bytes > 0u64 {
+                            (bk.bytes * 100u64) / total_bytes
+                        } else {
+                            0u64
+                        }
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(if active { col.with_alpha(if th.dark { 0.22 } else { 0.14 }) } else { ui.Color.clear() }),
+                            hover_bg: .Some(th.card_hover),
+                            radius: 6.0,
+                        })
+                        v.col("kind_row_${ki}", ui.Box { style: row_st, gap: 3.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                            v.on_click(.Pages(.ToggleDownloadsKind(bk.kind)))
+                            v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Filter by ${DlKind.label(bk.kind)}: ${cp.core.format_bytes(bk.bytes)}, ${pct} percent")
+                            v.row("line", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                pg_rect(mut v, "dot", col, ui.Sizing.fixed(7.0), 7.0)
+                                pg_text_cap(mut v, "lbl", DlKind.label(bk.kind), ui.Sizing.fill(), th.text, 11.5, ui.FACE_MEDIUM)
+                                pg_text_cap(mut v, "sz", cp.core.format_bytes(bk.bytes), ui.Sizing.hug(), th.text_secondary, 11.0, ui.FACE_REGULAR)
+                            }
+                            let frac = if total_bytes > 0u64 {
+                                std.num.clamp(bk.bytes.to_f32() / total_bytes.to_f32(), 0.04, 1.0)
+                            } else {
+                                0.04
+                            }
+                            let track_st = v.style(ui.Style { bg: .Some(th.card_alt_bg), radius: 2.0, clip_children: true })
+                            v.row("bar_bg", ui.Box { style: track_st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(3.5) }) { mut v =>
+                                pg_rect(mut v, "fill", col, ui.Sizing.fixed(bar_w * frac), 3.5)
+                            }
+                        }
+                    }
+                }
+
+                pg_rect(mut v, "mid_rule", chrome_soft_divider(th), ui.Sizing.fill(), 1.0)
+
+                // Largest items
+                pg_text_cap(mut v, "largest_hdr", "LARGEST ITEMS", ui.Sizing.fill(), th.text_muted, 10.5, ui.FACE_SEMIBOLD)
+                if largest.is_empty() {
+                    pg_text(mut v, "empty_large", "Nothing here yet", th.text_muted, 12.0, ui.FACE_REGULAR)
+                } else {
+                    let max_b = std.num.max(largest[0].bytes, 1u64)
+                    let name_font = ui.Font.sized(11.5, ui.FACE_REGULAR)
+                    let sz_font = ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+                    for li in 0u64..largest.len() {
+                        let it = largest[li]
+                        let col = DlKind.color(it.kind, th.dark)
+                        let sel = pane.selected_paths.contains(it.path)
+                        let ent = pages_downloads_entry_for_large_item(pane, it)
+                        let sz_txt = cp.core.format_bytes(it.bytes)
+                        let sz_w = v.measure_text(sz_txt, sz_font)
+                        let name_max_w = std.num.max(40.0, bar_w - 16.0 - 12.0 - sz_w - 4.0)
+                        let (shown_name, is_truncated) = pages_truncate_filename_middle_view(it.name, name_max_w, name_font, mut v)
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(if sel { th.card_selected } else { ui.Color.clear() }),
+                            hover_bg: .Some(th.card_hover),
+                            radius: 6.0,
+                        })
+                        v.col("large_${li}", ui.Box { style: row_st, gap: 3.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                            v.on_click(.Pages(.SelectDownloadsItem(it.path.clone())))
+                            v.describe(if sel { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Select ${it.name}, ${sz_txt}")
+                            v.row("line", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                cloud_draw_entry_art(s, ent, 16.0, 16.0, true, mut v)
+                                pg_text_cap(mut v, "nm", shown_name, ui.Sizing.fill(), th.text, 11.5, ui.FACE_REGULAR)
+                                pg_text_cap(mut v, "sz", sz_txt, ui.Sizing.hug(), th.text_secondary, 11.0, ui.FACE_SEMIBOLD)
+                            }
+                            let frac = std.num.clamp(it.bytes.to_f32() / max_b.to_f32(), 0.04, 1.0)
+                            let track_st = v.style(ui.Style { bg: .Some(th.card_alt_bg), radius: 2.0, clip_children: true })
+                            v.row("bar_bg", ui.Box { style: track_st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(3.0) }) { mut v =>
+                                pg_rect(mut v, "fill", col.with_alpha(0.85), ui.Sizing.fixed(bar_w * frac), 3.0)
+                            }
+                        }
+                        if is_truncated {
+                            let tip = it.name.clone()
+                            v.on_input { move ev =>
+                                match ev.kind {
+                                    .Move => .Send(.Cloud(.ShowTooltip { text: tip.clone(), x: ev.rect.x, y: ev.rect.y + ev.rect.h + 4.0 })),
+                                    .Leave => .Send(.Cloud(.HideTooltip)),
+                                    _ => .Pass,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            pg_glass_pill_button(mut v, "tidy_btn", "Tidy Downloads…", "Open Tidy Downloads preview", th, .Some(.Sparkles), .OpenTidyDownloads)
+        }
+    }
+}
+
+// ---------- QA inspection & action helpers ----------
+
+pub fn pages_append_qa_state(s: AppState, mut w: std.json.Writer) {
+    let sum = pages_free_space_summary(s)
+    w.field_u64("free_reclaimable_bytes", sum.reclaimable_bytes)
+    w.field_u64("free_safe_bytes", sum.all_safe_bytes)
+    w.field_u64("free_review_bytes", sum.all_review_bytes)
+    cleanup_append_qa_state(s, mut w)
+    w.field_bool("pkg_scanning", s.pages.pkg_scanning)
+    let dl_f = match s.pages.dl_kind_filter {
+        .Some(k) => DlKind.short_key(k)
+        .None => ""
+    }
+    w.field_str("dl_kind_filter", dl_f)
+    w.field_bool("dl_space_open", pages_show_downloads_space_panel(s))
+    w.field_bool("dl_space_panel_open", s.dl_space_panel_open)
+    w.field_bool("dl_filter_strip_collapsed", s.pages.dl_filter_strip_collapsed)
+    // Summary of first 3 installed package descriptions/reasons for QA assertions
+    let desc_n = 0u64
+    let why_n = 0u64
+    for p in s.pkg_list {
+        if !p.description.is_empty() && p.description != "Homebrew formula" && p.description != "Homebrew Cask application" && p.description != "Global npm package" && p.description != "Python package" && p.description != "Rust crate installed via Cargo" {
+            desc_n += 1u64
+        }
+        if !p.why_here.is_empty() && p.why_here != "Installed globally" && p.why_here != "Installed globally via npm" {
+            why_n += 1u64
+        }
+    }
+    w.field_u64("pkg_rich_desc_count", desc_n)
+    w.field_u64("pkg_rich_why_count", why_n)
+}
+
+pub fn pages_handle_qa_action(
+    a: str,
+    arg: str,
+    arg2: str,
+    idx_u64: u64,
+    mut s: AppState,
+    mut cmds: ui.Cmds<AppMsg>,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if a == "dl_kind" {
+        if arg.trim().is_empty() || cp.core.ascii_lower(arg.trim()) == "all" || cp.core.ascii_lower(arg.trim()) == "clear" {
+            update(mut s, .Pages(.ClearDownloadsKind), mut cmds)
+            return .Some((true, "cleared downloads kind filter"))
+        }
+        if DlKind.from_name(arg) is .Some(k) {
+            update(mut s, .Pages(.ToggleDownloadsKind(k)), mut cmds)
+            return .Some((true, "toggled downloads kind ${DlKind.label(k)}"))
+        }
+        return .Some((false, "unknown downloads kind: ${arg}"))
+    }
+    if a == "dl_space_toggle" {
+        update(mut s, .Pages(.ToggleDownloadsSpacePanel), mut cmds)
+        return .Some((true, "toggled downloads space panel"))
+    }
+    if a == "dl_filter_strip_toggle" {
+        update(mut s, .Pages(.ToggleDownloadsFilterStrip), mut cmds)
+        return .Some((true, "toggled downloads filter strip"))
+    }
+    if a == "dl_select_item" {
+        let target = if s.active_pane_idx < s.panes.len() {
+            find_entry_path_by_name_or_path(s.panes[s.active_pane_idx], arg) ?? arg.trim()
+        } else { arg.trim() }
+        update(mut s, .Pages(.SelectDownloadsItem(target)), mut cmds)
+        return .Some((true, "selected downloads item"))
+    }
+    if a == "set_downloads_dir" {
+        let d = arg.trim()
+        if !d.is_empty() {
+            update(mut s, .SetDownloadsDir(d), mut cmds)
+            return .Some((true, "downloads dir updated"))
+        }
+        return .Some((false, "empty downloads dir"))
+    }
+    let _ = arg2
+    .None
+}

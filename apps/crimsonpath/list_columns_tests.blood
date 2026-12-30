@@ -1,0 +1,359 @@
+namespace crimsonpath
+
+test "list columns default, toggle, reorder, resize, and persist cleanly with old JSON compatibility" {
+    provide { std.sys.Host } {
+        // 1. Old JSON without visible_columns / column_widths must still decode to defaults cleanly.
+        let old_json = r#"{"dark_theme":false,"show_hidden":true,"sidebar_width":240.0}"#
+        let decoded = std.json.decode<cp.core.AppSettings>(old_json)?
+        assert !decoded.dark_theme
+        assert decoded.show_hidden
+        assert decoded.visible_columns.is_empty()
+        assert decoded.column_widths.is_empty()
+
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-cols-persist")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let db = "${root}/settings.sqlite"
+        let folder = "${root}/cp2test-dir"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("${folder}/cp2test-a.txt", "alpha")?
+
+        let s = open_app_state_with_root(db, root, 1_767_000_000_000_000_000i64, true, .Some(folder.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+
+        // Default visible columns: Name, Date Modified, Size, Kind (no lazy metadata needed!)
+        let vis0 = list_cols_visible(s)
+        assert vis0 == [.Name, .DateModified, .Size, .Kind]
+        assert list_cols_visible_lazy_mask(s) == 0u32
+
+        // Toggling Name is a no-op (Name is always visible)
+        update(mut s, .ListCols(.ToggleColumn(.Name)), mut cmds)
+        assert list_cols_visible(s)[0] == .Name
+
+        // Toggle Date Created, Version, Comments, Tags on via native menu tags
+        update(mut s, .ListCols(.ToggleColumnByTag(2)), mut cmds)  // Date Created
+        update(mut s, .ListCols(.ToggleColumnByTag(7)), mut cmds)  // Version
+        update(mut s, .ListCols(.ToggleColumnByTag(8)), mut cmds)  // Comments
+        update(mut s, .ListCols(.ToggleColumnByTag(9)), mut cmds)  // Tags
+        update(mut s, .ListCols(.ToggleColumnByTag(10)), mut cmds) // iCloud Status
+        let vis1 = list_cols_visible(s)
+        assert vis1.contains(.Name)
+        assert vis1.contains(.DateCreated)
+        assert vis1.contains(.Version)
+        assert vis1.contains(.Comments)
+        assert vis1.contains(.Tags)
+        assert vis1.contains(.CloudStatus)
+        assert s.cloud.show_cloud_column
+
+        // Resize Date Modified via real ui.DragEvent sequence
+        let start_w = list_cols_width(s, .DateModified)
+        let r = ui.Rect { x: 400.0, y: 60.0, w: 7.0, h: 24.0 }
+        update(mut s, .ListCols(.DragColumnDivider {
+            target_col: .DateModified,
+            invert: false,
+            ev: ui.DragEvent { kind: .Start, x: 400.0, y: 70.0, start_x: 400.0, start_y: 70.0, dx: 0.0, dy: 0.0, rect: r },
+        }), mut cmds)
+        update(mut s, .ListCols(.DragColumnDivider {
+            target_col: .DateModified,
+            invert: false,
+            ev: ui.DragEvent { kind: .Move, x: 444.0, y: 70.0, start_x: 400.0, start_y: 70.0, dx: 44.0, dy: 0.0, rect: r },
+        }), mut cmds)
+        update(mut s, .ListCols(.DragColumnDivider {
+            target_col: .DateModified,
+            invert: false,
+            ev: ui.DragEvent { kind: .End, x: 444.0, y: 70.0, start_x: 400.0, start_y: 70.0, dx: 44.0, dy: 0.0, rect: r },
+        }), mut cmds)
+        assert list_cols_width(s, .DateModified) == start_w + 44.0
+
+        // Reorder Version one column left
+        update(mut s, .ListCols(.MoveColumn { col: .Version, delta: -1 }), mut cmds)
+        let order_before_reload = list_cols_visible(s)
+
+        // Reload from SQLite DB (simulating app relaunch) and verify persistence!
+        let reloaded = open_app_state_with_root(db, root, 1_767_000_000_000_000_000i64, true, .Some(folder.clone()))
+        assert list_cols_visible(reloaded) == order_before_reload
+        assert list_cols_width(reloaded, .DateModified) == start_w + 44.0
+    }
+}
+
+test "lazy column metadata skips hidden columns and fetches only visible columns for visible rows" {
+    provide { std.sys.Host, CpCloud } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-lazy-meta")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let dir = "${root}/cp2test-folder"
+        std.sys.Fs.make_dir_all("${dir}/cp2test-Demo.app/Contents")?
+        let plist = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleShortVersionString</key><string>3.4.5</string>
+</dict></plist>
+"""
+        std.sys.write_text("${dir}/cp2test-Demo.app/Contents/Info.plist", plist)?
+        let note = "${dir}/cp2test-note.txt"
+        std.sys.write_text(note, "hello")?
+
+        // Write a real macOS Finder Comment xattr onto cp2test-note.txt
+        let cmt_cmd = std.sys.command("/usr/bin/xattr")
+        cmt_cmd.args = ["-w", "com.apple.metadata:kMDItemFinderComment", "Wave2 review comment", note.clone()]
+        let _ = std.sys.Process.run(cmt_cmd)?
+
+        let s = open_app_state_with_root("", root, 1_767_000_000_000_000_000i64, true, .Some(dir.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+
+        // With default columns (Name, Date Modified, Size, Kind), ZERO lazy metadata is requested!
+        let (p0, m0) = list_cols_collect_needed_lazy_paths(s, 0u64)
+        assert m0 == 0u32 && p0.is_empty()
+        let _ = list_cols_flush_runtime(mut s, 1_767_000_000_000_000_000i64)
+        assert s.list_cols.lazy_meta_batches_started == 0u64
+
+        // Enable Version + Comments columns -> now lazy mask has ONLY Version | Comments
+        update(mut s, .ListCols(.ToggleColumn(.Version)), mut cmds)
+        update(mut s, .ListCols(.ToggleColumn(.Comments)), mut cmds)
+        let (p1, m1) = list_cols_collect_needed_lazy_paths(s, 0u64)
+        assert m1 == (LAZY_COL_VERSION | LAZY_COL_COMMENTS)
+        assert (m1 & LAZY_COL_LAST_OPENED) == 0u32
+        assert p1.len() == 2u64
+
+        // Drive native async colmeta batch until results land
+        let _ = CpCloud.init()
+        let got_ver = false
+        let got_cmt = false
+        for _ in 0u64..80u64 {
+            let _ = list_cols_flush_runtime(mut s, 1_767_000_000_000_000_000i64)
+            if list_cols_meta_lookup(s, "${dir}/cp2test-Demo.app") is .Some(mv) {
+                if mv.version == "3.4.5" { got_ver = true }
+            }
+            if list_cols_meta_lookup(s, note) is .Some(mc) {
+                if mc.comments == "Wave2 review comment" { got_cmt = true }
+            }
+            if got_ver && got_cmt { break }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+        assert got_ver
+        assert got_cmt
+        assert s.list_cols.lazy_meta_batches_started == 1u64
+
+        // Second check: already cached -> zero redundant requests!
+        let (p2, _) = list_cols_collect_needed_lazy_paths(s, 0u64)
+        assert p2.is_empty()
+    }
+}
+
+test "cloud async list reads distinct real created_ns, added_ns, and modified_ns without ctime conflation" {
+    provide { std.sys.Host, CpCloud } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-cloud-dates")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let src_dir = "${root}/cp2test-src"
+        let dst_dir = "${root}/cp2test-dst"
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(dst_dir)?
+
+        let f_src = "${src_dir}/cp2test-item.txt"
+        std.sys.write_text(f_src, "payload")?
+        let t_2021_ns: i64 = 1_610_668_800i64 * 1_000_000_000i64
+        let t_2024_ns: i64 = 1_718_409_600i64 * 1_000_000_000i64
+        std.sys.Fs.set_times(f_src, .At(std.time.Timestamp { ns: t_2021_ns }), .At(std.time.Timestamp { ns: t_2021_ns }))?
+        std.sys.Fs.set_times(f_src, .At(std.time.Timestamp { ns: t_2024_ns }), .At(std.time.Timestamp { ns: t_2024_ns }))?
+        let f_dst = "${dst_dir}/cp2test-item.txt"
+        std.sys.Fs.rename(f_src, f_dst)?
+
+        let _ = CpCloud.init()
+        let gen: u64 = 9901u64
+        let db = std.bytes.of_str(dst_dir)
+        let _ = CpCloud.list_start(gen, db.view_of(), 0)
+
+        let entries: Vec<cp.core.FsEntry> = []
+        let smap: Map<str, CloudItemState> = Map.new()
+        let buf = std.Vec.zeroed_u8(65536u64)
+        for _ in 0u64..80u64 {
+            let og: u64 = 0u64
+            let om: i32 = 0
+            let rc = CpCloud.list_poll(mut og, mut om, mut buf.view_of_mut())
+            if rc > 0 && og == gen {
+                let raw = std.text.from_utf8_lossy(buf.view_of()[..rc.to_u64()])
+                cloud_parse_list_chunk_into(dst_dir.clone(), raw, false, mut entries, mut smap)
+                if om == 0 { break }
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert entries.len() == 1u64
+        let e = entries[0]
+        assert e.created_ns == t_2021_ns
+        assert e.modified_ns == t_2024_ns
+        assert e.added_ns > t_2024_ns
+        assert e.created_ns != e.modified_ns && e.created_ns != e.added_ns && e.modified_ns != e.added_ns
+    }
+}
+
+test "folder expand preserves dir_bytes, scroll_y, and selection; collapse does zero disk reads and reverses cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-expand-zero-io")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let dir = "${root}/cp2test-root"
+        let sub = "${dir}/cp2test-sub"
+        let other = "${dir}/cp2test-other"
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(other)?
+        std.sys.write_text("${sub}/cp2test-c1.txt", "1")?
+        std.sys.write_text("${sub}/cp2test-c2.txt", "22")?
+        std.sys.write_text("${sub}/cp2test-c3.txt", "333")?
+        std.sys.write_text("${dir}/cp2test-top.txt", "top")?
+
+        let s = open_app_state_with_root("", root, 1_767_000_000_000_000_000i64, true, .Some(dir.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+
+        // Seed pre-computed folder sizes, scroll offset, and selection on another item
+        s.panes[0].dir_bytes.insert(other.clone(), 42_000u64)
+        s.panes[0].dir_counts.insert(other.clone(), 7u64)
+        s.panes[0].scroll_y = 63.0
+        s.panes[0].selected_paths = ["${dir}/cp2test-top.txt"]
+
+        assert s.panes[0].entries.len() == 3u64
+        assert s.list_cols.expand_disk_reads == 0u64
+
+        // 1. Expand `sub`: splices 3 children at depth=1 WITHOUT clearing dir_bytes/dir_counts/scroll_y/selection!
+        update(mut s, .ToggleDirExpanded { pane: 0u64, path: sub.clone() }, mut cmds)
+        assert s.list_cols.expand_disk_reads == 1u64
+        assert s.panes[0].entries.len() == 6u64
+        assert (s.panes[0].dir_bytes.lookup(other) ?? 0u64) == 42_000u64
+        assert (s.panes[0].dir_counts.lookup(other) ?? 0u64) == 7u64
+        assert s.panes[0].scroll_y == 63.0
+        assert s.panes[0].selected_paths == ["${dir}/cp2test-top.txt"]
+
+        // Verify children are right under `sub` with depth == 1
+        let sub_idx: u64 = 999u64
+        for i in 0u64..s.panes[0].entries.len() {
+            if s.panes[0].entries[i].path == sub { sub_idx = i; break }
+        }
+        assert sub_idx < 3u64
+        assert s.panes[0].entries[sub_idx + 1u64].depth == 1u64
+        assert s.panes[0].entries[sub_idx + 2u64].depth == 1u64
+        assert s.panes[0].entries[sub_idx + 3u64].depth == 1u64
+
+        // 2. Verify single-spring animated reveal heights smoothly interpolate 0.0 -> 0.5 -> 1.0
+        let all_idx: Vec<u64> = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64]
+        let spr0: Map<str, f32> = Map.new()
+        spr0.insert(sub.clone(), 0.0)
+        let rows0 = list_cols_build_animated_list_rows(s.panes[0], all_idx.clone(), spr0)
+        assert rows0.len() == 3u64 // 0 children revealed at p=0.0
+
+        let spr_half: Map<str, f32> = Map.new()
+        spr_half.insert(sub.clone(), 0.5)
+        let rows_half = list_cols_build_animated_list_rows(s.panes[0], all_idx.clone(), spr_half)
+        // 3 children * 21px * 0.5 = 31.5px -> child 0 is 21.0px, child 1 is 10.5px, child 2 hidden
+        assert rows_half.len() == 5u64
+        let child_h_sum: f32 = 0.0
+        for ri in 0u64..rows_half.len() {
+            if rows_half[ri].row is .ListEntry { entry_idx, .. } {
+                if s.panes[0].entries[entry_idx].depth == 1u64 {
+                    child_h_sum += rows_half[ri].height
+                }
+            }
+        }
+        assert child_h_sum > 31.0 && child_h_sum < 32.0
+
+        let spr1: Map<str, f32> = Map.new()
+        spr1.insert(sub.clone(), 1.0)
+        let rows1 = list_cols_build_animated_list_rows(s.panes[0], all_idx.clone(), spr1)
+        assert rows1.len() == 6u64
+
+        // 3. Test mid-close reversal (simulate native animated close, then click again before settle!)
+        s.cloud.native_ready = true
+        update(mut s, .ToggleDirExpanded { pane: 0u64, path: sub.clone() }, mut cmds)
+        assert list_cols_is_dir_closing(s, 0u64, sub)
+        assert s.panes[0].entries.len() == 6u64 // still in memory while spring animates 1.0 -> 0.0
+        assert s.list_cols.expand_disk_reads == 1u64 // ZERO disk reads on close!
+        assert s.list_cols.collapse_disk_reads == 0u64
+
+        // Re-click midway -> reverses back open with ZERO disk reads!
+        update(mut s, .ToggleDirExpanded { pane: 0u64, path: sub.clone() }, mut cmds)
+        assert !list_cols_is_dir_closing(s, 0u64, sub)
+        assert s.panes[0].expanded_dirs.contains(sub)
+        assert s.list_cols.expand_disk_reads == 1u64 // still 1 — zero extra disk I/O!
+
+        // 4. Close with Reduce Motion enabled -> collapses immediately in memory with ZERO disk reads!
+        s.list_cols.reduce_motion = true
+        update(mut s, .ToggleDirExpanded { pane: 0u64, path: sub.clone() }, mut cmds)
+        assert !list_cols_is_dir_closing(s, 0u64, sub)
+        assert s.panes[0].entries.len() == 3u64
+        assert s.list_cols.expand_disk_reads == 1u64
+        assert s.list_cols.collapse_disk_reads == 0u64
+        assert (s.panes[0].dir_bytes.lookup(other) ?? 0u64) == 42_000u64
+        assert s.panes[0].scroll_y == 63.0
+        assert s.panes[0].selected_paths == ["${dir}/cp2test-top.txt"]
+    }
+}
+
+test "sorting works across all Finder columns including lazy metadata while preserving expanded subtrees" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-col-sort")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let dir = "${root}/cp2test-sort"
+        let sub = "${dir}/cp2test-folder"
+        std.sys.Fs.make_dir_all(sub)?
+        let fa = "${dir}/cp2test-a.txt"
+        let fb = "${dir}/cp2test-b.txt"
+        std.sys.write_text(fa, "a")?
+        std.sys.write_text(fb, "bb")?
+        std.sys.write_text("${sub}/cp2test-z.txt", "z")?
+        std.sys.write_text("${sub}/cp2test-m.txt", "m")?
+
+        let s = open_app_state_with_root("", root, 1_767_000_000_000_000_000i64, true, .Some(dir.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+        update(mut s, .ToggleDirExpanded { pane: 0u64, path: sub.clone() }, mut cmds)
+
+        list_cols_meta_put(mut s, fa.clone(), LazyColMeta {
+            created_ns: 2000i64,
+            added_ns: 5000i64,
+            last_opened_ns: 9000i64,
+            version: "2.0",
+            comments: "Zebra note",
+            tags: ["Red"],
+            fetched_mask: 63u32,
+        })
+        list_cols_meta_put(mut s, fb.clone(), LazyColMeta {
+            created_ns: 1000i64,
+            added_ns: 8000i64,
+            last_opened_ns: 3000i64,
+            version: "1.0",
+            comments: "Alpha note",
+            tags: ["Blue"],
+            fetched_mask: 63u32,
+        })
+
+        // Sort by Version asc -> folder (""), fb ("1.0"), fa ("2.0"); children of folder stay right beneath it!
+        update(mut s, .SetPaneSort { pane: 0u64, key: .Version }, mut cmds)
+        assert s.panes[0].sort_key == .Version && s.panes[0].sort_asc
+        assert s.panes[0].entries[0].path == sub
+        assert s.panes[0].entries[1].depth == 1u64
+        assert s.panes[0].entries[2].depth == 1u64
+        assert s.panes[0].entries[3].path == fb
+        assert s.panes[0].entries[4].path == fa
+
+        // Clicking Version again toggles descending -> fa ("2.0") before fb ("1.0")
+        update(mut s, .SetPaneSort { pane: 0u64, key: .Version }, mut cmds)
+        assert !s.panes[0].sort_asc
+        assert s.panes[0].entries[0].path == fa
+        assert s.panes[0].entries[1].path == fb
+
+        // Sort by DateCreated (default desc -> fa=2000 before fb=1000)
+        update(mut s, .SetPaneSort { pane: 0u64, key: .DateCreated }, mut cmds)
+        assert s.panes[0].sort_key == .DateCreated && !s.panes[0].sort_asc
+        assert s.panes[0].entries[0].path == fa
+        assert s.panes[0].entries[1].path == fb
+
+        // Sort by Comments asc -> folder (""), fb ("Alpha note"), fa ("Zebra note")
+        update(mut s, .SetPaneSort { pane: 0u64, key: .Comments }, mut cmds)
+        assert s.panes[0].entries[3].path == fb
+        assert s.panes[0].entries[4].path == fa
+    }
+}

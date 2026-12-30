@@ -1,0 +1,14 @@
+namespace cp.store
+
+@derive(Eq, Show)
+pub struct StoreError {
+    pub message: str
+}
+
+pub fn store_err(move message: str) -> StoreError {
+    StoreError { message }
+}
+
+pub fn store_version() -> str {
+    "1.0"
+}

@@ -1,0 +1,235 @@
+namespace crimsonpath
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct CopyProgressC {
+    pub active_job_id: u64 = 0u64
+    pub bytes_done: u64 = 0u64
+    pub bytes_total: u64 = 0u64
+    pub active: u32 = 0u32
+    pub panel_visible: u32 = 0u32
+    pub queued_count: u32 = 0u32
+    pub completed_ready: u32 = 0u32
+    pub kind: u32 = 0u32
+    pub file_len: u32 = 0u32
+    pub label_len: u32 = 0u32
+}
+
+extern service CpCopy {
+    fn init(qa_mode: i32) -> i32 = "cp_copy_init"
+    fn use_private_pb(name: [u8]) -> i32 = "cp_copy_use_private_pb"
+    fn pb_write_files(paths_nl: [u8]) -> i64 = "cp_copy_pb_write_files"
+    fn pb_write_urls_only(paths_nl: [u8]) -> i64 = "cp_copy_pb_write_urls_only"
+    fn pb_write_text(text: [u8]) -> i64 = "cp_copy_pb_write_text"
+    fn pb_read_files(mut out_buf: [u8], mut out_change_count: i64) -> i32 = "cp_copy_pb_read_files"
+    fn pb_read_text(mut out_buf: [u8], mut out_change_count: i64) -> i32 = "cp_copy_pb_read_text"
+    fn pb_change_count() -> i64 = "cp_copy_pb_change_count"
+    fn same_volume(a: [u8], b: [u8]) -> i32 = "cp_copy_same_volume"
+    fn submit_job(
+        kind: u32,
+        label: [u8],
+        dest_dir: [u8],
+        trash_dir: [u8],
+        qa_mode: i32,
+        items_tsv: [u8],
+    ) -> u64 = "cp_copy_submit_job"
+    fn poll_progress(
+        mut out_prog: CopyProgressC,
+        mut out_file: [u8],
+        mut out_label: [u8],
+    ) -> i32 = "cp_copy_poll_progress"
+    fn pop_completed(mut out_buf: [u8]) -> i32 = "cp_copy_pop_completed"
+    fn cancel_active() -> i32 = "cp_copy_cancel_active"
+    fn cancel_all() -> i32 = "cp_copy_cancel_all"
+    fn wait_idle(timeout_ms: i32) -> i32 = "cp_copy_wait_idle"
+    fn set_test_delay_ms(ms: i32) -> i32 = "cp_copy_set_test_delay_ms"
+}
+
+pub enum PendingClipboardOp {
+    WriteFiles { paths: Vec<str>, is_cut: bool }
+    Paste { dest_dir: str, force_move: bool }
+}
+
+pub struct ClipboardState {
+    pub cut_change_count: i64 = -1i64
+    pub last_change_count: i64 = -1i64
+    pub pending_op: Option<PendingClipboardOp> = .None
+}
+
+/// Cut only moves if the pasteboard has not changed since our cut (`changeCount` matches).
+/// Cmd+Option+V (`force_move`) moves regardless of whether the pasteboard was populated by Copy or Cut.
+pub fn clipboard_should_move_on_paste(
+    is_cut: bool,
+    cut_change_count: i64,
+    current_change_count: i64,
+    force_move: bool,
+) -> bool {
+    if force_move { return true }
+    is_cut && cut_change_count >= 0i64 && current_change_count == cut_change_count
+}
+
+pub fn clipboard_copy_selected(mut s: AppState) {
+    let sel = active_pane_selected(s)
+    if sel.is_empty() { return }
+    s.clipboard_paths = sel.clone()
+    s.clipboard_is_cut = false
+    s.clipboard.cut_change_count = -1i64
+    if s.copy_jobs.native_ready {
+        s.clipboard.pending_op = .Some(.WriteFiles { paths: sel, is_cut: false })
+    }
+    push_toast(mut s, "Copied ${s.clipboard_paths.len()} item(s)", false)
+}
+
+pub fn clipboard_cut_selected(mut s: AppState) {
+    let sel = active_pane_selected(s)
+    if sel.is_empty() { return }
+    s.clipboard_paths = sel.clone()
+    s.clipboard_is_cut = true
+    if s.copy_jobs.native_ready {
+        s.clipboard.pending_op = .Some(.WriteFiles { paths: sel, is_cut: true })
+    }
+    push_toast(mut s, "Ready to move ${s.clipboard_paths.len()} item(s)", false)
+}
+
+pub fn clipboard_paste_into_active(mut s: AppState, force_move: bool) needs { std.sys.Fs } {
+    let dst = active_pane_path(s)
+    if dst.is_empty() || is_virtual_finder_path(dst) || !dir_exists(dst) {
+        return
+    }
+    if s.copy_jobs.native_ready {
+        s.clipboard.pending_op = .Some(.Paste { dest_dir: dst, force_move })
+        return
+    }
+    // Headless / pure-Blood test fallback (when run_desktop_runner has not initialized CpCopy).
+    if s.clipboard_paths.is_empty() {
+        return
+    }
+    let srcs = s.clipboard_paths.clone()
+    let is_move = force_move || s.clipboard_is_cut
+    if is_move {
+        s.clipboard_paths = []
+        s.clipboard_is_cut = false
+    }
+    copy_jobs_run_sync_with_conflicts(mut s, srcs, dst, is_move, false)
+}
+
+pub fn clipboard_read_native_files() -> (Vec<str>, i64) needs { CpCopy } {
+    let buf = std.Vec.zeroed_u8(262144u64)
+    let cc: i64 = -1i64
+    let n = CpCopy.pb_read_files(mut buf.view_of_mut(), mut cc)
+    let paths: Vec<str> = []
+    if n > 0 {
+        for line in std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()]).split("\n") {
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                paths.push(trimmed)
+            }
+        }
+    }
+    (paths, cc)
+}
+
+pub fn clipboard_read_native_text() -> (str, i64) needs { CpCopy } {
+    let buf = std.Vec.zeroed_u8(262144u64)
+    let cc: i64 = -1i64
+    let n = CpCopy.pb_read_text(mut buf.view_of_mut(), mut cc)
+    let txt = if n > 0 { std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()]) } else { "" }
+    (txt, cc)
+}
+
+pub fn clipboard_write_native_files(paths: Vec<str>) -> i64 needs { CpCopy } {
+    if paths.is_empty() { return -1i64 }
+    let joined = std.text.join(paths, "\n")
+    let bytes = std.bytes.of_str(joined)
+    CpCopy.pb_write_files(bytes.view_of())
+}
+
+pub fn clipboard_flush_pending(mut s: AppState) -> bool needs { std.sys.Fs, std.sys.Clock, CpCopy, CpDrag } {
+    let .Some(op) = std.mem.take(mut s.clipboard.pending_op) else { return false }
+    match move op {
+        .WriteFiles { paths, is_cut } => {
+            let cc = clipboard_write_native_files(paths)
+            if cc >= 0i64 {
+                s.clipboard.last_change_count = cc
+                s.clipboard.cut_change_count = if is_cut { cc } else { -1i64 }
+            }
+            false
+        }
+        .Paste { dest_dir, force_move } => {
+            let (paths, cur_cc) = clipboard_read_native_files()
+            s.clipboard.last_change_count = cur_cc
+            if paths.is_empty() {
+                return false
+            }
+            let is_move = clipboard_should_move_on_paste(
+                s.clipboard_is_cut,
+                s.clipboard.cut_change_count,
+                cur_cc,
+                force_move,
+            )
+            if is_move {
+                s.clipboard_is_cut = false
+                s.clipboard.cut_change_count = -1i64
+                s.clipboard_paths = []
+            } else if s.clipboard_is_cut && cur_cc != s.clipboard.cut_change_count {
+                // Pasteboard changed since our cut: drop stale cut flag and copy instead.
+                s.clipboard_is_cut = false
+                s.clipboard.cut_change_count = -1i64
+            }
+            copy_jobs_enqueue_with_conflicts(mut s, paths, dest_dir, is_move, false, false)
+            true
+        }
+    }
+}
+
+test "cut only moves when pasteboard changeCount is unchanged" {
+    assert !clipboard_should_move_on_paste(false, -1i64, 10i64, false)
+    assert clipboard_should_move_on_paste(true, 10i64, 10i64, false)
+    assert !clipboard_should_move_on_paste(true, 10i64, 11i64, false)
+    assert !clipboard_should_move_on_paste(true, -1i64, 10i64, false)
+    assert clipboard_should_move_on_paste(false, -1i64, 10i64, true)
+    assert clipboard_should_move_on_paste(true, 10i64, 15i64, true)
+}
+
+test "private NSPasteboard writes file URLs and plain-text paths and tracks changeCount" {
+    provide { std.sys.Host, CpCopy } {
+        let pb_name = std.bytes.of_str("com.crimsonpath.unit.clipboard.test")
+        let _ = CpCopy.use_private_pb(pb_name.view_of())
+
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_pb")?
+        defer { tmp.close_quiet() }
+        let a = cp.core.join_path(tmp.path(), "one.txt")
+        let b = cp.core.join_path(tmp.path(), "two with space.txt")
+        std.sys.write_text(a, "1")?
+        std.sys.write_text(b, "2")?
+
+        // 1. Copy puts BOTH file URLs and plain-text paths on pasteboard.
+        let cc1 = clipboard_write_native_files([a.clone(), b.clone()])
+        assert cc1 >= 0i64
+        let (read_paths, cc_r1) = clipboard_read_native_files()
+        assert cc_r1 == cc1
+        assert read_paths.len() == 2u64
+        assert read_paths[0] == a
+        assert read_paths[1] == b
+        let (read_txt, cc_t1) = clipboard_read_native_text()
+        assert cc_t1 == cc1
+        assert read_txt == "${a}\n${b}"
+
+        // 2. External file URLs (simulating Finder Cmd-C without plain text) are read cleanly
+        //    and bump changeCount so a prior Cut downgrades to Copy.
+        let ext_bytes = std.bytes.of_str(b)
+        let cc2 = CpCopy.pb_write_urls_only(ext_bytes.view_of())
+        assert cc2 > cc1
+        assert !clipboard_should_move_on_paste(true, cc1, cc2, false)
+        let (ext_paths, cc_r2) = clipboard_read_native_files()
+        assert cc_r2 == cc2
+        assert ext_paths.len() == 1u64
+        assert ext_paths[0] == b
+
+        // 3. Plain-text-only pasteboard produces zero file URLs.
+        let txt_bytes = std.bytes.of_str("just some text")
+        let cc3 = CpCopy.pb_write_text(txt_bytes.view_of())
+        assert cc3 > cc2
+        let (no_files, _) = clipboard_read_native_files()
+        assert no_files.is_empty()
+    }
+}

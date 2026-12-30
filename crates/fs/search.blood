@@ -1,0 +1,325 @@
+namespace cp.fs
+
+priv const MAX_CONTENT_SEARCH_BYTES: u64 = 256u64 * 1024u64
+priv const MAX_WALK_ENTRIES: u64 = 15_000u64
+
+priv fn is_searchable_text_ext(ext: str) -> bool {
+    match ext {
+        "txt" | "md" | "markdown" | "mdx" | "json" | "csv" | "tsv"
+        | "toml" | "yaml" | "yml" | "xml" | "html" | "css" | "sql"
+        | "sh" | "zsh" | "blood" | "rs" | "ts" | "tsx" | "js" | "jsx"
+        | "py" | "swift" | "go" | "c" | "h" | "m" | "mm" | "cpp"
+        | "log" | "ini" | "cfg" | "conf" | "rtf" => true
+        _ => false
+    }
+}
+
+priv fn category_to_hit_kind(cat: cp.core.FileCategory, is_dir: bool) -> cp.core.SearchHitKind {
+    if is_dir {
+        return .Folder
+    }
+    match cat {
+        .Folder => .Folder
+        .Image => .Image
+        .Video => .Video
+        .Audio => .Audio
+        _ => .Document
+    }
+}
+
+priv fn score_text_match(
+    mut matcher: fuzzy.Matcher,
+    q_bytes: [u8],
+    q_low: str,
+    hay: str,
+) -> Option<i64> {
+    if hay.is_empty() {
+        return .None
+    }
+    let hay_low = cp.core.ascii_lower(hay)
+    let sub_bonus: Option<i64> = if hay_low == q_low {
+        .Some(10_000i64)
+    } else if hay_low.starts_with(q_low) {
+        .Some(6_000i64)
+    } else if hay_low.contains(q_low) {
+        .Some(3_000i64)
+    } else {
+        .None
+    }
+
+    let hay_vec = std.bytes.of_str(hay)
+    let fz = matcher.score_only(q_bytes, hay_vec)
+
+    if sub_bonus is .Some(bonus) {
+        let extra = fz ?? 0i64
+        return .Some(bonus + extra)
+    }
+    fz
+}
+
+priv fn find_content_match(path: str, q_low: str) -> Option<(str, u64, u64)> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_CONTENT_SEARCH_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let text = try {
+        raw.to_str()?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+
+    let lines = text.split("\n")
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        // Strip trailing CR if CRLF
+        let clean_line: str = if line.ends_with("\r") && line.len() > 0u64 {
+            let v: view str = line[..line.len() - 1u64]
+            v.to_owned()
+        } else {
+            line.clone()
+        }
+        let low = cp.core.ascii_lower(clean_line)
+        if (try low.find(q_low)) is .Ok(pos) {
+            let mlen = q_low.len()
+            if clean_line.len() <= 160u64 {
+                return .Some((clean_line, pos, mlen))
+            }
+            let win_start_raw = if pos > 40u64 { pos - 40u64 } else { 0u64 }
+            let win_start = clean_line.floor_char_boundary(win_start_raw)
+            let win_end_raw = if win_start + 160u64 < clean_line.len() {
+                win_start + 160u64
+            } else {
+                clean_line.len()
+            }
+            let win_end = clean_line.floor_char_boundary(win_end_raw)
+            let snippet_v: view str = clean_line[win_start..win_end]
+            let snippet = snippet_v.to_owned()
+            let adj_start = if pos >= win_start { pos - win_start } else { 0u64 }
+            let adj_len = if adj_start + mlen <= snippet.len() {
+                mlen
+            } else if adj_start < snippet.len() {
+                snippet.len() - adj_start
+            } else {
+                0u64
+            }
+            return .Some((snippet, adj_start, adj_len))
+        }
+    }
+    .None
+}
+
+pub fn global_search(
+    roots: Vec<str>,
+    query: str,
+    workspaces: Vec<cp.core.WorkspaceDef>,
+    bookmarks: Vec<cp.core.BookmarkEntry>,
+    max_results: u64,
+) -> Vec<cp.core.SearchHit> needs { std.sys.Fs } {
+    let q_trimmed = query.trim()
+    if q_trimmed.is_empty() || max_results == 0u64 {
+        return []
+    }
+
+    let q_low = cp.core.ascii_lower(q_trimmed)
+    let q_vec = std.bytes.of_str(q_trimmed)
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let local_tz = cp.core.LocalTimeZone.load_from_etc()
+    let hits: Vec<cp.core.SearchHit> = []
+
+    // 1. Search Workspaces
+    for i in 0u64..workspaces.len() {
+        let ws = workspaces[i]
+        let name_score = score_text_match(mut matcher, q_vec, q_low, ws.name)
+        let desc_score = score_text_match(mut matcher, q_vec, q_low, ws.description)
+        let best: Option<i64> = match (name_score, desc_score) {
+            (.Some(a), .Some(b)) => .Some(if a >= b { a + 200i64 } else { b })
+            (.Some(a), .None) => .Some(a + 200i64)
+            (.None, .Some(b)) => .Some(b)
+            (.None, .None) => .None
+        }
+        if best is .Some(sc) {
+            hits.push(cp.core.SearchHit {
+                kind: .Workspace,
+                title: ws.name.clone(),
+                subtitle: ws.description.clone(),
+                path_or_url: "workspace://${ws.id}",
+                match_line: "",
+                match_start: 0u64,
+                match_len: 0u64,
+                date_str: cp.core.format_date_ns_in_tz(ws.updated_ns, local_tz),
+                size_bytes: 0u64,
+                score: sc,
+                item_count: .Some(ws.items.len()),
+                meta_badge: "WS",
+            })
+        }
+    }
+
+    // 2. Search Bookmarks
+    for i in 0u64..bookmarks.len() {
+        let bm = bookmarks[i]
+        let best: Option<i64> = score_text_match(mut matcher, q_vec, q_low, bm.title)
+        if score_text_match(mut matcher, q_vec, q_low, bm.domain) is .Some(s) {
+            let boosted = s - 100i64
+            best = if best is .Some(cur) { .Some(if boosted > cur { boosted } else { cur }) } else { .Some(boosted) }
+        }
+        if score_text_match(mut matcher, q_vec, q_low, bm.url) is .Some(s) {
+            let boosted = s - 200i64
+            best = if best is .Some(cur) { .Some(if boosted > cur { boosted } else { cur }) } else { .Some(boosted) }
+        }
+        if score_text_match(mut matcher, q_vec, q_low, bm.summary) is .Some(s) {
+            let boosted = s - 300i64
+            best = if best is .Some(cur) { .Some(if boosted > cur { boosted } else { cur }) } else { .Some(boosted) }
+        }
+        for ti in 0u64..bm.tags.len() {
+            if score_text_match(mut matcher, q_vec, q_low, bm.tags[ti]) is .Some(s) {
+                let boosted = s - 150i64
+                best = if best is .Some(cur) { .Some(if boosted > cur { boosted } else { cur }) } else { .Some(boosted) }
+            }
+        }
+        if best is .Some(sc) {
+            let dom = if bm.domain.is_empty() { cp.core.url_domain(bm.url) } else { bm.domain.clone() }
+            hits.push(cp.core.SearchHit {
+                kind: .Bookmark,
+                title: bm.title.clone(),
+                subtitle: dom,
+                path_or_url: bm.url.clone(),
+                match_line: "",
+                match_start: 0u64,
+                match_len: 0u64,
+                date_str: cp.core.format_date_ns_in_tz(bm.added_ns, local_tz),
+                size_bytes: 0u64,
+                score: sc,
+                item_count: .None,
+                meta_badge: bm.collection.clone(),
+            })
+        }
+    }
+
+    // 3. Walk filesystem roots (deduplicated by canonical path)
+    let seen_paths: Map<str, bool> = Map.new()
+    let valid_roots: Vec<str> = []
+    for i in 0u64..roots.len() {
+        if path_exists(roots[i]) {
+            valid_roots.push(roots[i].clone())
+        }
+    }
+
+    if !valid_roots.is_empty() {
+        let opts = walk.Options.from_strs(valid_roots)
+        opts.max_depth = .Some(8u64)
+        opts.hidden = false
+        opts.no_ignore = true
+        let w = walk.Walk.new(opts)
+        let walked = 0u64
+
+        while walked < MAX_WALK_ENTRIES {
+            let .Some(ent) = w.next() else {
+                break
+            }
+            walked += 1u64
+            if ent.depth == 0u64 {
+                continue
+            }
+            let ent_path = ent.path.to_str_lossy()
+            let ent_name = ent.name.to_str_lossy()
+            let ent_rel = ent.rel.to_str_lossy()
+            if seen_paths.contains(ent_path) {
+                continue
+            }
+            seen_paths.insert(ent_path.clone(), true)
+
+            let is_dir = ent.kind == .Dir
+            let (cat, _) = cp.core.classify_file(ent_name, is_dir)
+            let ext = cp.core.file_extension(ent_name)
+
+            let name_score = score_text_match(mut matcher, q_vec, q_low, ent_name)
+            let rel_score: Option<i64> = if name_score.is_none() {
+                score_text_match(mut matcher, q_vec, q_low, ent_rel)
+            } else {
+                .None
+            }
+
+            let st_opt: Option<std.sys.Stat> = try {
+                Option.Some(std.sys.Fs.stat(ent_path)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            let size_bytes = if is_dir {
+                0u64
+            } else if st_opt is .Some(st) {
+                st.len
+            } else {
+                0u64
+            }
+            let modified_ns = if st_opt is .Some(st) { st.modified.ns } else { 0i64 }
+
+            let match_line = ""
+            let match_start = 0u64
+            let match_len = 0u64
+            let content_matched = false
+
+            if !is_dir && !ent_name.ends_with(".icloud") && is_searchable_text_ext(ext) && size_bytes > 0u64 && size_bytes <= MAX_CONTENT_SEARCH_BYTES {
+                if find_content_match(ent_path, q_low) is .Some((ln, st_pos, mlen)) {
+                    match_line = ln
+                    match_start = st_pos
+                    match_len = mlen
+                    content_matched = true
+                }
+            }
+
+            let total_score: Option<i64> = if name_score is .Some(ns) {
+                .Some(ns + (if content_matched { 500i64 } else { 0i64 }))
+            } else if content_matched {
+                .Some(2_000i64)
+            } else if rel_score is .Some(rs) {
+                .Some(rs - 400i64)
+            } else {
+                .None
+            }
+
+            if total_score is .Some(sc) {
+                let item_count: Option<u64> = if is_dir {
+                    try {
+                        let kids = std.sys.Fs.list(ent_path)?
+                        Option.Some(kids.len())
+                    } catch {
+                        std.sys.IoError { .. } => Option.None
+                    }
+                } else {
+                    Option.None
+                }
+
+                hits.push(cp.core.SearchHit {
+                    kind: category_to_hit_kind(cat, is_dir),
+                    title: ent_name,
+                    subtitle: cp.core.path_parent(ent_path),
+                    path_or_url: ent_path,
+                    match_line,
+                    match_start,
+                    match_len,
+                    date_str: cp.core.format_date_ns_in_tz(modified_ns, local_tz),
+                    size_bytes,
+                    score: sc,
+                    item_count,
+                    meta_badge: cp.core.FileCategory.badge(cat, ext),
+                })
+            }
+        }
+    }
+
+    hits.sort_by { a, b =>
+        let by_score = cmp_i64(b.score, a.score)
+        if by_score != .Equal {
+            return by_score
+        }
+        cmp_str(cp.core.ascii_lower(a.title), cp.core.ascii_lower(b.title))
+    }
+
+    if hits.len() > max_results {
+        hits.slice(0u64, max_results)
+    } else {
+        hits
+    }
+}

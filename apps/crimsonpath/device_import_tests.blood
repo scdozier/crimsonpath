@@ -1,0 +1,92 @@
+namespace crimsonpath
+
+test "device import path writability rejects trash and virtual locations" {
+    let home = "/Users/tester"
+    let local_trash = "/tmp/prof/Trash"
+
+    assert device_import_is_path_allowed("/Users/tester/Documents", home, local_trash)
+    assert device_import_is_path_allowed("/tmp/cp3/qa/artifacts/data/cp2test-import", home, local_trash)
+
+    // Virtual Finder URIs must not offer device import
+    assert !device_import_is_path_allowed(finder_recents_uri(), home, local_trash)
+    assert !device_import_is_path_allowed(finder_shared_uri(), home, local_trash)
+    assert !device_import_is_path_allowed(finder_airdrop_uri(), home, local_trash)
+    assert !device_import_is_path_allowed(finder_trash_uri(), home, local_trash)
+    assert !device_import_is_path_allowed("${finder_tag_prefix()}Blue", home, local_trash)
+
+    // Trash folders and /Volumes must not offer device import
+    assert !device_import_is_path_allowed("/Users/tester/.Trash", home, local_trash)
+    assert !device_import_is_path_allowed("/Users/tester/.Trash/sub", home, local_trash)
+    assert !device_import_is_path_allowed(local_trash, home, local_trash)
+    assert !device_import_is_path_allowed("${local_trash}/sub", home, local_trash)
+    assert !device_import_is_path_allowed("/Volumes", home, local_trash)
+    assert !device_import_is_path_allowed("", home, local_trash)
+}
+
+test "device import unique name avoids overwrites across photo scan and sketch" {
+    let names: Vec<str> = []
+    let p1 = device_import_unique_name(names, "Photo", "jpg")
+    assert p1 == "Photo.jpg"
+    names.push(p1)
+    let p2 = device_import_unique_name(names, "Photo", "jpg")
+    assert p2 == "Photo 2.jpg"
+    names.push(p2)
+    let p3 = device_import_unique_name(names, "Photo", "jpg")
+    assert p3 == "Photo 3.jpg"
+
+    let s1 = device_import_unique_name(names, "Scan", "pdf")
+    assert s1 == "Scan.pdf"
+    names.push(s1)
+    let s2 = device_import_unique_name(names, "Scan", "pdf")
+    assert s2 == "Scan 2.pdf"
+
+    let k1 = device_import_unique_name(names, "Sketch", "png")
+    assert k1 == "Sketch.png"
+    names.push(k1)
+    let k2 = device_import_unique_name(names, "Sketch", "png")
+    assert k2 == "Sketch 2.png"
+}
+
+test "device import records imported files with selection and undo support" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-import-unit-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let prof = cp.core.join_path(root, "prof")
+        let work = cp.core.join_path(root, "work")
+        std.sys.Fs.make_dir_all(prof)?
+        std.sys.Fs.make_dir_all(work)?
+        let db = cp.core.join_path(prof, "crimsonpath.db")
+
+        let s = open_app_state_with_root(db, root, 1000000i64, true, .Some(work.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+        assert device_import_can_offer(s)
+
+        // Open and close custom folder empty-space context menu
+        update(mut s, .Import(.OpenFolderContextMenu { pane: 0u64, x: 200.0, y: 180.0 }), mut cmds)
+        assert s.import_state.folder_menu_open
+        update(mut s, .Import(.CloseFolderContextMenu), mut cmds)
+        assert !s.import_state.folder_menu_open
+
+        // Simulate imported Photo.jpg on disk and record it
+        let photo = cp.core.join_path(work, "Photo.jpg")
+        std.sys.Fs.write(photo, [0xFFu8, 0xD8u8, 0xFFu8, 0xD9u8])?
+        device_import_record_files(mut s, [photo.clone()])
+
+        // Selected in active pane and undoable via existing undo stack
+        assert s.panes[0u64].selected_paths.contains(photo)
+        assert s.undo_stack.len() == 1u64
+        assert top_undo_action_name(s) == "Import"
+
+        // Undo moves imported file to local trash safely
+        update(mut s, .UndoLastOp, mut cmds)
+        assert (try std.sys.Fs.stat(photo)).is_err()
+        assert s.undo_stack.is_empty()
+
+        // Non-writable virtual locations do not offer import
+        update(mut s, .OpenLocation(finder_recents_uri()), mut cmds)
+        assert !device_import_can_offer(s)
+        update(mut s, .OpenLocation(finder_trash_uri()), mut cmds)
+        assert !device_import_can_offer(s)
+    }
+}

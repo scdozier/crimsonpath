@@ -1,0 +1,306 @@
+namespace cp.fs
+
+priv const LARGE_FILE_BYTES: u64 = 100u64 * 1000u64 * 1000u64
+priv const CLEAN_STAT_LIMIT: u64 = 5_000u64
+
+priv fn collect_loose_files_in(dir: str, mut out: Vec<cp.core.FsEntry>) needs { std.sys.Fs } {
+    if dir.is_empty() || !path_exists(dir) {
+        return
+    }
+    let items = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    let empty_git: Map<str, str> = Map.new()
+    for i in 0u64..items.len() {
+        let de = items[i]
+        if de.hidden || de.name.starts_with(".") || de.kind == .Dir {
+            continue
+        }
+        if cp.core.is_in_progress_download(de.name) {
+            continue
+        }
+        let e = build_fs_entry(dir, de, empty_git, false)
+        if !e.is_dir {
+            out.push(move e)
+        }
+    }
+}
+
+priv fn push_cache_candidate(
+    mut candidates: Vec<cp.core.CleanCandidate>,
+    mut next_id: u64,
+    title: str,
+    reason: str,
+    paths_to_check: Vec<str>,
+) needs { std.sys.Fs } {
+    let found_paths: Vec<str> = []
+    let total_bytes = 0u64
+    for i in 0u64..paths_to_check.len() {
+        let p = paths_to_check[i]
+        if path_exists(p) {
+            let (_, bytes) = dir_stats_bounded(p, CLEAN_STAT_LIMIT)
+            if bytes > 0u64 {
+                found_paths.push(p.clone())
+                total_bytes += bytes
+            }
+        }
+    }
+    if !found_paths.is_empty() {
+        candidates.push(cp.core.CleanCandidate {
+            id: next_id,
+            title: title.clone(),
+            reason: reason.clone(),
+            category: .DeveloperCaches,
+            safety: .SafeToClear,
+            total_bytes,
+            paths: found_paths,
+            selected: true,
+            expanded: false,
+        })
+        next_id += 1u64
+    }
+}
+
+pub fn scan_smart_clean(
+    home: str,
+    downloads_dir: str,
+    now_ns: i64,
+) -> (cp.core.DiskBreakdown, Vec<cp.core.CleanCandidate>) needs { std.sys.Fs } {
+    let candidates: Vec<cp.core.CleanCandidate> = []
+    let next_id = 1u64
+
+    // 1. Developer caches (safe to clear)
+    push_cache_candidate(
+        mut candidates,
+        mut next_id,
+        "Homebrew cache",
+        "Downloaded formula and cask archives; safe to rebuild",
+        [cp.core.join_path(home, "Library/Caches/Homebrew")],
+    )
+    push_cache_candidate(
+        mut candidates,
+        mut next_id,
+        "npm cache",
+        "Cached npm tarballs; re-downloaded on demand",
+        [
+            cp.core.join_path(home, ".npm"),
+            cp.core.join_path(home, ".cache/npm"),
+        ],
+    )
+    push_cache_candidate(
+        mut candidates,
+        mut next_id,
+        "Cargo registry cache",
+        "Cached Rust crates in ~/.cargo/registry",
+        [
+            cp.core.join_path(home, ".cargo/registry/cache"),
+            cp.core.join_path(home, ".cargo/registry/src"),
+        ],
+    )
+    push_cache_candidate(
+        mut candidates,
+        mut next_id,
+        "pip cache",
+        "Cached Python wheels and source distributions",
+        [
+            cp.core.join_path(home, "Library/Caches/pip"),
+            cp.core.join_path(home, ".cache/pip"),
+        ],
+    )
+    push_cache_candidate(
+        mut candidates,
+        mut next_id,
+        "uv cache",
+        "Cached Python packages managed by uv",
+        [
+            cp.core.join_path(home, ".cache/uv"),
+            cp.core.join_path(home, "Library/Caches/uv"),
+        ],
+    )
+    push_cache_candidate(
+        mut candidates,
+        mut next_id,
+        "Xcode DerivedData",
+        "Intermediate Xcode build artifacts; rebuilt automatically",
+        [cp.core.join_path(home, "Library/Developer/Xcode/DerivedData")],
+    )
+    append_extra_dev_cache_candidates(home, mut candidates, mut next_id)
+
+    // 2. Collect loose files in Downloads and Desktop
+    let desktop_dir = cp.core.join_path(home, "Desktop")
+    let loose: Vec<cp.core.FsEntry> = []
+    collect_loose_files_in(downloads_dir, mut loose)
+    if strip_trailing_slashes(desktop_dir) != strip_trailing_slashes(downloads_dir) {
+        collect_loose_files_in(desktop_dir, mut loose)
+    }
+
+    // 3. Downloads/Desktop duplicates (only claim Keep: for verified counterparts; unpaired copies listed honestly)
+    let (dup_paths, kept_paths, orphan_paths, dup_bytes, orphan_bytes) = detect_duplicate_entries(loose)
+    if !dup_paths.is_empty() {
+        let cnt = dup_paths.len()
+        candidates.push(cp.core.CleanCandidate {
+            id: next_id,
+            title: if cnt == 1u64 { "1 likely duplicate file" } else { "${cnt} likely duplicate files" },
+            reason: "Verified duplicate copy matching an existing original in Downloads & Desktop",
+            category: .Duplicates,
+            safety: .YourCall,
+            total_bytes: dup_bytes,
+            paths: dup_paths,
+            kept_paths,
+            selected: false,
+            expanded: false,
+        })
+        next_id += 1u64
+    }
+    if !orphan_paths.is_empty() {
+        let cnt = orphan_paths.len()
+        candidates.push(cp.core.CleanCandidate {
+            id: next_id,
+            title: if cnt == 1u64 { "1 copy-named file (no matching original)" } else { "${cnt} copy-named files (no matching original)" },
+            reason: "Filename has a copy suffix, but no original file was found in this folder — review before trashing",
+            category: .Duplicates,
+            safety: .YourCall,
+            total_bytes: orphan_bytes,
+            paths: orphan_paths,
+            kept_paths: [],
+            selected: false,
+            expanded: false,
+        })
+        next_id += 1u64
+    }
+
+    // 4. Redundant installers vs /Applications and ~/Applications
+    let app_norms = collect_installed_app_norms("/Applications")
+    let user_apps = collect_installed_app_norms(cp.core.join_path(home, "Applications"))
+    for i in 0u64..user_apps.len() {
+        app_norms.push(user_apps[i].clone())
+    }
+
+    let inst_paths: Vec<str> = []
+    let inst_bytes = 0u64
+    for i in 0u64..loose.len() {
+        let e = loose[i]
+        if installer_matches_installed_app(e.name, app_norms) {
+            inst_paths.push(e.path.clone())
+            inst_bytes += e.size_bytes
+        }
+    }
+    if !inst_paths.is_empty() {
+        let cnt = inst_paths.len()
+        candidates.push(cp.core.CleanCandidate {
+            id: next_id,
+            title: if cnt == 1u64 { "1 redundant installer" } else { "${cnt} redundant installers" },
+            reason: "Disk images and packages whose app is already installed",
+            category: .Installers,
+            safety: .SafeToClear,
+            total_bytes: inst_bytes,
+            paths: inst_paths,
+            selected: true,
+            expanded: false,
+        })
+        next_id += 1u64
+    }
+
+    // 5. Old (>90d) or large (>=100MB) files in Downloads/Desktop
+    let old_paths: Vec<str> = []
+    let old_bytes = 0u64
+    for i in 0u64..loose.len() {
+        let e = loose[i]
+        let is_old = now_ns > 0i64 && e.modified_ns > 0i64 && (now_ns - e.modified_ns) > NINETY_DAYS_NS
+        let is_large = e.size_bytes >= LARGE_FILE_BYTES
+        if is_old || is_large {
+            old_paths.push(e.path.clone())
+            old_bytes += e.size_bytes
+        }
+    }
+    if !old_paths.is_empty() {
+        let cnt = old_paths.len()
+        candidates.push(cp.core.CleanCandidate {
+            id: next_id,
+            title: if cnt == 1u64 { "1 old or large file" } else { "${cnt} old or large files" },
+            reason: "Untouched over 90 days or larger than 100 MB in Downloads & Desktop",
+            category: .OldFiles,
+            safety: .YourCall,
+            total_bytes: old_bytes,
+            paths: old_paths,
+            selected: false,
+            expanded: false,
+        })
+        next_id += 1u64
+    }
+
+    // 6. Mail Downloads
+    let mail_dirs: Vec<str> = [
+        cp.core.join_path(home, "Library/Containers/com.apple.mail/Data/Library/Mail Downloads"),
+        cp.core.join_path(home, "Library/Mail Downloads"),
+    ]
+    let mail_paths: Vec<str> = []
+    let mail_bytes = 0u64
+    for i in 0u64..mail_dirs.len() {
+        let md = mail_dirs[i]
+        if path_exists(md) {
+            let (_, bytes) = dir_stats_bounded(md, CLEAN_STAT_LIMIT)
+            if bytes > 0u64 {
+                mail_paths.push(md.clone())
+                mail_bytes += bytes
+            }
+        }
+    }
+    if !mail_paths.is_empty() {
+        candidates.push(cp.core.CleanCandidate {
+            id: next_id,
+            title: "Mail Downloads",
+            reason: "Cached copies of opened Mail attachments",
+            category: .MailAttachments,
+            safety: .SafeToClear,
+            total_bytes: mail_bytes,
+            paths: mail_paths,
+            selected: false,
+            expanded: false,
+        })
+        next_id += 1u64
+    }
+
+    candidates.sort_by { a, b =>
+        let by_bytes = cmp_u64(b.total_bytes, a.total_bytes)
+        if by_bytes != .Equal {
+            return by_bytes
+        }
+        cmp_u64(a.id, b.id)
+    }
+
+    let reclaimable_bytes = 0u64
+    for i in 0u64..candidates.len() {
+        reclaimable_bytes += candidates[i].total_bytes
+    }
+
+    let (user_files_bytes, _) = measure_dirs_checked_nofollow(
+        [
+            downloads_dir.clone(),
+            desktop_dir.clone(),
+            cp.core.join_path(home, "Documents"),
+        ],
+        2_000u64,
+    )
+    let (user_apps_bytes, _) = measure_dirs_checked_nofollow(
+        [cp.core.join_path(home, "Applications")],
+        2_000u64,
+    )
+    let used_bytes = user_files_bytes + user_apps_bytes + reclaimable_bytes
+
+    let breakdown = cp.core.DiskBreakdown {
+        volume_name: "Macintosh HD",
+        total_bytes: used_bytes,
+        free_bytes: 0u64,
+        used_bytes,
+        user_files_bytes,
+        apps_bytes: user_apps_bytes,
+        system_bytes: 0u64,
+        snapshots_bytes: 0u64,
+        reclaimable_bytes,
+    }
+
+    (breakdown, candidates)
+}

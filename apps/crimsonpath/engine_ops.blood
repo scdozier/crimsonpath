@@ -1,0 +1,3242 @@
+namespace crimsonpath
+
+priv const THUMB_MAX_DIM: u32 = 256u32
+priv const PEEK_MAX_DIM: u32 = 960u32
+priv const PEEK_TEXT_LIMIT: u64 = 48u64 * 1024u64
+priv const ARCHIVE_LIST_LIMIT: u64 = 120u64
+
+// ---------- Store Helpers ----------
+
+priv fn persist_settings(s: AppState) needs { std.sys.Fs } {
+    if s.db_path.trim().is_empty() {
+        return
+    }
+    try {
+        let st = cp.store.CrimsonStore.open(s.db_path)?
+        defer { st.close() }
+        st.save_settings(s.settings.clone())?
+    } catch {
+        cp.store.StoreError { .. } => ()
+    }
+}
+
+priv fn store_upsert_workspace(db_path: str, move ws: cp.core.WorkspaceDef) -> cp.core.WorkspaceDef needs { std.sys.Fs } {
+    if db_path.trim().is_empty() {
+        return move ws
+    }
+    let fb = ws.clone()
+    try {
+        let st = cp.store.CrimsonStore.open(db_path)?
+        defer { st.close() }
+        st.upsert_workspace(move ws)?
+    } catch {
+        cp.store.StoreError { .. } => move fb
+    }
+}
+
+priv fn store_delete_workspace(db_path: str, id: u64) needs { std.sys.Fs } {
+    if db_path.trim().is_empty() { return }
+    try {
+        let st = cp.store.CrimsonStore.open(db_path)?
+        defer { st.close() }
+        st.delete_workspace(id)?
+    } catch {
+        cp.store.StoreError { .. } => ()
+    }
+}
+
+priv fn store_upsert_bookmark(db_path: str, move b: cp.core.BookmarkEntry) -> cp.core.BookmarkEntry needs { std.sys.Fs } {
+    if db_path.trim().is_empty() {
+        return move b
+    }
+    let fb = b.clone()
+    try {
+        let st = cp.store.CrimsonStore.open(db_path)?
+        defer { st.close() }
+        st.upsert_bookmark(move b)?
+    } catch {
+        cp.store.StoreError { .. } => move fb
+    }
+}
+
+priv fn store_delete_bookmark(db_path: str, id: u64) needs { std.sys.Fs } {
+    if db_path.trim().is_empty() { return }
+    try {
+        let st = cp.store.CrimsonStore.open(db_path)?
+        defer { st.close() }
+        st.delete_bookmark(id)?
+    } catch {
+        cp.store.StoreError { .. } => ()
+    }
+}
+
+priv fn store_upsert_layout(db_path: str, move lay: cp.core.SavedLayout) -> cp.core.SavedLayout needs { std.sys.Fs } {
+    if db_path.trim().is_empty() {
+        return move lay
+    }
+    let fb = lay.clone()
+    try {
+        let st = cp.store.CrimsonStore.open(db_path)?
+        defer { st.close() }
+        st.upsert_layout(move lay)?
+    } catch {
+        cp.store.StoreError { .. } => move fb
+    }
+}
+
+priv fn store_delete_layout(db_path: str, id: u64) needs { std.sys.Fs } {
+    if db_path.trim().is_empty() { return }
+    try {
+        let st = cp.store.CrimsonStore.open(db_path)?
+        defer { st.close() }
+        st.delete_layout(id)?
+    } catch {
+        cp.store.StoreError { .. } => ()
+    }
+}
+
+priv fn local_trash_dir(s: AppState) -> str {
+    let base = if !s.db_path.trim().is_empty() {
+        cp.core.path_parent(s.db_path)
+    } else if !s.home_dir.trim().is_empty() {
+        cp.core.join_path(s.home_dir, ".crimsonpath")
+    } else {
+        "/tmp/crimsonpath"
+    }
+    cp.core.join_path(base, "Trash")
+}
+
+priv fn store_get_tags(db_path: str, path: str) -> Vec<str> needs { std.sys.Fs } {
+    if db_path.trim().is_empty() {
+        return []
+    }
+    try {
+        let st = cp.store.CrimsonStore.open(db_path)?
+        defer { st.close() }
+        st.get_tags(path)?
+    } catch {
+        cp.store.StoreError { .. } => []
+    }
+}
+
+priv fn store_all_tags(db_path: str) -> Map<str, Vec<str>> needs { std.sys.Fs } {
+    if db_path.trim().is_empty() {
+        return Map.new()
+    }
+    try {
+        let st = cp.store.CrimsonStore.open(db_path)?
+        defer { st.close() }
+        st.all_tags()?
+    } catch {
+        cp.store.StoreError { .. } => Map.new()
+    }
+}
+
+priv fn store_set_tags(db_path: str, path: str, tags: Vec<str>) needs { std.sys.Fs } {
+    if db_path.trim().is_empty() {
+        return
+    }
+    try {
+        let st = cp.store.CrimsonStore.open(db_path)?
+        defer { st.close() }
+        st.set_tags(path, tags)?
+    } catch {
+        cp.store.StoreError { .. } => ()
+    }
+}
+
+priv fn finder_search_roots(s: AppState) -> Vec<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    let candidates: Vec<str> = [
+        cp.core.join_path(s.home_dir, "Desktop"),
+        cp.core.join_path(s.home_dir, "Documents"),
+        s.settings.downloads_dir.clone(),
+        icloud_drive_path(s.home_dir),
+    ]
+    for c in candidates {
+        if !c.trim().is_empty() && dir_exists(c) && !roots.contains(c) {
+            roots.push(c.clone())
+        }
+    }
+    roots
+}
+
+// ---------- Startup & Initial State ----------
+
+pub fn open_app_state(
+    db_path: str,
+    home: str,
+    now_ns: i64,
+    qa_audit_mode: bool,
+) -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    open_app_state_with_root(db_path, home, now_ns, qa_audit_mode, .None)
+}
+
+pub fn open_app_state_with_root(
+    db_path: str,
+    home: str,
+    now_ns: i64,
+    qa_audit_mode: bool,
+    root_override: Option<str>,
+) -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cfg = cp.core.AppSettings {}
+    let workspaces: Vec<cp.core.WorkspaceDef> = []
+    let bookmarks: Vec<cp.core.BookmarkEntry> = []
+    let layouts: Vec<cp.core.SavedLayout> = []
+
+    if !db_path.trim().is_empty() {
+        try {
+            let store = cp.store.CrimsonStore.open(db_path)?
+            defer { store.close() }
+            store.seed_defaults_if_empty(home, now_ns)?
+            cfg = store.load_settings()?
+            workspaces = store.list_workspaces()?
+            bookmarks = store.list_bookmarks()?
+            layouts = store.list_layouts()?
+        } catch {
+            cp.store.StoreError { .. } => ()
+        }
+    }
+
+    if cfg.downloads_dir.trim().is_empty() {
+        cfg.downloads_dir = cp.core.join_path(home, "Downloads")
+    }
+    tags_ensure_seeded(mut cfg)
+    if cfg.favorites.is_empty() {
+        cfg.favorites = [
+            cp.core.join_path(home, "Desktop"),
+            cp.core.join_path(home, "Documents"),
+            cfg.downloads_dir.clone(),
+        ]
+    }
+    if dir_exists("/Applications") && !cfg.favorites.contains("/Applications") {
+        let _ = try cfg.favorites.insert(0u64, "/Applications")
+    }
+
+    let override_dir: Option<str> = match root_override {
+        .Some(r) => {
+            let trimmed = r.trim()
+            if !trimmed.is_empty() && (is_virtual_finder_path(trimmed) || dir_exists(trimmed)) {
+                if cp.core.path_basename(trimmed) == "Downloads" {
+                    cfg.downloads_dir = trimmed.clone()
+                }
+                .Some(trimmed)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let start_dir = match override_dir {
+        .Some(d) => d
+        .None => if cfg.start_in_last_folder && !cfg.last_folder.trim().is_empty() && dir_exists(cfg.last_folder) {
+            cfg.last_folder.clone()
+        } else if dir_exists(cfg.downloads_dir) {
+            cfg.downloads_dir.clone()
+        } else if dir_exists(home) {
+            home.clone()
+        } else {
+            "/"
+        }
+    }
+
+    let mac_info = cp.tools.collect_mac_system_info(home)
+    let local_tz = cp.core.LocalTimeZone.load_system()
+    let sb_w = clamp_sidebar_w(cfg.sidebar_width)
+    let dark = match cfg.appearance_mode {
+        .Light => false
+        .Dark => true
+        .System => cfg.dark_theme
+    }
+    let start_view = cfg.default_view
+    let start_sort = cfg.default_sort_key
+
+    let state = AppState {
+        db_path: db_path.clone(),
+        home_dir: home.clone(),
+        now_ns,
+        settings: cfg,
+        theme: Theme.for_dark(dark),
+        sidebar_w: sb_w,
+        active_tab: .Folder,
+        layout_kind: .OnePane,
+        active_pane_idx: 0u64,
+        panes: [PaneState { id: 1u64, path: start_dir, view_mode: start_view, sort_key: start_sort }],
+        saved_layouts: layouts,
+        workspaces,
+        bookmarks,
+        mac_info,
+        qa_audit_mode,
+        local_tz,
+    }
+    recompute_bookmark_collections(mut state)
+    places_init_state(mut state)
+    refresh_all_panes(mut state)
+    ensure_win_mgr_init(mut state)
+    let _ = session_restore_into_state(mut state, root_override)
+    state
+}
+
+priv fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return false
+    }
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return false
+    }
+    try {
+        let _ = std.sys.Fs.stat(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// Uses clamp_sidebar_w from theme.blood
+
+priv fn push_toast(mut s: AppState, move msg: str, can_undo: bool) {
+    s.status_toast = move msg
+    s.toast_can_undo = can_undo
+}
+
+// ---------- Pane Sync & Image Decoding ----------
+
+pub fn sync_pane(mut s: AppState, idx: u64) needs { std.sys.Fs } {
+    if idx >= s.panes.len() {
+        return
+    }
+    list_cols_clear_pane_anims(mut s, idx)
+    let path = s.panes[idx].path.clone()
+    s.panes[idx].empty_notice = ""
+    s.panes[idx].trash_tcc_blocked = false
+    if path == finder_recents_uri() {
+        if s.panes[idx].pre_recents_sort.is_none() {
+            s.panes[idx].pre_recents_sort = .Some((s.panes[idx].sort_key, s.panes[idx].sort_asc))
+            s.panes[idx].sort_key = .DateModified
+            s.panes[idx].sort_asc = false
+        }
+    } else if s.panes[idx].pre_recents_sort is .Some((key, asc)) {
+        s.panes[idx].pre_recents_sort = .None
+        s.panes[idx].sort_key = key
+        s.panes[idx].sort_asc = asc
+    }
+
+    let entries: Vec<cp.core.FsEntry> = []
+    if path == finder_recents_uri() {
+        entries = cp.fs.list_recent_files(
+            finder_search_roots(s),
+            s.settings.show_hidden,
+            s.panes[idx].sort_key,
+            s.panes[idx].sort_asc,
+            "",
+            120u64,
+        )
+        if entries.is_empty() {
+            s.panes[idx].empty_notice = "No recent files across Desktop, Documents, Downloads, or iCloud Drive."
+        }
+    } else if path == finder_shared_uri() {
+        entries = cp.fs.list_shared_entries(
+            s.home_dir,
+            s.settings.show_hidden,
+            s.panes[idx].sort_key,
+            s.panes[idx].sort_asc,
+            "",
+        )
+        if entries.is_empty() {
+            s.panes[idx].empty_notice = "No shared folders or cloud storage mounts found."
+        }
+    } else if path == finder_airdrop_uri() {
+        entries = []
+        s.panes[idx].empty_notice = "AirDrop lets you share files wirelessly with nearby Apple devices."
+    } else if path == finder_network_uri() {
+        entries = []
+        network_sync_mounts_from_places(mut s)
+        s.network.pending_refresh_mounts = true
+    } else if path == finder_icloud_uri() {
+        entries = []
+        s.panes[idx].empty_notice = "iCloud Drive is not signed in or enabled on this profile."
+    } else if places_is_trash_path(s, path) {
+        places_list_trash_entries(mut s, idx)
+        return
+    } else if finder_tag_from_uri(path) is .Some(wanted_tag) {
+        search_sync_tag_pane(mut s, idx, wanted_tag)
+        return
+    } else if path == finder_search_uri() {
+        search_resort_pane_entries(mut s, idx)
+        return
+    } else {
+        let is_merged_app = cp.fs.merged_app_dirs(path).len() > 1u64
+        if !is_merged_app && path != "/Volumes" {
+            if cloud_dir_cache_lookup(mut s, path, s.settings.show_hidden) is .Some(cached) {
+                entries = cp.fs.sort_entries_by(move cached, s.panes[idx].sort_key, s.panes[idx].sort_asc)
+                // Stale-while-revalidate: refresh the cached listing off the main thread.
+                if s.cloud.native_ready && idx == s.active_pane_idx {
+                    cloud_schedule_async_list(mut s, idx, path)
+                }
+            } else if s.cloud.native_ready && idx == s.active_pane_idx {
+                // Async off-main-thread directory enumeration (never blocks UI thread!).
+                // Keep existing entries intact during a same-directory refresh to avoid flicker or empty gaps.
+                s.panes[idx].macos_meta_done = true
+                devtools_refresh_pane_git(mut s, idx)
+                s.panes[idx].dir_counts = Map.new()
+                s.panes[idx].dir_bytes = Map.new()
+                cloud_schedule_async_list(mut s, idx, path)
+                return
+            } else {
+                entries = cp.fs.list_directory(
+                    path,
+                    s.settings.show_hidden,
+                    s.panes[idx].sort_key,
+                    s.panes[idx].sort_asc,
+                    "",
+                )
+                cloud_dir_cache_store(mut s, path, s.settings.show_hidden, entries)
+            }
+        } else {
+            entries = cp.fs.list_directory(
+                path,
+                s.settings.show_hidden,
+                s.panes[idx].sort_key,
+                s.panes[idx].sort_asc,
+                "",
+            )
+            if path == "/Volumes" && !s.settings.show_hidden {
+                let filtered: Vec<cp.core.FsEntry> = []
+                for ent in entries {
+                    if ent.name != "Recovery" && ent.name != "Preboot" && ent.name != "VM" && ent.name != "Update" {
+                        filtered.push(ent.clone())
+                    }
+                }
+                entries = filtered
+            }
+        }
+    }
+
+    // Prune expanded folders that no longer exist on disk while preserving state across refreshes.
+    if !s.panes[idx].expanded_dirs.is_empty() {
+        let valid_open: Vec<str> = []
+        for d in s.panes[idx].expanded_dirs {
+            if dir_exists(d) && !is_package_path_fallback(d) {
+                valid_open.push(d.clone())
+            }
+        }
+        s.panes[idx].expanded_dirs = valid_open
+    }
+
+    // Finder's disclosure arrows: an expanded folder's children follow it, so selection and menus just work.
+    if s.panes[idx].view_mode == .List && !is_virtual_finder_path(path) && !s.panes[idx].expanded_dirs.is_empty() {
+        let visited: Set<str> = Set.new()
+        visited.insert(path.clone())
+        entries = expand_rows(entries, s.panes[idx].expanded_dirs, s.settings.show_hidden, s.panes[idx].sort_key, s.panes[idx].sort_asc, 0u64, mut visited)
+    }
+
+    fill_entry_local_dates(mut entries, s.now_ns, s.local_tz)
+
+    // Preserve still-valid selections (automatically clears hidden selections after collapsing a folder).
+    let next_sel: Vec<str> = []
+    let next_anchor: Option<u64> = .None
+    for old_sel in s.panes[idx].selected_paths {
+        for ei in 0u64..entries.len() {
+            if entries[ei].path == old_sel {
+                next_sel.push(old_sel.clone())
+                next_anchor = .Some(ei)
+                break
+            }
+        }
+    }
+    s.panes[idx].entries = entries
+    s.panes[idx].entries_evicted = false
+    s.panes[idx].selected_paths = next_sel
+    s.panes[idx].last_clicked_idx = next_anchor
+    s.panes[idx].macos_meta_done = true
+    if idx == s.active_pane_idx {
+        if s.panes[idx].selected_paths.is_empty() {
+            cloud_schedule_inspector(mut s, "")
+        } else if !s.panes[idx].selected_paths.contains(s.inspector_path) {
+            sync_inspector_preview(mut s, s.panes[idx].selected_paths[0])
+        }
+    }
+    devtools_refresh_pane_git(mut s, idx)
+
+    // Do NOT recursively enumerate collapsed subdirectories or calculate folder sizes during enumeration.
+    s.panes[idx].dir_counts = Map.new()
+    s.panes[idx].dir_bytes = Map.new()
+
+    if s.cloud.native_ready && idx == s.active_pane_idx && s.cloud.pending_list_start.is_none() {
+        cloud_schedule_async_meta(mut s, idx)
+    }
+}
+
+pub fn refresh_all_panes(mut s: AppState) needs { std.sys.Fs } {
+    for i in 0u64..s.panes.len() {
+        sync_pane(mut s, i)
+    }
+}
+
+pub fn entry_icon_cache_key(ent: cp.core.FsEntry) -> str {
+    if ent.is_app || ent.is_package || ent.is_dir {
+        "icon:${ent.path}"
+    } else if ent.ext.is_empty() {
+        "icon_ext:_none"
+    } else {
+        "icon_ext:${ent.ext}"
+    }
+}
+
+priv fn has_pending_icon(s: AppState, key: str) -> bool {
+    for (k, _) in s.pending_file_icons {
+        if k == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ensure_pane_icons_queued(mut s: AppState, idx: u64) {
+    if idx >= s.panes.len() {
+        return
+    }
+    let total = s.panes[idx].entries.len()
+    if total == 0u64 { return }
+    let vis = browser_pane_visible_indices(s, idx)
+    let queued: u64 = 0u64
+    for ei in vis {
+        if queued >= 24u64 {
+            break
+        }
+        if ei >= total { continue }
+        let ent = s.panes[idx].entries[ei]
+        let key = entry_icon_cache_key(ent)
+        if !s.image_ids.contains_str(key) && !s.image_failed.contains_str(key) && !has_pending_image(s, key) && !has_pending_icon(s, key) {
+            s.pending_file_icons.push((key, ent.path.clone()))
+            queued += 1u64
+        }
+    }
+}
+
+priv fn ensure_pane_thumbnails_queued(mut s: AppState, idx: u64) {
+    if idx >= s.panes.len() {
+        return
+    }
+    let total = s.panes[idx].entries.len()
+    if total == 0u64 { return }
+    let vis = browser_pane_visible_indices(s, idx)
+    let queued: u64 = 0u64
+    for ei in vis {
+        if queued >= 16u64 {
+            break
+        }
+        if ei >= total { continue }
+        let ent = s.panes[idx].entries[ei]
+        if !ent.is_dir && !ent.is_app && !ent.is_package && (ent.category == .Image || ent.category == .Pdf) && ent.size_bytes > 0u64 && ent.size_bytes <= 40u64 * 1024u64 * 1024u64 {
+            let key = "thumb:${ent.path}"
+            if !s.image_ids.contains_str(key) && !s.image_failed.contains_str(key) && !has_pending_image(s, key) {
+                s.pending_pdf_thumbs.push((key, ent.path.clone()))
+                queued += 1u64
+            }
+        }
+    }
+}
+
+// Frees thumbnails and per-path icons via the producer-agnostic bounded LRU cache.
+priv fn release_stale_thumbnails(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    let _ = mem_trim_image_cache(mut s, mut sh, false)
+}
+
+priv fn has_pending_image(s: AppState, key: str) -> bool {
+    for p in s.pending_image_uploads {
+        if p.key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn downsample_rgba_if_needed(
+    move rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    max_dim: u32,
+) -> (Vec<u8>, u32, u32) {
+    if max_dim == 0u32 || (w <= max_dim && h <= max_dim) || w == 0u32 || h == 0u32 {
+        return (move rgba, w, h)
+    }
+    let scale = if w >= h {
+        (w + max_dim - 1u32) / max_dim
+    } else {
+        (h + max_dim - 1u32) / max_dim
+    }
+    let step = if scale < 2u32 { 2u32 } else { scale }
+    let nw = std.num.max(1u32, w / step)
+    let nh = std.num.max(1u32, h / step)
+    let out = Vec.with_capacity<u8>(nw.to_u64() * nh.to_u64() * 4u64)
+    let src = rgba.view_of()
+    for y in 0u32..nh {
+        let sy = std.num.min(h - 1u32, y * step)
+        for x in 0u32..nw {
+            let sx = std.num.min(w - 1u32, x * step)
+            let off = (sy.to_u64() * w.to_u64() + sx.to_u64()) * 4u64
+            if off + 4u64 <= src.len() {
+                out.push(src[off])
+                out.push(src[off + 1u64])
+                out.push(src[off + 2u64])
+                out.push(src[off + 3u64])
+            }
+        }
+    }
+    (move out, nw, nh)
+}
+
+pub fn queue_image_file_decode(
+    mut s: AppState,
+    cache_key: str,
+    path: str,
+    max_dim: u32,
+) needs { std.sys.Fs } {
+    if s.image_ids.contains_str(cache_key) || s.image_failed.contains_str(cache_key) || has_pending_image(s, cache_key) {
+        return
+    }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            s.image_failed.insert(cache_key.clone(), true)
+            return
+        }
+    }
+    let ext = cp.core.file_extension(path)
+    if ext == "svg" || (bytes.len() >= 4u64 && bytes[0u64] == '<') {
+        let target = if max_dim > 0u32 { max_dim.to_u64() } else { 0u64 }
+        match try svg.render(bytes.view_of(), target, 0u64) {
+            .Ok(surf) => {
+                if surf.width > 0u64 && surf.height > 0u64 {
+                    let (px, w, h) = downsample_rgba_if_needed(move surf.pixels, surf.width.to_u32(), surf.height.to_u32(), max_dim)
+                    s.image_dims.insert(cache_key.clone(), (w, h))
+                    s.pending_image_uploads.push(PendingImageUpload {
+                        key: cache_key.clone(),
+                        rgba: move px,
+                        width: w,
+                        height: h,
+                    })
+                    return
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    match try image.decode(bytes.view_of(), image.Caps.default()) {
+        .Ok(img) => {
+            if img.w > 0u32 && img.h > 0u32 {
+                let (px, w, h) = downsample_rgba_if_needed(move img.pixels, img.w, img.h, max_dim)
+                s.image_dims.insert(cache_key.clone(), (w, h))
+                s.pending_image_uploads.push(PendingImageUpload {
+                    key: cache_key.clone(),
+                    rgba: move px,
+                    width: w,
+                    height: h,
+                })
+                return
+            }
+        }
+        .Err(_) => ()
+    }
+    s.image_failed.insert(cache_key.clone(), true)
+}
+
+priv fn theme_tint_svg(svg_src: str, dark: bool) -> str {
+    if dark {
+        svg_src
+    } else {
+        svg_src
+            .replace("#ECECF4", "#181822")
+            .replace("#232330", "#FFFFFF")
+            .replace("#848496", "#6E6E80")
+            .replace("#252532", "#F3F2FC")
+            .replace("#1B1B24", "#FFFFFF")
+            .replace("#9B9BB0", "#5C5C72")
+            .replace("#4B4B60", "#B9B9CA")
+    }
+}
+
+pub fn md_svg_cache_key(dark: bool, rev: u64, block_idx: u64) -> str {
+    let mode = if dark { "d" } else { "l" }
+    "md_svg:${mode}:${rev}:${block_idx}"
+}
+
+pub fn queue_markdown_svgs(mut s: AppState) {
+    if s.md_open_path.is_none() && s.md_text.is_empty() {
+        return
+    }
+    let doc = parse_markdown_doc(s.md_text)
+    let dark = s.theme.dark
+    let rev = s.md_doc_rev
+    for bi in 0u64..doc.blocks.len() {
+        let svg_opt: Option<str> = match doc.blocks[bi] {
+            .Diagram { svg, .. } => .Some(svg.clone())
+            .MathBlock { svg, .. } => .Some(svg.clone())
+            _ => .None
+        }
+        if svg_opt is .Some(raw_svg) {
+            let key = md_svg_cache_key(dark, rev, bi)
+            if !s.image_ids.contains_str(key) && !s.image_failed.contains_str(key) && !has_pending_image(s, key) {
+                let themed = theme_tint_svg(raw_svg, dark)
+                let svg_bytes = std.bytes.of_str(themed)
+                match try svg.render(svg_bytes.view_of(), 0u64, 0u64) {
+                    .Ok(surf) => {
+                        if surf.width > 0u64 && surf.height > 0u64 {
+                            let (px, w, h) = downsample_rgba_if_needed(move surf.pixels, surf.width.to_u32(), surf.height.to_u32(), 900u32)
+                            s.image_dims.insert(key.clone(), (w, h))
+                            s.pending_image_uploads.push(PendingImageUpload {
+                                key: key.clone(),
+                                rgba: move px,
+                                width: w,
+                                height: h,
+                            })
+                        } else {
+                            s.image_failed.insert(key.clone(), true)
+                        }
+                    }
+                    .Err(_) => {
+                        s.image_failed.insert(key.clone(), true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn flush_pending_image_uploads(
+    mut s: AppState,
+    mut sh: ui.Window,
+) needs { ui.WindowHost } {
+    if s.pending_image_uploads.is_empty() {
+        return
+    }
+    let pending = std.mem.take(mut s.pending_image_uploads)
+    for item in pending {
+        if item.width > 0u32 && item.height > 0u32 && !item.rgba.is_empty() {
+            let _ = cloud_upload_image_bounded(mut s, mut sh, item.key, item.rgba.view_of(), item.width, item.height)
+        }
+    }
+    release_stale_thumbnails(mut s, mut sh)
+}
+
+// ---------- Navigation & Multi-Pane Helpers ----------
+
+priv fn ensure_panes_for_layout(mut s: AppState, kind: cp.core.LayoutKind) needs { std.sys.Fs } {
+    let want = cp.core.LayoutKind.pane_count(kind)
+    let fallback_paths: Vec<str> = [
+        cp.core.join_path(s.home_dir, "Desktop"),
+        cp.core.join_path(s.home_dir, "Documents"),
+        s.settings.downloads_dir.clone(),
+        s.home_dir.clone(),
+    ]
+    let next_id: u64 = 1u64
+    for p in s.panes {
+        if p.id >= next_id {
+            next_id = p.id + 1u64
+        }
+    }
+    while s.panes.len() < want {
+        let fb_ix = (s.panes.len() - 1u64) % fallback_paths.len()
+        let cand = fallback_paths[fb_ix].clone()
+        let path = if dir_exists(cand) { cand } else { active_pane_path(s) }
+        s.panes.push(PaneState { id: next_id, path, view_mode: s.settings.default_view })
+        next_id += 1u64
+        sync_pane(mut s, s.panes.len() - 1u64)
+    }
+    if s.active_pane_idx >= want {
+        s.active_pane_idx = want - 1u64
+    }
+}
+
+priv fn normalize_dir_path(raw: str) -> str {
+    let target = raw.trim()
+    if target.is_empty() || target == "/" || is_virtual_finder_path(target) {
+        return target
+    }
+    let end = target.len()
+    while end > 1u64 && target.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let s: view str = target[..end]
+    s.to_owned()
+}
+
+fn is_package_path_fallback(path: str) -> bool {
+    let ext = cp.core.file_extension(cp.core.path_basename(path))
+    cp.core.is_known_package_ext(ext)
+}
+
+priv fn is_entry_package_or_app(s: AppState, pane_idx: u64, path: str) -> bool {
+    if pane_idx < s.panes.len() {
+        for ent in s.panes[pane_idx].entries {
+            if ent.path == path {
+                return ent.is_app || ent.is_package
+            }
+        }
+    }
+    for p in s.panes {
+        for ent in p.entries {
+            if ent.path == path {
+                return ent.is_app || ent.is_package
+            }
+        }
+    }
+    is_package_path_fallback(path)
+}
+
+priv fn navigate_pane_to_internal(mut s: AppState, pane_idx: u64, raw_path: str, allow_package: bool) needs { std.sys.Fs } {
+    if pane_idx >= s.panes.len() {
+        return
+    }
+    let target = normalize_dir_path(raw_path)
+    if target.is_empty() {
+        return
+    }
+    let is_virt = is_virtual_finder_path(target)
+    if !is_virt && !allow_package && is_entry_package_or_app(s, pane_idx, target) && file_exists(target) {
+        if s.qa_audit_mode {
+            open_peek_file(mut s, target)
+        } else {
+            s.pending_open_external = .Some(target)
+        }
+        return
+    }
+    if !is_virt && !dir_exists(target) {
+        if target == icloud_drive_path(s.home_dir) {
+            target = finder_icloud_uri()
+            is_virt = true
+        } else if places_is_trash_path(s, target) {
+            target = finder_trash_uri()
+            is_virt = true
+        } else if file_exists(target) {
+            let (cat, _) = cp.core.classify_file(cp.core.path_basename(target), false)
+            if cat == .Markdown {
+                open_markdown_file(mut s, target)
+            } else {
+                open_peek_file(mut s, target)
+            }
+            return
+        } else {
+            push_toast(mut s, "Folder not found: ${target}", false)
+            return
+        }
+    }
+    if s.panes[pane_idx].path != target {
+        let prev = s.panes[pane_idx].path.clone()
+        if prev == finder_search_uri() {
+            let orig = s.search.origin_path.clone()
+            search_on_navigated_away(mut s)
+            if !orig.is_empty() && orig != target && orig != finder_search_uri() {
+                s.panes[pane_idx].history_back.push(orig)
+            }
+        } else {
+            if finder_tag_from_uri(prev).is_some() {
+                search_cancel_tag_query(mut s)
+            }
+            if !prev.is_empty() {
+                s.panes[pane_idx].history_back.push(prev)
+            }
+        }
+        s.panes[pane_idx].history_fwd.clear()
+        s.panes[pane_idx].path = target.clone()
+        s.panes[pane_idx].entries.clear()
+        s.panes[pane_idx].expanded_dirs.clear()
+        s.panes[pane_idx].selected_paths.clear()
+        s.panes[pane_idx].last_clicked_idx = .None
+        s.panes[pane_idx].filter_text = ""
+        s.panes[pane_idx].scroll_y = 0.0
+        mem_on_navigation_or_close(mut s)
+    }
+    s.panes[pane_idx].path_bar_editing = false
+    s.panes[pane_idx].renaming_path = .None
+    s.active_tab = .Folder
+    sync_pane(mut s, pane_idx)
+    if pane_idx == s.active_pane_idx && !is_virt {
+        s.settings.last_folder = target
+        persist_settings(s)
+    }
+}
+
+priv fn navigate_pane_to(mut s: AppState, pane_idx: u64, raw_path: str) needs { std.sys.Fs } {
+    navigate_pane_to_internal(mut s, pane_idx, raw_path, false)
+}
+
+priv fn other_pane_idx(s: AppState) -> Option<u64> {
+    let count = cp.core.LayoutKind.pane_count(s.layout_kind)
+    if count <= 1u64 || s.panes.len() <= 1u64 {
+        return .None
+    }
+    let next = (s.active_pane_idx + 1u64) % count
+    if next < s.panes.len() && next != s.active_pane_idx {
+        .Some(next)
+    } else {
+        .None
+    }
+}
+
+// An expanded folder and its own child can both be selected; act on the folder only.
+priv fn active_pane_selected(s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.active_pane_idx < s.panes.len() {
+        for p in s.panes[s.active_pane_idx].selected_paths {
+            let inside = false
+            for other in s.panes[s.active_pane_idx].selected_paths {
+                if p.starts_with("${other}/") { inside = true }
+            }
+            if !inside { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+priv fn toggled(list: Vec<str>, item: str) -> Vec<str> {
+    let next: Vec<str> = []
+    for x in list {
+        if x != item { next.push(x.clone()) }
+    }
+    if !list.contains(item) { next.push(item.clone()) }
+    next
+}
+
+priv fn toggle_expanded_dir(list: Vec<str>, path: str) -> Vec<str> {
+    let clean = normalize_dir_path(path)
+    if list.contains(clean) {
+        let prefix = if clean == "/" { "/" } else { "${clean}/" }
+        let next: Vec<str> = []
+        for x in list {
+            if x != clean && !x.starts_with(prefix) {
+                next.push(x.clone())
+            }
+        }
+        next
+    } else {
+        let next: Vec<str> = []
+        for x in list {
+            next.push(x.clone())
+        }
+        next.push(clean)
+        next
+    }
+}
+
+priv fn expand_rows(
+    entries: Vec<cp.core.FsEntry>,
+    open: Vec<str>,
+    hidden: bool,
+    key: cp.core.SortKey,
+    asc: bool,
+    depth: u64,
+    mut visited: Set<str>,
+) -> Vec<cp.core.FsEntry> needs { std.sys.Fs } {
+    let out: Vec<cp.core.FsEntry> = []
+    for ent in entries {
+        let row = ent.clone()
+        row.depth = depth
+        out.push(move row)
+        if depth < 16u64 && cp.core.FsEntry.is_expandable_dir(ent) && open.contains(ent.path) && !visited.contains(ent.path) {
+            visited.insert(ent.path.clone())
+            let kids = cp.fs.list_directory(ent.path, hidden, key, asc, "")
+            for kid in expand_rows(kids, open, hidden, key, asc, depth + 1u64, mut visited) {
+                out.push(kid.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn push_undo(mut s: AppState, move rec: cp.core.UndoRecord) {
+    undo_record_push(mut s, move rec)
+}
+
+priv fn close_transient_menus(mut s: AppState) {
+    s.layout_popover_open = false
+    s.layout_submenu = 0u8
+    s.ctx_menu_open = false
+    s.ctx_switch_layer = 0u8
+    s.ctx_switch_sidebar_path = .None
+    s.tag_ui.ctx_hover_tag = .None
+    s.import_state.folder_menu_open = false
+    devtools_close_transient(mut s)
+}
+
+priv fn open_file_context_menu(mut s: AppState, path: str, x: f32, y: f32) needs { std.sys.Fs } {
+    s.layout_popover_open = false
+    s.layout_submenu = 0u8
+    s.import_state.folder_menu_open = false
+    s.ctx_switch_layer = 0u8
+    s.ctx_switch_sidebar_path = .None
+    s.ctx_menu_open = true
+    s.ctx_menu_x = x
+    s.ctx_menu_y = y
+    s.ctx_menu_path = .Some(path.clone())
+    s.ctx_menu_sidebar = false
+    s.tag_ui.ctx_hover_tag = .None
+    if s.active_pane_idx < s.panes.len() && !s.panes[s.active_pane_idx].selected_paths.contains(path) {
+        s.panes[s.active_pane_idx].selected_paths = [path.clone()]
+    }
+    let targets: Vec<str> = if active_pane_selected(s).len() >= 2u64 && active_pane_selected(s).contains(path) {
+        active_pane_selected(s)
+    } else {
+        [path.clone()]
+    }
+    tags_queue_hydrate(mut s, targets)
+}
+
+// ---------- Markdown Viewer / Editor Ops ----------
+
+pub fn open_markdown_file(mut s: AppState, path: str) needs { std.sys.Fs } {
+    editor_open_file_guarded(mut s, path)
+}
+
+/// Web links open in the browser and Markdown files open here. Anything else is only
+/// revealed in Finder, so a link in a document can never launch a program.
+priv fn md_open_link(mut s: AppState, target: str) needs { std.sys.Fs } {
+    if target.starts_with("http://") || target.starts_with("https://") {
+        s.pending_open_external = .Some(target.clone())
+        return
+    }
+    let .Some(doc) = s.md_open_path else { return }
+    let path = md_resolve_target(doc, target)
+    if path.contains("://") || path.starts_with("mailto:") || path.starts_with("data:") { return }
+    if !(try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }) {
+        push_toast(mut s, "Linked file not found", false)
+        return
+    }
+    let ext = cp.core.file_extension(path)
+    if ext == "md" || ext == "markdown" || ext == "mdx" {
+        open_markdown_file(mut s, path)
+        return
+    }
+    s.pending_reveal_path = .Some(path)
+}
+
+priv fn push_md_history(mut s: AppState) {
+    let _ = s
+}
+
+priv fn set_md_text_edited(mut s: AppState, move next_text: str) needs { std.sys.Fs } {
+    editor_set_text_edited(mut s, move next_text)
+}
+
+priv fn save_markdown_doc(mut s: AppState) needs { std.sys.Fs } {
+    let _ = editor_save_guarded(mut s)
+}
+
+// ---------- Peek Modal Ops ----------
+
+priv fn read_pdf_peek_info(bytes: [u8]) -> (u64, str) {
+    try {
+        let doc = pdf.parse_doc(bytes)?
+        let pages = pdf.collect_pages(bytes, mut doc)?
+        let count = pages.len()
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        pdf.extract_all_text_with_limits(bytes, mut doc, pages.view_of(), mut out, 2u64 * 1024u64 * 1024u64, 16u64 * 1024u64)?
+        let txt = out.to_str() ?? ""
+        (count, cp.core.clip_str(txt.trim(), 8000u64))
+    } catch {
+        _ => (0u64, "")
+    }
+}
+
+priv fn format_zip_entries(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        let arch = zip.Archive.from_bytes(bytes)?
+        let ents = arch.entries()
+        let lim = std.num.min(ents.len(), ARCHIVE_LIST_LIMIT)
+        for i in 0u64..lim {
+            out.push("${ents[i].path}  (${cp.core.format_bytes(ents[i].uncompressed_size)})")
+        }
+        if ents.len() > ARCHIVE_LIST_LIMIT {
+            out.push("… and ${ents.len() - ARCHIVE_LIST_LIMIT} more entries")
+        }
+    } catch {
+        _ => ()
+    }
+    out
+}
+
+priv fn format_tar_entries(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let r = tar.Reader.new()
+    r.push(bytes)
+    r.finish()
+    let count: u64 = 0u64
+    while true {
+        let step_res = try r.next()
+        match step_res {
+            .Ok(.Entry { header }) => {
+                if count < ARCHIVE_LIST_LIMIT {
+                    out.push("${header.path}  (${cp.core.format_bytes(header.size)})")
+                }
+                count += 1u64
+            }
+            .Ok(.Data { .. }) | .Ok(.EntryEnd) => ()
+            .Ok(.End) | .Ok(.NeedMore) | .Err(_) => break
+        }
+    }
+    if count > ARCHIVE_LIST_LIMIT {
+        out.push("… and ${count - ARCHIVE_LIST_LIMIT} more entries")
+    }
+    out
+}
+
+pub fn open_peek_file(mut s: AppState, path: str) needs { std.sys.Fs } {
+    preview_open_peek(mut s, path)
+}
+
+priv fn sync_inspector_preview(mut s: AppState, path: str) needs { std.sys.Fs } {
+    places_sync_inspector_where_from(mut s, path)
+    if path == s.inspector_path && (!s.inspector_text.is_empty() || !s.cloud.inspector_preview_key.is_empty() || s.cloud.inspector_loading || s.cloud.inspector_cloud_only) {
+        return
+    }
+    if s.cloud.native_ready {
+        cloud_schedule_inspector(mut s, path)
+        return
+    }
+    s.inspector_path = path.clone()
+    s.inspector_text = ""
+    s.inspector_pdf_pages = 0u64
+    if path.is_empty() || dir_exists(path) || cloud_is_item_cloud_only(s, path) {
+        s.cloud.inspector_cloud_only = !path.is_empty() && cloud_is_item_cloud_only(s, path)
+        return
+    }
+    s.cloud.inspector_cloud_only = false
+    let (cat, _) = cp.core.classify_file(cp.core.path_basename(path), false)
+    if cat == .Pdf {
+        if (try std.sys.Fs.read(path)) is .Ok(raw) {
+            let (pages, txt) = read_pdf_peek_info(raw.view_of())
+            s.inspector_pdf_pages = pages
+            s.inspector_text = cp.core.clip_str(txt, 500u64)
+        }
+    } else if cat == .Markdown || cat == .Code || cat == .Document || cat == .Spreadsheet {
+        let rt: Option<str> = try std.sys.Fs.read_text(path)
+        if rt is .Some(txt) {
+            s.inspector_text = cp.core.clip_str(txt, 500u64)
+        }
+    }
+}
+
+priv fn step_peek(mut s: AppState, delta: i8) needs { std.sys.Fs } {
+    let .Some(pane) = s.panes.get_view(s.active_pane_idx) else { return }
+    if pane.entries.is_empty() {
+        return
+    }
+    let cur_ix: u64 = 0u64
+    let found = false
+    for i in 0u64..pane.entries.len() {
+        if pane.entries[i].path == s.peek_path {
+            cur_ix = i
+            found = true
+            break
+        }
+    }
+    let next_ix = if !found {
+        0u64
+    } else if delta < 0i8 {
+        if cur_ix == 0u64 { pane.entries.len() - 1u64 } else { cur_ix - 1u64 }
+    } else {
+        (cur_ix + 1u64) % pane.entries.len()
+    }
+    let next_path = pane.entries[next_ix].path.clone()
+    s.panes[s.active_pane_idx].selected_paths = [next_path.clone()]
+    browser_ensure_path_visible(mut s, s.active_pane_idx, next_path)
+    open_peek_file(mut s, next_path)
+}
+
+// ---------- Search / Smart Clean / Packages / AI Agents Triggers ----------
+
+priv fn run_global_search(mut s: AppState) needs { std.sys.Fs } {
+    let q = s.search_query.trim()
+    if q.is_empty() {
+        s.search_hits = []
+        s.search_cursor = 0u64
+        return
+    }
+    let roots: Vec<str> = []
+    for p in s.panes {
+        if !p.path.is_empty() && !roots.contains(p.path) {
+            roots.push(p.path.clone())
+        }
+    }
+    for fav in s.settings.favorites {
+        if !fav.is_empty() && fav != "/Applications" && !roots.contains(fav) && dir_exists(fav) {
+            roots.push(fav.clone())
+        }
+    }
+    let icloud = icloud_drive_path(s.home_dir)
+    if dir_exists(icloud) && !roots.contains(icloud) {
+        roots.push(icloud)
+    }
+    for ws in s.workspaces {
+        for it in ws.items {
+            if it.is_dir && !it.path.is_empty() && !roots.contains(it.path) && dir_exists(it.path) {
+                roots.push(it.path.clone())
+            }
+        }
+    }
+    s.search_hits = cp.fs.global_search(roots, q, s.workspaces, [], 80u64)
+    s.search_cursor = 0u64
+}
+
+pub fn ensure_clean_scanned(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
+    cleanup_ensure_scanned(mut s)
+}
+
+pub fn ensure_packages_scanned(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.pages.pkg_worker_active {
+        pages_schedule_packages_scan(mut s)
+        return
+    }
+    let (tools, pkgs) = cp.tools.scan_installed_packages(s.home_dir)
+    pkgs.sort_by(|a: cp.core.InstalledPkg, b: cp.core.InstalledPkg| -> std.Ordering {
+        if a.size_bytes > b.size_bytes { .Less } else if a.size_bytes < b.size_bytes { .Greater } else { .Equal }
+    })
+    s.pkg_tools = tools
+    s.pkg_list = pkgs
+    s.pkg_scanned = true
+    s.pkg_selected_idx = if s.pkg_list.is_empty() { .None } else { .Some(0u64) }
+}
+
+pub fn ensure_ai_scanned(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dash = cp.tools.scan_ai_dashboard(
+        s.home_dir,
+        s.workspaces,
+        s.settings.favorites,
+        s.ai_snapshot.period,
+        s.now_ns,
+    )
+    s.ai_snapshot = dash.snapshot.clone()
+    s.ai_dashboard = dash
+    s.ai_scanned = true
+    s.mem_cache.needs_malloc_trim = true
+}
+
+priv fn do_trash_paths(mut s: AppState, paths: Vec<str>, label: str) needs { std.sys.Fs } {
+    if paths.is_empty() {
+        return
+    }
+    if s.qa_audit_mode {
+        match try cp.fs.trash_entries_local(paths, local_trash_dir(s), s.now_ns) {
+            .Ok(rec) => {
+                let cnt = rec.ops.len()
+                push_undo(mut s, move rec)
+                cloud_dir_cache_invalidate(mut s, active_pane_path(s))
+                let prev_nr = s.cloud.native_ready
+                s.cloud.native_ready = false
+                refresh_all_panes(mut s)
+                s.cloud.native_ready = prev_nr
+                if prev_nr { cloud_schedule_async_meta(mut s, s.active_pane_idx) }
+                push_toast(mut s, "${label} (${cnt})", true)
+            }
+            .Err(e) => push_toast(mut s, "Trash failed: ${e.message}", false)
+        }
+    } else {
+        for p in paths {
+            s.pending_trash_paths.push(p.clone())
+        }
+    }
+}
+
+priv fn do_undo(mut s: AppState) needs { std.sys.Fs } {
+    do_undo_safe(mut s)
+}
+
+priv fn add_bookmark_from_text(mut s: AppState, raw_text: str) needs { std.sys.Fs } {
+    let trimmed = raw_text.trim()
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        push_toast(mut s, "Clipboard does not contain an http(s) URL", false)
+        return
+    }
+    let dom = cp.core.url_domain(trimmed)
+    let entry = cp.core.BookmarkEntry {
+        id: 0u64,
+        title: if dom.is_empty() { trimmed.clone() } else { dom.clone() },
+        url: trimmed,
+        domain: dom,
+        collection: "Inbox",
+        category: "Articles",
+        tags: [],
+        favorite: false,
+        summary: "Saved from clipboard",
+        accent_hex: "#8B7CF6",
+        added_ns: s.now_ns,
+    }
+    let saved = store_upsert_bookmark(s.db_path, move entry)
+    let _ = try s.bookmarks.insert(0u64, saved.clone())
+    recompute_bookmark_collections(mut s)
+    push_toast(mut s, "Added bookmark for ${saved.domain}", false)
+}
+
+// ---------- Main TEA Update Loop ----------
+
+pub fn update(
+    mut s: AppState,
+    move msg: AppMsg,
+    mut cmds: ui.Cmds<AppMsg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = cmds
+    s.now_ns = std.time.wall_ns()
+    let save_session = msg_affects_session(msg)
+
+    match move msg {
+        .Noop => ()
+        .Quit => {
+            if !editor_guard_quit(mut s) {
+                copy_jobs_request_quit(mut s)
+            }
+        }
+        .WatchTick => {
+            refresh_all_panes(mut s)
+        }
+        .WindowChanged(info) => {
+            if info.w > 100.0 && info.h > 100.0 {
+                s.win_w = info.w
+                s.win_h = info.h
+            }
+        }
+        .DragSidebar(ev) => {
+            match ev.kind {
+                .Start => {
+                    s.sidebar_drag_active = true
+                    s.sidebar_drag_start_x = ev.x
+                    s.sidebar_drag_start_w = s.sidebar_w
+                    s.pending_window_ops.push(.SetCursor { win: s.win_mgr.active_win, cursor: .ResizeEW })
+                }
+                .Move => {
+                    if s.sidebar_drag_active {
+                        let next_w = clamp_sidebar_w(s.sidebar_drag_start_w + (ev.x - s.sidebar_drag_start_x))
+                        s.sidebar_w = next_w
+                        s.settings.sidebar_width = next_w
+                    }
+                }
+                .End | .Cancel => {
+                    if s.sidebar_drag_active {
+                        s.sidebar_drag_active = false
+                        s.pending_window_ops.push(.SetCursor { win: s.win_mgr.active_win, cursor: .Default })
+                        persist_settings(s)
+                    }
+                }
+            }
+        }
+        .DragSplitter(ev) => {
+            match ev.kind {
+                .Start => {
+                    s.splitter_drag_active = true
+                    s.pending_window_ops.push(.SetCursor { win: s.win_mgr.active_win, cursor: .ResizeEW })
+                }
+                .Move => {
+                    if s.splitter_drag_active {
+                        let side = if s.settings.sidebar_hidden { 0.0 } else { s.sidebar_w + SPLITTER_W }
+                        let content_w = std.num.max(240.0, s.win_w - side)
+                        let rel = (ev.x - side) / content_w
+                        s.splitter_ratio = if rel < 0.25 { 0.25 } else if rel > 0.75 { 0.75 } else { rel }
+                    }
+                }
+                .End | .Cancel => {
+                    if s.splitter_drag_active {
+                        s.splitter_drag_active = false
+                        s.pending_window_ops.push(.SetCursor { win: s.win_mgr.active_win, cursor: .Default })
+                    }
+                }
+            }
+        }
+        .DismissToast => {
+            s.status_toast = ""
+            s.toast_can_undo = false
+        }
+        .CloseAllOverlays => {
+            close_transient_menus(mut s)
+            if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) {
+                s.win_mgr.windows[wi].tab_ctx_open = false
+                s.win_mgr.windows[wi].show_all_tabs = false
+            }
+            s.peek_open = false
+            search_on_close(mut s)
+            s.tidy_open = false
+            s.ws_modal_open = false
+            s.bm_modal_open = false
+            s.layout_save_modal_open = false
+            s.new_folder_open = false
+            s.clean_confirm_open = false
+            s.pages.cleanup.docker_confirm_open = false
+            s.ai_confirm_stop_pid = .None
+            s.bm_menu_id = .None
+            s.ai_add_project_open = false
+            s.about_mac_open = false
+            s.settings_open = false
+            s.undo.batch_rename_open = false
+            s.tab_ext.rename_open = false
+            s.tag_ui.popover_open = false
+            places_close_overlays(mut s)
+            network_close_overlays(mut s)
+            if s.active_pane_idx < s.panes.len() {
+                s.panes[s.active_pane_idx].path_bar_editing = false
+                s.panes[s.active_pane_idx].renaming_path = .None
+            }
+            mem_release_overlay_buffers(mut s)
+        }
+
+        // Sidebar & Tab routing
+        .SelectTab(tab) => {
+            close_transient_menus(mut s)
+            s.status_toast = ""
+            s.toast_can_undo = false
+            s.active_tab = tab
+            match tab {
+                .Workspace(wid) => {
+                    if workspace_by_id(s, wid) is .Some(ws) {
+                        for item in ws.items {
+                            if !item.is_dir && item.category == .Image {
+                                queue_image_file_decode(mut s, "thumb:${item.path}", item.path, 240u32)
+                            }
+                        }
+                    }
+                }
+                .FreeUpSpace => if !s.clean_scanned { ensure_clean_scanned(mut s) }
+                .Installed => if !s.pkg_scanned { ensure_packages_scanned(mut s) }
+                .AiAgents => if !s.ai_scanned { ensure_ai_scanned(mut s) }
+                _ => ()
+            }
+        }
+        .OpenFavorite(path) => {
+            close_transient_menus(mut s)
+            s.status_toast = ""
+            s.toast_can_undo = false
+            navigate_pane_to(mut s, s.active_pane_idx, path)
+        }
+        .OpenLocation(path) => {
+            close_transient_menus(mut s)
+            s.status_toast = ""
+            s.toast_can_undo = false
+            navigate_pane_to(mut s, s.active_pane_idx, path)
+        }
+        .OpenFolderInActivePane(path) => {
+            close_transient_menus(mut s)
+            navigate_pane_to(mut s, s.active_pane_idx, path)
+        }
+        .OpenFolderInNewPane(path) => {
+            close_transient_menus(mut s)
+            if cp.core.LayoutKind.pane_count(s.layout_kind) < 2u64 {
+                s.layout_kind = .SideBySide
+                ensure_panes_for_layout(mut s, .SideBySide)
+            }
+            s.active_pane_idx = 1u64
+            navigate_pane_to(mut s, 1u64, path)
+        }
+        .OpenSavedLayout(id) => {
+            close_transient_menus(mut s)
+            for l in s.saved_layouts {
+                if l.id == id {
+                    s.layout_kind = l.arrangement
+                    ensure_panes_for_layout(mut s, l.arrangement)
+                    for i in 0u64..std.num.min(l.pane_paths.len(), s.panes.len()) {
+                        if dir_exists(l.pane_paths[i]) {
+                            s.panes[i].path = l.pane_paths[i].clone()
+                            sync_pane(mut s, i)
+                        }
+                    }
+                    s.active_tab = .Folder
+                    s.active_pane_idx = 0u64
+                    break
+                }
+            }
+        }
+        .ToggleFavoritePath(raw_path) => {
+            close_transient_menus(mut s)
+            let p = raw_path.trim()
+            if dir_exists(p) {
+                if s.settings.favorites.contains(p) {
+                    let next: Vec<str> = []
+                    for f in s.settings.favorites {
+                        if f != p { next.push(f.clone()) }
+                    }
+                    s.settings.favorites = next
+                    persist_settings(s)
+                    push_toast(mut s, "Removed '${cp.core.path_basename(p)}' from Favorites", false)
+                } else {
+                    s.settings.favorites.push(p.clone())
+                    persist_settings(s)
+                    push_toast(mut s, "Added '${cp.core.path_basename(p)}' to Favorites", false)
+                }
+            }
+        }
+        .ToggleFileColorTag { path, tag } => {
+            undo_toggle_color_tag(mut s, path, tag)
+            cloud_invalidate_path_icons(mut s, [path.clone()])
+        }
+        .OpenSpecialMacLocation(kind) => {
+            close_transient_menus(mut s)
+            s.pending_open_special = .Some(kind)
+        }
+        .ToggleTagsSection => {
+            s.tags_expanded = !s.tags_expanded
+        }
+        .ToggleInspector => {
+            close_transient_menus(mut s)
+            s.inspector_open = !s.inspector_open
+            if s.inspector_open {
+                let sel = active_pane_selected(s)
+                if !sel.is_empty() {
+                    sync_inspector_preview(mut s, sel[0])
+                }
+            }
+        }
+
+        // Multi-pane layout & navigation
+        .FocusPane(idx) => {
+            close_transient_menus(mut s)
+            if idx < s.panes.len() {
+                s.active_pane_idx = idx
+            }
+        }
+        .NavigateBack => {
+            if s.active_tab == .MarkdownDoc {
+                s.active_tab = .Folder
+            } else if s.active_pane_idx < s.panes.len() && s.panes[s.active_pane_idx].path == finder_search_uri() {
+                search_on_close(mut s)
+            } else {
+                let idx = s.active_pane_idx
+                if idx < s.panes.len() {
+                    let target_opt: Option<str> = .None
+                    while !s.panes[idx].history_back.is_empty() {
+                        let cand = s.panes[idx].history_back.pop() ?? break
+                        if is_virtual_finder_path(cand) || dir_exists(cand) {
+                            target_opt = .Some(cand)
+                            break
+                        }
+                    }
+                    if target_opt is .Some(prev) {
+                        let cur = s.panes[idx].path.clone()
+                        if !cur.is_empty() {
+                            s.panes[idx].history_fwd.push(cur)
+                        }
+                        s.panes[idx].path = prev.clone()
+                        s.panes[idx].entries.clear()
+                        s.panes[idx].expanded_dirs.clear()
+                        s.panes[idx].selected_paths.clear()
+                        s.panes[idx].last_clicked_idx = .None
+                        s.panes[idx].filter_text = ""
+                        s.panes[idx].path_bar_editing = false
+                        s.panes[idx].renaming_path = .None
+                        s.panes[idx].scroll_y = 0.0
+                        mem_on_navigation_or_close(mut s)
+                        s.active_tab = .Folder
+                        sync_pane(mut s, idx)
+                        if !is_virtual_finder_path(prev) {
+                            s.settings.last_folder = prev
+                            persist_settings(s)
+                        }
+                    }
+                }
+            }
+        }
+        .NavigateFwd => {
+            let idx = s.active_pane_idx
+            if idx < s.panes.len() {
+                let target_opt: Option<str> = .None
+                while !s.panes[idx].history_fwd.is_empty() {
+                    let cand = s.panes[idx].history_fwd.pop() ?? break
+                    if is_virtual_finder_path(cand) || dir_exists(cand) {
+                        target_opt = .Some(cand)
+                        break
+                    }
+                }
+                if target_opt is .Some(next_p) {
+                    let cur = s.panes[idx].path.clone()
+                    if !cur.is_empty() {
+                        s.panes[idx].history_back.push(cur)
+                    }
+                    s.panes[idx].path = next_p.clone()
+                    s.panes[idx].entries.clear()
+                    s.panes[idx].expanded_dirs.clear()
+                    s.panes[idx].selected_paths.clear()
+                    s.panes[idx].last_clicked_idx = .None
+                    s.panes[idx].filter_text = ""
+                    s.panes[idx].path_bar_editing = false
+                    s.panes[idx].renaming_path = .None
+                    s.panes[idx].scroll_y = 0.0
+                    mem_on_navigation_or_close(mut s)
+                    s.active_tab = .Folder
+                    sync_pane(mut s, idx)
+                    if !is_virtual_finder_path(next_p) {
+                        s.settings.last_folder = next_p
+                        persist_settings(s)
+                    }
+                }
+            }
+        }
+        .NavigateUp => {
+            let cur = normalize_dir_path(active_pane_path(s))
+            if cur != "/" && !is_virtual_finder_path(cur) {
+                let parent = cp.core.path_parent(cur)
+                if is_package_path_fallback(parent) {
+                    navigate_pane_to_internal(mut s, s.active_pane_idx, parent, true)
+                } else {
+                    navigate_pane_to(mut s, s.active_pane_idx, parent)
+                }
+            }
+        }
+        .RefreshActive => {
+            refresh_all_panes(mut s)
+            push_toast(mut s, "Refreshed", false)
+        }
+        .SetLayoutKind(kind) => {
+            s.layout_kind = kind
+            s.layout_popover_open = false
+            s.layout_submenu = 0u8
+            s.active_tab = .Folder
+            ensure_panes_for_layout(mut s, kind)
+        }
+        .ToggleLayoutPopover => {
+            s.ctx_menu_open = false
+            s.import_state.folder_menu_open = false
+            s.tag_ui.ctx_hover_tag = .None
+            s.layout_submenu = 0u8
+            s.layout_popover_open = !s.layout_popover_open
+            if s.layout_popover_open && s.active_tab == .Folder {
+                let sel = active_pane_selected(s)
+                if !sel.is_empty() {
+                    tags_queue_hydrate(mut s, sel)
+                }
+            }
+        }
+        .SetLayoutSubmenu(sub) => {
+            s.layout_submenu = if s.layout_popover_open { sub } else { 0u8 }
+        }
+        .OpenSaveLayoutModal => {
+            s.layout_popover_open = false
+            s.layout_submenu = 0u8
+            s.layout_save_modal_open = true
+            s.layout_save_name = ""
+        }
+        .CloseSaveLayoutModal => { s.layout_save_modal_open = false }
+        .SetSaveLayoutName(name) => { s.layout_save_name = name }
+        .ConfirmSaveLayout => {
+            let nm = s.layout_save_name.trim()
+            if !nm.is_empty() {
+                let cnt = cp.core.LayoutKind.pane_count(s.layout_kind)
+                let paths: Vec<str> = []
+                let sum_parts: Vec<str> = []
+                for i in 0u64..std.num.min(cnt, s.panes.len()) {
+                    paths.push(s.panes[i].path.clone())
+                    sum_parts.push(cp.core.path_basename(s.panes[i].path))
+                }
+                let lay = cp.core.SavedLayout {
+                    id: 0u64,
+                    name: nm,
+                    summary: std.text.join(sum_parts, " + "),
+                    arrangement: s.layout_kind,
+                    pane_paths: paths,
+                }
+                let saved = store_upsert_layout(s.db_path, move lay)
+                s.saved_layouts.push(saved.clone())
+                s.layout_save_modal_open = false
+                push_toast(mut s, "Saved layout '${saved.name}'", false)
+            }
+        }
+        .DeleteSavedLayout(id) => {
+            store_delete_layout(s.db_path, id)
+            let next: Vec<cp.core.SavedLayout> = []
+            for l in s.saved_layouts {
+                if l.id != id { next.push(l.clone()) }
+            }
+            s.saved_layouts = next
+        }
+
+        // Pane view controls & entry interaction
+        .SetPaneViewMode { pane, mode } => {
+            close_transient_menus(mut s)
+            if pane < s.panes.len() {
+                s.panes[pane].view_mode = mode
+                s.panes[pane].scroll_y = 0.0
+                mem_cancel_stale_queues(mut s)
+                sync_pane(mut s, pane)
+            }
+        }
+        .ToggleSidebar => {
+            s.settings.sidebar_hidden = !s.settings.sidebar_hidden
+            persist_settings(s)
+        }
+        .ToggleSection(name) => {
+            s.settings.collapsed_sections = toggled(s.settings.collapsed_sections, name)
+            persist_settings(s)
+        }
+        .ToggleDirExpanded { pane, path } => {
+            list_cols_toggle_dir_expanded(mut s, pane, path)
+        }
+        .ShowPackageContents(path) => {
+            close_transient_menus(mut s)
+            let clean = normalize_dir_path(path)
+            if dir_exists(clean) {
+                navigate_pane_to_internal(mut s, s.active_pane_idx, clean, true)
+            }
+        }
+        .SetPaneSort { pane, key } => {
+            close_transient_menus(mut s)
+            if pane < s.panes.len() {
+                if s.panes[pane].sort_key == key {
+                    s.panes[pane].sort_asc = !s.panes[pane].sort_asc
+                } else {
+                    s.panes[pane].sort_key = key
+                    s.panes[pane].sort_asc = key == .Name || key == .Kind || key == .Version || key == .Comments || key == .Tags || key == .CloudStatus
+                }
+                list_cols_sort_pane_in_place(mut s, pane)
+            }
+        }
+        .TogglePaneSortAsc(pane) => {
+            close_transient_menus(mut s)
+            if pane < s.panes.len() {
+                s.panes[pane].sort_asc = !s.panes[pane].sort_asc
+                list_cols_sort_pane_in_place(mut s, pane)
+            }
+        }
+        .SetPaneSortAsc { pane, asc } => {
+            close_transient_menus(mut s)
+            if pane < s.panes.len() {
+                s.panes[pane].sort_asc = asc
+                list_cols_sort_pane_in_place(mut s, pane)
+            }
+        }
+        .SetPaneFilter { pane, text } => {
+            if pane < s.panes.len() {
+                s.panes[pane].filter_text = text
+                s.panes[pane].scroll_y = 0.0
+            }
+        }
+        .ScrollPane { pane, dy } => {
+            browser_scroll_pane_by(mut s, pane, dy)
+            ensure_pane_icons_queued(mut s, pane)
+            ensure_pane_thumbnails_queued(mut s, pane)
+        }
+        .SelectEntry { pane, path, multi, range } => {
+            close_transient_menus(mut s)
+            if pane < s.panes.len() {
+                s.active_pane_idx = pane
+                let clicked_idx: Option<u64> = .None
+                for i in 0u64..s.panes[pane].entries.len() {
+                    if s.panes[pane].entries[i].path == path {
+                        clicked_idx = .Some(i)
+                        break
+                    }
+                }
+                if range && s.panes[pane].last_clicked_idx is .Some(raw_anchor) && clicked_idx is .Some(end_ix) && !s.panes[pane].entries.is_empty() {
+                    let max_idx = s.panes[pane].entries.len() - 1u64
+                    let anchor = std.num.min(raw_anchor, max_idx)
+                    let lo = std.num.min(anchor, end_ix)
+                    let hi = std.num.min(std.num.max(anchor, end_ix), max_idx)
+                    let sel: Vec<str> = []
+                    for i in lo..(hi + 1u64) {
+                        sel.push(s.panes[pane].entries[i].path.clone())
+                    }
+                    s.panes[pane].selected_paths = sel
+                } else if multi {
+                    if s.panes[pane].selected_paths.contains(path) {
+                        let next_sel: Vec<str> = []
+                        for sp in s.panes[pane].selected_paths {
+                            if sp != path { next_sel.push(sp.clone()) }
+                        }
+                        s.panes[pane].selected_paths = next_sel
+                    } else {
+                        s.panes[pane].selected_paths.push(path)
+                    }
+                    s.panes[pane].last_clicked_idx = clicked_idx
+                } else {
+                    s.panes[pane].selected_paths = [path]
+                    s.panes[pane].last_clicked_idx = clicked_idx
+                }
+                if !s.panes[pane].selected_paths.is_empty() {
+                    tags_queue_hydrate(mut s, s.panes[pane].selected_paths)
+                    sync_inspector_preview(mut s, s.panes[pane].selected_paths[0])
+                } else {
+                    s.inspector_path = ""
+                    s.inspector_text = ""
+                    s.inspector_pdf_pages = 0u64
+                }
+            }
+        }
+        .ActivateEntry { pane, path } => {
+            close_transient_menus(mut s)
+            s.active_pane_idx = pane
+            let is_pkg = is_entry_package_or_app(s, pane, path)
+            if dir_exists(path) && !is_pkg {
+                navigate_pane_to(mut s, pane, path)
+            } else if is_pkg {
+                if s.qa_audit_mode {
+                    open_peek_file(mut s, path)
+                } else {
+                    s.pending_open_external = .Some(path)
+                }
+            } else {
+                let rule_target = settings_resolve_open_with(s.settings, path)
+                let (cat, _) = cp.core.classify_file(cp.core.path_basename(path), false)
+                let use_builtin_ed = s.settings.editor_app == "CrimsonPath Editor" || s.settings.editor_app == "Editor"
+                if rule_target == "builtin" || (rule_target.is_empty() && use_builtin_ed && editor_is_supported_openwith_path(path)) {
+                    s.settings_win.qa_last_open_with_path = path.clone()
+                    s.settings_win.qa_last_open_with_app = "builtin"
+                    open_markdown_file(mut s, path)
+                    if cat != .Markdown && s.md_open_path == .Some(path) {
+                        s.md_mode = .Edit
+                    }
+                } else if !rule_target.is_empty() && rule_target != "system" {
+                    s.settings_win.qa_last_open_with_path = path.clone()
+                    s.settings_win.qa_last_open_with_app = rule_target.clone()
+                    if s.qa_audit_mode {
+                        open_peek_file(mut s, path)
+                    } else {
+                        s.pending_open_with = .Some((path, rule_target))
+                    }
+                } else if s.qa_audit_mode {
+                    s.settings_win.qa_last_open_with_path = path.clone()
+                    s.settings_win.qa_last_open_with_app = "system"
+                    open_peek_file(mut s, path)
+                } else {
+                    s.pending_open_external = .Some(path)
+                }
+            }
+        }
+        .ToggleGroupCollapse { pane, group } => {
+            if pane < s.panes.len() {
+                if s.panes[pane].collapsed_groups.contains(group) {
+                    let next: Vec<str> = []
+                    for g in s.panes[pane].collapsed_groups {
+                        if g != group { next.push(g.clone()) }
+                    }
+                    s.panes[pane].collapsed_groups = next
+                } else {
+                    s.panes[pane].collapsed_groups.push(group)
+                }
+            }
+        }
+        .OpenPathBarEdit => {
+            devtools_handle_open_path_bar(mut s, mut cmds)
+        }
+        .ClosePathBarEdit => {
+            devtools_handle_close_path_bar(mut s)
+        }
+        .SetPathBarInput(raw) => {
+            devtools_handle_set_path_bar_input(mut s, raw)
+        }
+        .CompletePathBar => {
+            devtools_handle_complete_path_bar(mut s)
+        }
+        .SubmitPathBar => {
+            devtools_handle_submit_path_bar(mut s)
+        }
+        .ToggleShowHidden => {
+            close_transient_menus(mut s)
+            s.settings.show_hidden = !s.settings.show_hidden
+            persist_settings(s)
+            refresh_all_panes(mut s)
+            push_toast(mut s, if s.settings.show_hidden { "Showing hidden files" } else { "Hiding dotfiles" }, false)
+        }
+        .StepIconScale(delta) => {
+            s.settings.icon_scale = if delta > 0i8 {
+                cp.core.IconScale.step_up(s.settings.icon_scale)
+            } else {
+                cp.core.IconScale.step_down(s.settings.icon_scale)
+            }
+            persist_settings(s)
+        }
+
+        // File ops, Undo, Context Menu
+        .OpenNewFolderModal => {
+            close_transient_menus(mut s)
+            s.new_folder_open = true
+            s.new_folder_name = "untitled folder"
+        }
+        .CloseNewFolderModal => { s.new_folder_open = false }
+        .SetNewFolderName(nm) => { s.new_folder_name = nm }
+        .ConfirmNewFolder => {
+            let parent = active_pane_path(s)
+            let name = s.new_folder_name.trim()
+            if !name.is_empty() {
+                match try cp.fs.create_folder(parent, name, s.now_ns) {
+                    .Ok((created, rec)) => {
+                        push_undo(mut s, move rec)
+                        s.new_folder_open = false
+                        cloud_dir_cache_invalidate(mut s, parent)
+                        let prev_nr = s.cloud.native_ready
+                        s.cloud.native_ready = false
+                        refresh_all_panes(mut s)
+                        s.cloud.native_ready = prev_nr
+                        if prev_nr { cloud_schedule_async_meta(mut s, s.active_pane_idx) }
+                        if s.active_pane_idx < s.panes.len() {
+                            s.panes[s.active_pane_idx].selected_paths = [created]
+                        }
+                        push_toast(mut s, "Created '${name}'", true)
+                    }
+                    .Err(e) => push_toast(mut s, "Create folder failed: ${e.message}", false)
+                }
+            }
+        }
+        .BeginRename(path) => {
+            close_transient_menus(mut s)
+            if s.active_pane_idx < s.panes.len() {
+                browser_ensure_path_visible(mut s, s.active_pane_idx, path)
+                s.panes[s.active_pane_idx].renaming_path = .Some(path.clone())
+                s.panes[s.active_pane_idx].rename_input = cp.core.path_basename(path)
+            }
+        }
+        .SetRenameInput(val) => {
+            if s.active_pane_idx < s.panes.len() {
+                s.panes[s.active_pane_idx].rename_input = val
+            }
+        }
+        .ConfirmRename => {
+            if s.active_pane_idx < s.panes.len() {
+                if s.panes[s.active_pane_idx].renaming_path is .Some(old_path) {
+                    let old_owned = old_path.clone()
+                    let nn = s.panes[s.active_pane_idx].rename_input.trim()
+                    if nn.is_empty() || nn == cp.core.path_basename(old_owned) {
+                        s.panes[s.active_pane_idx].renaming_path = .None
+                    } else {
+                        match try cp.fs.rename_entry(old_owned, nn, s.now_ns) {
+                            .Ok((new_p, rec)) => {
+                                push_undo(mut s, move rec)
+                                s.panes[s.active_pane_idx].renaming_path = .None
+                                cloud_dir_cache_invalidate(mut s, active_pane_path(s))
+                                cloud_invalidate_path_icons(mut s, [old_owned, new_p.clone()])
+                                let prev_nr = s.cloud.native_ready
+                                s.cloud.native_ready = false
+                                refresh_all_panes(mut s)
+                                s.cloud.native_ready = prev_nr
+                                if prev_nr { cloud_schedule_async_meta(mut s, s.active_pane_idx) }
+                                s.panes[s.active_pane_idx].selected_paths = [new_p]
+                                push_toast(mut s, "Renamed to '${nn}'", true)
+                            }
+                            .Err(e) => {
+                                s.panes[s.active_pane_idx].renaming_path = .None
+                                push_toast(mut s, "Rename failed: ${e.message}", false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .CancelRename => {
+            if s.active_pane_idx < s.panes.len() {
+                s.panes[s.active_pane_idx].renaming_path = .None
+            }
+        }
+        .CopySelected => {
+            close_transient_menus(mut s)
+            clipboard_copy_selected(mut s)
+        }
+        .CutSelected => {
+            close_transient_menus(mut s)
+            clipboard_cut_selected(mut s)
+        }
+        .PasteIntoActive => {
+            close_transient_menus(mut s)
+            clipboard_paste_into_active(mut s, false)
+        }
+        .DuplicateSelected => {
+            close_transient_menus(mut s)
+            copy_jobs_request_duplicate(mut s)
+        }
+        .CopySelectedPath => {
+            close_transient_menus(mut s)
+            let sel = active_pane_selected(s)
+            let p = if !sel.is_empty() { sel[0].clone() } else { active_pane_path(s) }
+            s.pending_clipboard_write = .Some(p.clone())
+            push_toast(mut s, "Copied path", false)
+        }
+        .MoveSelectedToOtherPane => {
+            copy_jobs_request_move_to_other_pane(mut s)
+        }
+        .CopySelectedToOtherPane => {
+            copy_jobs_request_copy_to_other_pane(mut s)
+        }
+        .TrashSelected => {
+            close_transient_menus(mut s)
+            let sel = active_pane_selected(s)
+            if !sel.is_empty() {
+                do_trash_paths(mut s, sel, "Moved to Trash")
+            }
+        }
+        .RevealInFinder(path) => {
+            close_transient_menus(mut s)
+            s.pending_reveal_path = .Some(path)
+        }
+        .OpenExternally(path) => {
+            close_transient_menus(mut s)
+            s.pending_open_external = .Some(path)
+        }
+        .OpenWithApp { path, app } => {
+            close_transient_menus(mut s)
+            s.pending_open_with = .Some((path, app))
+        }
+        .UndoLastOp => {
+            do_undo_safe(mut s)
+            if s.active_tab == .FreeUpSpace { ensure_clean_scanned(mut s) }
+        }
+        .RedoLastOp => {
+            do_redo_safe(mut s)
+            if s.active_tab == .FreeUpSpace { ensure_clean_scanned(mut s) }
+        }
+        .MakeAliasSelected => {
+            do_make_alias_selected(mut s)
+        }
+        .Undo(umsg) => {
+            update_undo_msg(mut s, move umsg)
+        }
+        .EntryPress { pane, path, cmd, shift } => entry_press(mut s, pane, path, cmd, shift)
+        .EntryRelease { pane, path } => entry_release(mut s, pane, path)
+        .DropOnto(target) => { s.pending_drop_target = .Some(target) }
+        .Drag(dm) => handle_drag_msg(mut s, move dm)
+        .Import(im) => handle_device_import_msg(mut s, move im)
+        .SelectStep { delta, extend } => select_step(mut s, delta, extend)
+        .SelectAllShown => select_all_shown(mut s)
+        .OpenContextMenuFor { path, x, y } => {
+            open_file_context_menu(mut s, path, x, y)
+        }
+        .CloseContextMenu => {
+            s.ctx_menu_open = false
+            s.ctx_switch_layer = 0u8
+            s.ctx_switch_sidebar_path = .None
+            s.tag_ui.ctx_hover_tag = .None
+        }
+        .ContextSwitchDown { x, y, from_folder } => {
+            s.layout_popover_open = false
+            s.layout_submenu = 0u8
+            s.ctx_menu_open = false
+            s.import_state.folder_menu_open = false
+            s.tag_ui.ctx_hover_tag = .None
+            s.ctx_switch_sidebar_path = .None
+            s.ctx_switch_layer = if from_folder { 2u8 } else { 1u8 }
+            match context_hit_test(s.ctx_hit_rects, x, y) {
+                .Some(.FileEntry { pane, path }) => {
+                    if pane < s.panes.len() {
+                        s.active_pane_idx = pane
+                        if !s.panes[pane].selected_paths.contains(path) {
+                            s.panes[pane].selected_paths = [path.clone()]
+                        }
+                    }
+                }
+                .Some(.EmptyFolder { pane }) => {
+                    if pane < s.panes.len() {
+                        s.active_pane_idx = pane
+                    }
+                }
+                .Some(.SidebarItem { path }) => {
+                    s.ctx_switch_sidebar_path = .Some(path)
+                }
+                .Some(.EmptySidebar) | .None => ()
+            }
+        }
+        .ContextSwitchUp { x, y } => {
+            s.ctx_switch_layer = 0u8
+            s.ctx_switch_sidebar_path = .None
+            s.layout_popover_open = false
+            s.layout_submenu = 0u8
+            s.ctx_menu_open = false
+            s.import_state.folder_menu_open = false
+            s.tag_ui.ctx_hover_tag = .None
+            match context_hit_test(s.ctx_hit_rects, x, y) {
+                .Some(.FileEntry { pane, path }) => {
+                    if pane < s.panes.len() {
+                        s.active_pane_idx = pane
+                    }
+                    open_file_context_menu(mut s, path, x, y)
+                }
+                .Some(.EmptyFolder { pane }) => {
+                    handle_device_import_msg(mut s, .OpenFolderContextMenu { pane, x, y })
+                }
+                .Some(.SidebarItem { path }) => {
+                    s.ctx_menu_open = true
+                    s.ctx_menu_sidebar = true
+                    s.ctx_menu_x = x
+                    s.ctx_menu_y = y
+                    s.ctx_menu_path = .Some(path)
+                }
+                .Some(.EmptySidebar) => {
+                    s.pending_sidebar_empty_menu = .Some((x, y))
+                }
+                .None => ()
+            }
+        }
+        .OpenSidebarMenu { path, x, y } => {
+            s.layout_popover_open = false
+            s.layout_submenu = 0u8
+            s.import_state.folder_menu_open = false
+            s.ctx_switch_layer = 0u8
+            s.ctx_switch_sidebar_path = .None
+            s.ctx_menu_open = true
+            s.ctx_menu_sidebar = true
+            s.ctx_menu_x = x
+            s.ctx_menu_y = y
+            s.ctx_menu_path = .Some(path.clone())
+        }
+        .OpenEmptySidebarMenu { x, y } => {
+            s.layout_popover_open = false
+            s.layout_submenu = 0u8
+            s.import_state.folder_menu_open = false
+            s.ctx_switch_layer = 0u8
+            s.ctx_switch_sidebar_path = .None
+            s.ctx_menu_open = false
+            s.pending_sidebar_empty_menu = .Some((x, y))
+        }
+        .FocusToolbarSearch => {
+            s.pending_focus_search = true
+        }
+        .OpenCustomizeToolbar => {
+            close_transient_menus(mut s)
+            s.pending_customize_toolbar = true
+        }
+        .ShowEnclosing { path, info } => {
+            close_transient_menus(mut s)
+            let parent = cp.core.path_parent(path)
+            if dir_exists(parent) && s.active_pane_idx < s.panes.len() {
+                navigate_pane_to(mut s, s.active_pane_idx, parent)
+                s.panes[s.active_pane_idx].selected_paths = [path.clone()]
+                browser_ensure_path_visible(mut s, s.active_pane_idx, path)
+                sync_inspector_preview(mut s, path)
+                if info { s.inspector_open = true }
+            }
+        }
+
+        // Tidy Downloads
+        .OpenTidyDownloads => { open_tidy_downloads_sheet(mut s) }
+        .CloseTidyDownloads => { s.tidy_open = false; s.settings_tidy.preview_editing_cat = .None }
+        .ApplyTidyDownloads => { apply_tidy_downloads_sheet(mut s) }
+
+        // Markdown Viewer / Editor
+        .OpenMarkdownFile(path) => {
+            open_markdown_file(mut s, path)
+        }
+        .CloseMarkdownDoc => {
+            s.active_tab = .Folder
+        }
+        .SetMarkdownMode(mode) => {
+            if s.editor.is_markdown {
+                s.md_mode = mode
+                editor_sync_index(mut s)
+            } else {
+                s.md_mode = .Edit
+            }
+        }
+        .MdOpenLink(target) => {
+            md_open_link(mut s, target)
+        }
+        .MdFocus(focused) => {
+            s.md_focused = focused
+        }
+        .MdInsert(ins) => {
+            if s.editor.read_only {
+                push_toast(mut s, "File is read-only — use Save Copy as UTF-8… to edit", false)
+            } else {
+                let cur = std.num.min(s.md_cursor, s.md_text.len())
+                editor_push_undo_direct(mut s, cur, ins.len(), "", cur)
+                let pre = s.md_text[..cur]
+                let post = s.md_text[cur..]
+                let next = "${pre}${ins}${post}"
+                s.md_cursor = cur + ins.len()
+                set_md_text_edited(mut s, move next)
+            }
+        }
+        .MdBackspace => {
+            if s.editor.read_only {
+                push_toast(mut s, "File is read-only — use Save Copy as UTF-8… to edit", false)
+            } else if s.md_cursor > 0u64 && !s.md_text.is_empty() {
+                let cur = std.num.min(s.md_cursor, s.md_text.len())
+                let prev = s.md_text.floor_char_boundary(cur - 1u64)
+                let deleted = s.md_text[prev..cur].clone()
+                editor_push_undo_direct(mut s, prev, 0u64, move deleted, cur)
+                let next = "${s.md_text[..prev]}${s.md_text[cur..]}"
+                s.md_cursor = prev
+                set_md_text_edited(mut s, move next)
+            }
+        }
+        .MdDeleteForward => {
+            if s.editor.read_only {
+                push_toast(mut s, "File is read-only — use Save Copy as UTF-8… to edit", false)
+            } else if s.md_cursor < s.md_text.len() {
+                let cur = s.md_cursor
+                let next_ix = cur + 1u64
+                while next_ix < s.md_text.len() && (s.md_text.byte(next_ix) & 0xc0u8) == 0x80u8 {
+                    next_ix += 1u64
+                }
+                let deleted = s.md_text[cur..next_ix].clone()
+                editor_push_undo_direct(mut s, cur, 0u64, move deleted, cur)
+                let next = "${s.md_text[..cur]}${s.md_text[next_ix..]}"
+                set_md_text_edited(mut s, move next)
+            }
+        }
+        .MdMoveCursor(dir) => {
+            let cur = std.num.min(s.md_cursor, s.md_text.len())
+            if dir == 0u8 {
+                if cur > 0u64 {
+                    s.md_cursor = s.md_text.floor_char_boundary(cur - 1u64)
+                }
+            } else if dir == 1u8 {
+                if cur < s.md_text.len() {
+                    let nx = cur + 1u64
+                    while nx < s.md_text.len() && (s.md_text.byte(nx) & 0xc0u8) == 0x80u8 {
+                        nx += 1u64
+                    }
+                    s.md_cursor = nx
+                }
+            } else if dir == 4u8 {
+                let p = cur
+                while p > 0u64 && s.md_text.byte(p - 1u64) != '\n' {
+                    p -= 1u64
+                }
+                s.md_cursor = p
+            } else if dir == 5u8 {
+                let p = cur
+                while p < s.md_text.len() && s.md_text.byte(p) != '\n' {
+                    p += 1u64
+                }
+                s.md_cursor = p
+            } else if dir == 2u8 || dir == 3u8 {
+                let total = editor_line_count(s)
+                let target_line = editor_cursor_line_index(s)
+                let (ls, _) = editor_line_bounds(s, target_line)
+                let col = if cur >= ls { cur - ls } else { 0u64 }
+                let dest_line = if dir == 2u8 {
+                    if target_line > 0u64 { target_line - 1u64 } else { 0u64 }
+                } else {
+                    if target_line + 1u64 < total { target_line + 1u64 } else { target_line }
+                }
+                let (dls, dle) = editor_line_bounds(s, dest_line)
+                let clamped_col = std.num.min(col, dle - dls)
+                s.md_cursor = dls + s.md_text[dls..dle].floor_char_boundary(clamped_col)
+            }
+            editor_ensure_cursor_visible(mut s)
+        }
+        .MdClickPos { x_pt, y_pt } => {
+            s.md_focused = true
+            s.md_cursor = editor_click_to_cursor(s, x_pt, y_pt)
+        }
+        .MdUndo => {
+            editor_apply_undo(mut s)
+        }
+        .MdSave => {
+            save_markdown_doc(mut s)
+        }
+        .MdRevert => {
+            s.md_cursor = s.md_saved_text.floor_char_boundary(std.num.min(s.md_cursor, s.md_saved_text.len()))
+            let restored = s.md_saved_text.clone()
+            editor_clear_undo(mut s)
+            set_md_text_edited(mut s, move restored)
+            push_toast(mut s, "Reverted unsaved changes", false)
+        }
+        .MdToggleTask(line_idx) => {
+            if !s.editor.read_only {
+                let was_dirty = s.md_dirty
+                let old_text = s.md_text.clone()
+                let prev_cur = s.md_cursor
+                let toggled = cp.core.toggle_markdown_task_at(s.md_text, line_idx)
+                editor_push_undo_diff(mut s, old_text, toggled, prev_cur)
+                set_md_text_edited(mut s, move toggled)
+                if !was_dirty {
+                    save_markdown_doc(mut s)
+                }
+            }
+        }
+        .MdJumpHeading(line_idx) => {
+            let total = editor_line_count(s)
+            if total > 0u64 {
+                let target = std.num.min(line_idx, total - 1u64)
+                let (ls, _) = editor_line_bounds(s, target)
+                s.md_cursor = ls
+                s.md_focused = true
+                editor_ensure_cursor_visible(mut s)
+            }
+        }
+        .MdToggleOutline => { s.md_outline_open = !s.md_outline_open }
+        .MdToggleProps => { s.md_props_expanded = !s.md_props_expanded }
+
+        // Peek
+        .OpenPeek(path) => {
+            open_peek_file(mut s, path)
+        }
+        .TogglePeekSelected => {
+            if s.peek_open {
+                s.peek_open = false
+                mem_release_overlay_buffers(mut s)
+            } else {
+                let sel = active_pane_selected(s)
+                if !sel.is_empty() {
+                    open_peek_file(mut s, sel[0].clone())
+                }
+            }
+        }
+        .ClosePeek => {
+            s.peek_open = false
+            mem_release_overlay_buffers(mut s)
+        }
+        .PeekStep(delta) => { step_peek(mut s, delta) }
+        .PeekToggleInfo => { s.peek_info_expanded = !s.peek_info_expanded }
+        .Preview(pmsg) => { update_preview_msg(mut s, move pmsg) }
+        .OpenWith(owmsg) => { update_openwith_msg(mut s, move owmsg) }
+
+        // Global Search
+        .OpenGlobalSearch => {
+            close_transient_menus(mut s)
+            s.status_toast = ""
+            s.toast_can_undo = false
+            search_on_open(mut s)
+            s.pending_focus_search = true
+        }
+        .CloseGlobalSearch => {
+            search_on_close(mut s)
+            mem_release_overlay_buffers(mut s)
+        }
+        .SetGlobalSearchQuery(q) => {
+            search_set_query(mut s, q)
+        }
+        .Search(smsg) => {
+            handle_search_msg(mut s, smsg)
+        }
+        .SetGlobalSearchTab(tab) => { s.search_tab = tab }
+        .MoveSearchCursor(delta) => {
+            if !s.search_hits.is_empty() {
+                if delta < 0i8 {
+                    if s.search_cursor > 0u64 { s.search_cursor -= 1u64 }
+                } else if delta > 0i8 {
+                    if s.search_cursor + 1u64 < s.search_hits.len() { s.search_cursor += 1u64 }
+                }
+            }
+        }
+        .RevealSearchHit(idx) => {
+            if idx < s.search_hits.len() {
+                let hit = s.search_hits[idx].clone()
+                search_on_close(mut s)
+                match hit.kind {
+                    .Workspace => {
+                        for w in s.workspaces {
+                            if w.name == hit.title { s.active_tab = .Workspace(w.id); break }
+                        }
+                    }
+                    .Bookmark => { s.active_tab = .BookmarksAll }
+                    _ => {
+                        let parent = cp.core.path_parent(hit.path_or_url)
+                        if dir_exists(parent) {
+                            navigate_pane_to(mut s, s.active_pane_idx, parent)
+                            if s.active_pane_idx < s.panes.len() {
+                                s.panes[s.active_pane_idx].selected_paths = [hit.path_or_url.clone()]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .PeekSearchHit(idx) => {
+            if idx < s.search_hits.len() {
+                let hit = s.search_hits[idx].clone()
+                if hit.kind != .Workspace && hit.kind != .Bookmark {
+                    search_on_close(mut s)
+                    open_peek_file(mut s, hit.path_or_url)
+                }
+            }
+        }
+        .ActivateSearchHit(idx) => {
+            if idx < s.search_hits.len() {
+                let hit = s.search_hits[idx].clone()
+                search_on_close(mut s)
+                match hit.kind {
+                    .Workspace => {
+                        for w in s.workspaces {
+                            if w.name == hit.title {
+                                s.active_tab = .Workspace(w.id)
+                                break
+                            }
+                        }
+                    }
+                    .Bookmark => {
+                        if s.qa_audit_mode {
+                            s.active_tab = .BookmarksAll
+                        } else {
+                            s.pending_open_external = .Some(hit.path_or_url)
+                        }
+                    }
+                    .Folder => {
+                        navigate_pane_to(mut s, s.active_pane_idx, hit.path_or_url)
+                    }
+                    _ => {
+                        let parent = cp.core.path_parent(hit.path_or_url)
+                        if dir_exists(parent) {
+                            navigate_pane_to(mut s, s.active_pane_idx, parent)
+                            if s.active_pane_idx < s.panes.len() {
+                                s.panes[s.active_pane_idx].selected_paths = [hit.path_or_url.clone()]
+                            }
+                        }
+                        let (cat, _) = cp.core.classify_file(cp.core.path_basename(hit.path_or_url), false)
+                        if cat == .Markdown {
+                            open_markdown_file(mut s, hit.path_or_url)
+                        } else {
+                            open_peek_file(mut s, hit.path_or_url)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Workspaces
+        .SetWorkspaceTab(tab) => { s.ws_tab = tab }
+        .OpenNewWorkspaceModal => {
+            close_transient_menus(mut s)
+            s.ws_modal_open = true
+            s.ws_modal_name = ""
+            s.ws_modal_desc = ""
+            s.ws_modal_color = "#6D5CE8"
+        }
+        .CloseNewWorkspaceModal => { s.ws_modal_open = false }
+        .SetWsModalName(v) => { s.ws_modal_name = v }
+        .SetWsModalDesc(v) => { s.ws_modal_desc = v }
+        .SetWsModalColor(v) => { s.ws_modal_color = v }
+        .ConfirmNewWorkspace => {
+            let nm = s.ws_modal_name.trim()
+            if !nm.is_empty() {
+                let ws_items: Vec<cp.core.WorkspaceItem> = []
+                for sp in active_pane_selected(s) {
+                    let is_d = dir_exists(sp)
+                    let (cat, _) = cp.core.classify_file(cp.core.path_basename(sp), is_d)
+                    let (cnt, b) = if is_d { cp.fs.dir_stats_bounded(sp, 300u64) } else { (0u64, 0u64) }
+                    ws_items.push(cp.core.WorkspaceItem {
+                        path: sp.clone(),
+                        label: cp.core.path_basename(sp),
+                        is_dir: is_d,
+                        category: cat,
+                        size_bytes: b,
+                        item_count: cnt,
+                        modified_ns: s.now_ns,
+                        location_label: cp.core.path_basename(cp.core.path_parent(sp)),
+                    })
+                }
+                let ws = cp.core.WorkspaceDef {
+                    id: 0u64,
+                    name: nm,
+                    description: s.ws_modal_desc.trim(),
+                    color_hex: if s.ws_modal_color.trim().is_empty() { "#6D5CE8" } else { s.ws_modal_color.trim() },
+                    items: ws_items,
+                    updated_ns: s.now_ns,
+                }
+                let saved = store_upsert_workspace(s.db_path, move ws)
+                s.workspaces.push(saved.clone())
+                s.ws_modal_open = false
+                s.active_tab = .Workspace(saved.id)
+                push_toast(mut s, "Created workspace '${saved.name}'", false)
+            }
+        }
+        .AddSelectedToWorkspace(ws_id) => {
+            handle_add_selected_to_workspace(mut s, ws_id)
+        }
+        .RemoveFromWorkspace { ws_id, path } => {
+            for wi in 0u64..s.workspaces.len() {
+                if s.workspaces[wi].id == ws_id {
+                    let next: Vec<cp.core.WorkspaceItem> = []
+                    for it in s.workspaces[wi].items {
+                        if it.path != path { next.push(it.clone()) }
+                    }
+                    s.workspaces[wi].items = next
+                    let updated = s.workspaces[wi].clone()
+                    let _ = store_upsert_workspace(s.db_path, move updated)
+                    break
+                }
+            }
+        }
+        .DeleteWorkspace(ws_id) => {
+            close_transient_menus(mut s)
+            store_delete_workspace(s.db_path, ws_id)
+            let next: Vec<cp.core.WorkspaceDef> = []
+            for w in s.workspaces {
+                if w.id != ws_id { next.push(w.clone()) }
+            }
+            s.workspaces = next
+            if s.active_tab == .Workspace(ws_id) {
+                s.active_tab = .Folder
+            }
+        }
+
+        // Bookmarks
+        .SetBookmarkView(mode) => { s.bm_view = mode }
+        .SetBookmarkQuery(q) => { s.bm_query = q }
+        .SelectBookmark(id) => { s.bm_selected_id = .Some(id) }
+        .ToggleBookmarkMenu(id) => {
+            s.bm_menu_id = if s.bm_menu_id == .Some(id) { .None } else { .Some(id) }
+        }
+        .CopyBookmarkUrl(id) => {
+            for b in s.bookmarks {
+                if b.id == id {
+                    s.pending_clipboard_write = .Some(b.url.clone())
+                    push_toast(mut s, "Copied ${b.domain} link", false)
+                    break
+                }
+            }
+            s.bm_menu_id = .None
+        }
+        .ToggleBookmarkFavorite(id) => {
+            for i in 0u64..s.bookmarks.len() {
+                if s.bookmarks[i].id == id {
+                    s.bookmarks[i].favorite = !s.bookmarks[i].favorite
+                    let updated = s.bookmarks[i].clone()
+                    let _ = store_upsert_bookmark(s.db_path, move updated)
+                    break
+                }
+            }
+        }
+        .OpenNewBookmarkModal => {
+            close_transient_menus(mut s)
+            s.bm_modal_open = true
+            s.bm_modal_title = ""
+            s.bm_modal_url = "https://"
+            s.bm_modal_collection = "General"
+            s.bm_modal_tags = ""
+        }
+        .CloseNewBookmarkModal => { s.bm_modal_open = false }
+        .SetBmModalTitle(v) => { s.bm_modal_title = v }
+        .SetBmModalUrl(v) => { s.bm_modal_url = v }
+        .SetBmModalCollection(v) => { s.bm_modal_collection = v }
+        .SetBmModalTags(v) => { s.bm_modal_tags = v }
+        .ConfirmNewBookmark => {
+            let url = s.bm_modal_url.trim()
+            if !url.is_empty() && url != "https://" {
+                let dom = cp.core.url_domain(url)
+                let title = if s.bm_modal_title.trim().is_empty() {
+                    if dom.is_empty() { url.clone() } else { dom.clone() }
+                } else {
+                    s.bm_modal_title.trim()
+                }
+                let tags: Vec<str> = []
+                for raw_t in s.bm_modal_tags.split(",") {
+                    let clean_t = raw_t.trim().replace("#", "")
+                    if !clean_t.is_empty() { tags.push(clean_t) }
+                }
+                let col = if s.bm_modal_collection.trim().is_empty() { "General" } else { s.bm_modal_collection.trim() }
+                let bm = cp.core.BookmarkEntry {
+                    id: 0u64,
+                    title,
+                    url,
+                    domain: dom,
+                    collection: col.clone(),
+                    category: col,
+                    tags,
+                    favorite: false,
+                    summary: "Saved bookmark",
+                    accent_hex: "#8B7CF6",
+                    added_ns: s.now_ns,
+                }
+                let saved = store_upsert_bookmark(s.db_path, move bm)
+                let _ = try s.bookmarks.insert(0u64, saved.clone())
+                recompute_bookmark_collections(mut s)
+                s.bm_modal_open = false
+                push_toast(mut s, "Added bookmark '${saved.title}'", false)
+            }
+        }
+        .PasteUrlAsBookmark => {
+            s.pending_clipboard_read_bookmark = true
+        }
+        .PasteBookmarkText(txt) => {
+            add_bookmark_from_text(mut s, txt)
+        }
+        .DeleteBookmark(id) => {
+            store_delete_bookmark(s.db_path, id)
+            let next: Vec<cp.core.BookmarkEntry> = []
+            for b in s.bookmarks {
+                if b.id != id { next.push(b.clone()) }
+            }
+            s.bookmarks = next
+            recompute_bookmark_collections(mut s)
+        }
+
+        // Smart Clean
+        .RescanSmartClean => {
+            ensure_clean_scanned(mut s)
+            push_toast(mut s, "Storage scan refreshed", false)
+        }
+        .ToggleCleanCandidate(id) => {
+            cleanup_toggle_candidate(mut s, id)
+        }
+        .ToggleCleanExpand(id) => {
+            cleanup_toggle_expand(mut s, id)
+        }
+        .RequestCleanRun(safety) => {
+            s.clean_confirm_safety = safety
+            s.clean_confirm_open = true
+        }
+        .CancelCleanConfirm => { s.clean_confirm_open = false }
+        .ConfirmCleanRun => {
+            let paths = cleanup_selected_paths_for_run(s, s.clean_confirm_safety)
+            s.clean_confirm_open = false
+            if paths.is_empty() {
+                push_toast(mut s, "Nothing selected to clear", false)
+            } else {
+                do_trash_paths(mut s, paths, "Moved clean items to Trash")
+                if s.qa_audit_mode {
+                    ensure_clean_scanned(mut s)
+                } else {
+                    s.pages.clean_rescan_after_trash = true
+                }
+            }
+        }
+
+        // Installed Packages
+        .RescanPackages => {
+            ensure_packages_scanned(mut s)
+            if s.pages.pkg_worker_active {
+                push_toast(mut s, "Scanning installed packages…", false)
+            } else {
+                push_toast(mut s, "Refreshed ${s.pkg_list.len()} packages", false)
+            }
+        }
+        .SetPkgFilter(f) => { s.pkg_filter = f }
+        .SetPkgToolFilter(tf) => { s.pkg_tool_filter = tf }
+        .SetPkgQuery(q) => { s.pkg_query = q }
+        .SelectPkg(idx) => { s.pkg_selected_idx = .Some(idx) }
+        .CopyPkgUninstall(idx) => {
+            let filtered = pages_sorted_filtered_packages(s)
+            if idx < filtered.len() {
+                let cmd = filtered[idx].uninstall_cmd.clone()
+                s.pending_clipboard_write = .Some(cmd.clone())
+                push_toast(mut s, "Copied: ${cmd}", false)
+            }
+        }
+        .ExportPkgList => {
+            let filtered = cp.tools.filter_packages(s.pkg_list, s.pkg_filter, s.pkg_tool_filter, s.pkg_query)
+            let txt = cp.tools.format_packages_export(filtered)
+            let out_dir = if dir_exists(s.settings.downloads_dir) { s.settings.downloads_dir.clone() } else { "/tmp" }
+            let out_path = cp.core.join_path(out_dir, "installed-packages.txt")
+            match try std.sys.write_text(out_path, txt) {
+                .Ok(_) => push_toast(mut s, "Saved -> ${out_path}", false)
+                .Err(e) => push_toast(mut s, "Export failed: ${e.kind}", false)
+            }
+        }
+
+        // AI Agents
+        .RescanAiAgents => {
+            ensure_ai_scanned(mut s)
+            push_toast(mut s, "Refreshed AI agent inspector", false)
+        }
+        .SetAiPeriod(period) => {
+            s.ai_snapshot.period = period
+            ensure_ai_scanned(mut s)
+        }
+        .SelectAiProject(idx) => {
+            s.ai_selected_project_idx = .Some(idx)
+        }
+        .ToggleAiDetail { target, kind } => {
+            if target.is_empty() || (s.ai_detail_target == target && s.ai_detail_kind == kind) {
+                s.ai_detail_target = ""
+                s.ai_detail_kind = ""
+            } else {
+                s.ai_detail_target = target
+                s.ai_detail_kind = kind
+            }
+        }
+        .ToggleAiAllServers => {
+            s.ai_show_all_servers = !s.ai_show_all_servers
+        }
+        .RequestStopAiServer(pid) => {
+            close_transient_menus(mut s)
+            s.ai_confirm_stop_pid = .Some(pid)
+        }
+        .CancelStopAiServer => {
+            s.ai_confirm_stop_pid = .None
+        }
+        .ConfirmStopAiServer => {
+            if s.ai_confirm_stop_pid is .Some(pid) {
+                s.ai_confirm_stop_pid = .None
+                if cp.tools.stop_localhost_server(pid) {
+                    ensure_ai_scanned(mut s)
+                    push_toast(mut s, "Stopped localhost process ${pid}", false)
+                } else {
+                    push_toast(mut s, "Could not stop PID ${pid}", false)
+                }
+            }
+        }
+        .StopAiServer(pid) => {
+            if cp.tools.stop_localhost_server(pid) {
+                ensure_ai_scanned(mut s)
+                push_toast(mut s, "Stopped localhost process ${pid}", false)
+            } else {
+                push_toast(mut s, "Could not stop PID ${pid}", false)
+            }
+        }
+        .OpenAiProjectFolder(path) => {
+            if dir_exists(path) {
+                navigate_pane_to(mut s, s.active_pane_idx, path)
+            }
+        }
+        .OpenAddAiProjectModal => {
+            close_transient_menus(mut s)
+            s.ai_add_project_open = true
+            s.ai_add_project_path = active_pane_path(s)
+        }
+        .CloseAddAiProjectModal => { s.ai_add_project_open = false }
+        .SetAddAiProjectPath(v) => { s.ai_add_project_path = v }
+        .ConfirmAddAiProject => {
+            let p = s.ai_add_project_path.trim()
+            if cp.tools.is_temp_ai_project_path(p) {
+                push_toast(mut s, "Temporary /tmp directories cannot be added as AI projects", false)
+            } else if dir_exists(p) && !s.settings.favorites.contains(p) {
+                s.settings.favorites.push(p.clone())
+                persist_settings(s)
+                ensure_ai_scanned(mut s)
+                push_toast(mut s, "Added project '${cp.core.path_basename(p)}'", false)
+            }
+            s.ai_add_project_open = false
+        }
+
+        // Settings & About This Mac
+        .OpenSettings => {
+            close_transient_menus(mut s)
+            s.status_toast = ""
+            s.toast_can_undo = false
+            s.settings_edit_downloads = false
+            s.settings_tidy.editing_rule_cat = .None
+            refresh_tidy_missing_dests(mut s)
+            devtools_ensure_apps_probed_fs(mut s)
+            s.settings_open = true
+            s.settings_win.needs_open = true
+            s.settings_win.needs_close = false
+        }
+        .CloseSettings => {
+            s.settings_open = false
+            s.settings_edit_downloads = false
+            s.settings_tidy.editing_rule_cat = .None
+            s.settings_win.needs_close = true
+            s.settings_win.needs_open = false
+        }
+        .ToggleTheme => {
+            let next_mode: cp.core.AppearanceMode = if !s.theme.dark { .Dark } else { .Light }
+            settings_apply_appearance_mode(mut s, next_mode)
+        }
+        .SetDownloadsDir(dir) => {
+            s.settings.downloads_dir = dir.trim()
+            persist_settings(s)
+        }
+        .BrowseDownloadsDir => {
+            s.pending_choose_downloads = true
+        }
+        .ToggleEditDownloadsPath => {
+            s.settings_edit_downloads = !s.settings_edit_downloads
+        }
+        .CopyPathText(txt) => {
+            s.pending_clipboard_write = .Some(txt.clone())
+            push_toast(mut s, "Copied path", false)
+        }
+        .SetTerminalApp(app) => {
+            s.settings.terminal_app = app
+            persist_settings(s)
+        }
+        .SetEditorApp(app) => {
+            s.settings.editor_app = app
+            persist_settings(s)
+        }
+        .SetTextScale(sc) => {
+            let clamped = if sc < 0.85 { 0.85 } else if sc > 1.35 { 1.35 } else { sc }
+            s.settings.text_scale = clamped
+            persist_settings(s)
+        }
+        .OpenAboutMac => {
+            close_transient_menus(mut s)
+            s.status_toast = ""
+            s.toast_can_undo = false
+            s.about_mac_open = true
+        }
+        .CloseAboutMac => { s.about_mac_open = false }
+        .Tab(tmsg) => { update_tab_msg(mut s, move tmsg, mut cmds) }
+        .Cloud(cmsg) => { update_cloud_msg(mut s, move cmsg) }
+        .SettingsTidy(stmsg) => { update_settings_tidy_msg(mut s, move stmsg) }
+        .Basics(bmsg) => { update_basics_msg(mut s, move bmsg) }
+        .Devtools(dmsg) => { handle_devtools_msg(mut s, move dmsg, mut cmds) }
+        .CopyJob(cmsg) => { update_copy_job_msg(mut s, move cmsg) }
+        .Pages(pmsg) => { handle_pages_msg(mut s, move pmsg) }
+        .TabExt(tmsg) => { handle_tab_ext_msg(mut s, move tmsg, mut cmds) }
+        .Places(pmsg) => { update_places_msg(mut s, move pmsg) }
+        .SettingsWin(swmsg) => { update_settings_window_msg(mut s, move swmsg) }
+        .ListCols(lmsg) => { handle_list_cols_msg(mut s, lmsg) }
+        .Editor(emsg) => { update_editor_msg(mut s, move emsg) }
+        .Network(nmsg) => { handle_network_msg(mut s, move nmsg) }
+        .Tag(tmsg) => { update_tag_msg(mut s, move tmsg) }
+        .OpenGetInfo { paths } => {
+            close_transient_menus(mut s)
+            get_info_request(mut s, paths)
+        }
+        .GetInfoSelected => {
+            close_transient_menus(mut s)
+            get_info_request(mut s, [])
+        }
+    }
+    capture_pending_undo_fingerprints(mut s)
+    tabs_ext_after_update(mut s, save_session)
+}
+
+// ---------- Native macOS Bridge Flushing (called by main.blood on real frames) ----------
+
+pub fn sync_golden_gate_theme(mut s: AppState) needs { CpGlass } {
+    sync_golden_gate_theme_live(mut s)
+}
+
+pub fn sync_mac_disk_and_model(mut s: AppState) needs { CpMacOs, CpGlass } {
+    sync_golden_gate_theme(mut s)
+    let total_b: u64 = 0u64
+    let free_b: u64 = 0u64
+    let root_bytes = std.bytes.of_str("/")
+    if CpMacOs.disk_stats(root_bytes.view_of(), mut total_b, mut free_b) > 0 && total_b > 0u64 {
+        s.mac_info.disk_total_bytes = total_b
+        s.mac_info.disk_free_bytes = free_b
+        s.disk_breakdown.total_bytes = total_b
+        s.disk_breakdown.free_bytes = free_b
+        s.disk_breakdown.used_bytes = if total_b >= free_b { total_b - free_b } else { 0u64 }
+    }
+    let mbuf = std.Vec.zeroed_u8(256u64)
+    let mlen = CpMacOs.sys_model(mut mbuf.view_of_mut())
+    if mlen > 0 {
+        let label = std.text.from_utf8_lossy(mbuf.view_of()[..mlen.to_u64()]).trim()
+        if !label.is_empty() && label != "Mac" {
+            s.mac_info.model_name = label
+        }
+    }
+}
+
+priv fn format_bytes_macos(bytes: u64) -> str needs { CpMacOs } {
+    let buf = std.Vec.zeroed_u8(64u64)
+    let rc = CpMacOs.format_bytes_native(bytes, mut buf.view_of_mut())
+    if rc > 0 {
+        let s = std.text.from_utf8_lossy(buf.view_of()[..rc.to_u64()]).trim()
+        if !s.is_empty() {
+            return s
+        }
+    }
+    cp.core.format_bytes(bytes)
+}
+
+priv fn assign_macos_sort_ranks(mut entries: Vec<cp.core.FsEntry>) needs { CpMacOs } {
+    let n = entries.len()
+    if n <= 1u64 || n > 1024u64 {
+        return
+    }
+    let names: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        names.push(cp.core.FsEntry.shown_name(entries[i]))
+    }
+    let joined = std.text.join(names, "\n")
+    let jb = std.bytes.of_str(joined)
+    let ranks = Vec.filled<u32>(n, 0u32)
+    let rc = CpMacOs.sort_order(jb.view_of(), mut ranks.view_of_mut())
+    if rc > 0 {
+        let lim = std.num.min(n, rc.to_u64())
+        for i in 0u64..lim {
+            entries[i].sort_rank = ranks[i].to_u64()
+        }
+    }
+}
+
+priv fn sort_tree_slice(
+    entries: Vec<cp.core.FsEntry>,
+    start: u64,
+    end: u64,
+    depth: u64,
+    sort_key: cp.core.SortKey,
+    sort_asc: bool,
+) -> Vec<cp.core.FsEntry> needs { CpMacOs } {
+    if start >= end {
+        return []
+    }
+    let roots: Vec<cp.core.FsEntry> = []
+    let subtrees: Map<str, Vec<cp.core.FsEntry>> = Map.new()
+    let i = start
+    while i < end {
+        let root_ent = entries[i].clone()
+        let sub_start = i + 1u64
+        let sub_end = sub_start
+        while sub_end < end && entries[sub_end].depth > depth {
+            sub_end += 1u64
+        }
+        if sub_end > sub_start {
+            let sorted_kids = sort_tree_slice(entries, sub_start, sub_end, depth + 1u64, sort_key, sort_asc)
+            subtrees.insert(root_ent.path.clone(), move sorted_kids)
+        }
+        roots.push(move root_ent)
+        i = sub_end
+    }
+    assign_macos_sort_ranks(mut roots)
+    let sorted_roots = cp.fs.sort_entries_by(move roots, sort_key, sort_asc)
+    let out: Vec<cp.core.FsEntry> = Vec.with_capacity(end - start)
+    for r in sorted_roots {
+        let rpath = r.path.clone()
+        out.push(r.clone())
+        if subtrees.lookup(rpath) is .Some(kids) {
+            for k in kids {
+                out.push(k.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn enrich_pane_macos_meta(mut s: AppState, idx: u64) -> bool needs { CpMacOs } {
+    if idx >= s.panes.len() || s.panes[idx].macos_meta_done {
+        return false
+    }
+    s.panes[idx].macos_meta_done = true
+    let total = s.panes[idx].entries.len()
+    if total == 0u64 {
+        return false
+    }
+    // Bound synchronous AppKit metadata enrichment so folders with thousands of files stay fast.
+    let enrich_limit = std.num.min(total, 512u64)
+    let out_buf = std.Vec.zeroed_u8(65536u64)
+    let chunk: u64 = 96u64
+    let offset: u64 = 0u64
+    while offset < enrich_limit {
+        let end = std.num.min(offset + chunk, enrich_limit)
+        let paths: Vec<str> = Vec.with_capacity(end - offset)
+        for i in offset..end {
+            paths.push(s.panes[idx].entries[i].path.clone())
+        }
+        let joined = std.text.join(paths, "\n")
+        let pb = std.bytes.of_str(joined)
+        let rc = CpMacOs.batch_meta(pb.view_of(), mut out_buf.view_of_mut())
+        if rc > 0 {
+            let raw = std.text.from_utf8_lossy(out_buf.view_of()[..rc.to_u64()])
+            let lines = raw.split("\n")
+            let count = std.num.min(end - offset, lines.len())
+            for li in 0u64..count {
+                let ln = lines[li]
+                if ln.is_empty() {
+                    continue
+                }
+                let cols = ln.split("\t")
+                if cols.len() < 5u64 {
+                    continue
+                }
+                let ei = offset + li
+                let flags_opt: Option<u64> = try std.num.parse_u64(cols[0])
+                let flags: u64 = flags_opt ?? 0u64
+                let is_app = (flags & 1u64) != 0u64
+                let is_pkg = (flags & 2u64) != 0u64
+                let is_dir = (flags & 4u64) != 0u64
+                let disp = cols[1].trim()
+                let kind = cols[2].trim()
+                let mod_s = cols[3].trim()
+                let size_s = cols[4].trim()
+
+                if is_app {
+                    s.panes[idx].entries[ei].is_app = true
+                    s.panes[idx].entries[ei].is_package = true
+                    s.panes[idx].entries[ei].is_dir = false
+                    s.panes[idx].entries[ei].category = .Application
+                } else if is_pkg {
+                    s.panes[idx].entries[ei].is_package = true
+                    s.panes[idx].entries[ei].is_dir = false
+                } else if is_dir {
+                    s.panes[idx].entries[ei].is_dir = true
+                }
+                if !disp.is_empty() {
+                    s.panes[idx].entries[ei].display_name = disp
+                }
+                if !kind.is_empty() {
+                    s.panes[idx].entries[ei].kind_desc = kind
+                }
+                if !mod_s.is_empty() {
+                    s.panes[idx].entries[ei].modified_str = mod_s
+                }
+                if !size_s.is_empty() && !s.panes[idx].entries[ei].is_dir && !s.panes[idx].entries[ei].is_package {
+                    s.panes[idx].entries[ei].size_str = size_s
+                    s.panes[idx].entries[ei].size_known = true
+                }
+            }
+        }
+        offset = end
+    }
+
+    // Queue or apply non-blocking bundle size only for visible applications and packages.
+    let vis_for_sz = browser_pane_visible_indices(s, idx)
+    for ei in vis_for_sz {
+        if ei < s.panes[idx].entries.len() && (s.panes[idx].entries[ei].is_app || s.panes[idx].entries[ei].is_package) {
+            let bsz: u64 = 0u64
+            let epb = std.bytes.of_str(s.panes[idx].entries[ei].path)
+            if CpMacOs.bundle_size(epb.view_of(), mut bsz) == 1 {
+                s.panes[idx].entries[ei].size_bytes = bsz
+                s.panes[idx].entries[ei].size_known = true
+                s.panes[idx].entries[ei].size_str = format_bytes_macos(bsz)
+            }
+        }
+    }
+
+    if total <= 1024u64 {
+        let cur = s.panes[idx].entries.clone()
+        let resorted = sort_tree_slice(cur, 0u64, cur.len(), 0u64, s.panes[idx].sort_key, s.panes[idx].sort_asc)
+        s.panes[idx].entries = resorted
+    }
+    // Once per listing: a disk read per file is too slow to repeat every turn.
+    let tbuf = std.Vec.zeroed_u8(512u64)
+    for ei in 0u64..std.num.min(32u64, s.panes[idx].entries.len()) {
+        if s.panes[idx].entries[ei].tags.is_empty() {
+            let eb = std.bytes.of_str(s.panes[idx].entries[ei].path)
+            let rc = CpMacOs.read_tags(eb.view_of(), mut tbuf.view_of_mut())
+            if rc > 0 {
+                let raw = std.text.from_utf8_lossy(tbuf.view_of()[..rc.to_u64()])
+                let found_tags: Vec<str> = []
+                for part in raw.split(",") {
+                    let clean = part.trim()
+                    if !clean.is_empty() {
+                        found_tags.push(clean)
+                    }
+                }
+                if !found_tags.is_empty() {
+                    s.panes[idx].entries[ei].tags = found_tags
+                }
+            }
+        }
+    }
+    ensure_pane_icons_queued(mut s, idx)
+    true
+}
+
+pub fn apply_ready_bundle_sizes(mut s: AppState) -> bool needs { CpMacOs } {
+    let any_changed = false
+    for idx in 0u64..s.panes.len() {
+        let pane_changed = false
+        for ei in 0u64..s.panes[idx].entries.len() {
+            if (s.panes[idx].entries[ei].is_app || s.panes[idx].entries[ei].is_package) && !s.panes[idx].entries[ei].size_known {
+                let bsz: u64 = 0u64
+                let pb = std.bytes.of_str(s.panes[idx].entries[ei].path)
+                if CpMacOs.bundle_size(pb.view_of(), mut bsz) == 1 {
+                    s.panes[idx].entries[ei].size_bytes = bsz
+                    s.panes[idx].entries[ei].size_known = true
+                    s.panes[idx].entries[ei].size_str = format_bytes_macos(bsz)
+                    pane_changed = true
+                    any_changed = true
+                }
+            }
+        }
+        if pane_changed && s.panes[idx].sort_key == .Size && s.panes[idx].entries.len() <= 1024u64 {
+            let cur = s.panes[idx].entries.clone()
+            s.panes[idx].entries = sort_tree_slice(cur, 0u64, cur.len(), 0u64, s.panes[idx].sort_key, s.panes[idx].sort_asc)
+        }
+    }
+    any_changed
+}
+
+pub fn flush_pending_macos_ops(
+    mut s: AppState,
+    mut sh: ui.Window,
+) -> bool needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, CpMacOs, CpGlass, CpSettings, CpTags, CpSafeSave } {
+    let any_visual_update = false
+    if s.pending_theme_sync is .Some(_) {
+        s.pending_theme_sync = .None
+        settings_sync_system_appearance_live(mut s)
+        any_visual_update = true
+    }
+
+    // Before enrichment, so a tag just removed is not read back from disk.
+    if s.pending_tag_update is .Some((p, tags_csv)) {
+        let pb = std.bytes.of_str(p)
+        let tb = std.bytes.of_str(tags_csv)
+        let _ = CpMacOs.set_tags(pb.view_of(), tb.view_of())
+        s.pending_tag_update = .None
+    }
+    tags_flush_disk_ops(mut s)
+    if tags_hydrate_pending_from_disk(mut s) {
+        any_visual_update = true
+    }
+    flush_undo_macos_ops(mut s)
+    s.list_cols.reduce_motion = CpMacOs.reduce_motion() != 0
+    if std.mem.take(mut s.list_cols.pending_col_menu) is .Some((mx, my)) {
+        let _ = CpMacOs.show_column_menu(s.mac_cg_wid, mx, my, list_cols_checked_mask(s))
+        any_visual_update = true
+    }
+
+    mem_hydrate_active_panes(mut s)
+    if mem_flush_lifecycle(mut s, mut sh) {
+        any_visual_update = true
+    }
+
+    // Metadata, iCloud status, custom icons, thumbnails, and inspector previews are all handled
+    // asynchronously off the main thread by `flush_cloud_runtime`.
+    s.pending_file_icons.clear()
+    s.pending_pdf_thumbs.clear()
+
+    flush_pending_image_uploads(mut s, mut sh)
+    flush_markdown_images(mut s, mut sh)
+
+    if !s.mac_traffic_lights_ok {
+        let wid: i32 = 0
+        let cx: f32 = 0.0
+        let zr: f32 = 0.0
+        let my: f32 = 0.0
+        if CpMacOs.window_metrics(mut wid, mut cx, mut zr, mut my) > 0 {
+            s.mac_cg_wid = wid
+            s.mac_traffic_zoom_right = zr
+            s.mac_traffic_max_y = my
+            s.mac_traffic_lights_ok = cx >= 0.0 && zr > cx && zr <= TRAFFIC_LIGHT_SAFE_W && my <= TRAFFIC_LIGHT_SAFE_H
+        }
+    }
+
+    if s.pending_choose_downloads {
+        s.pending_choose_downloads = false
+        let init_b = std.bytes.of_str(s.settings.downloads_dir)
+        let out_b = std.Vec.zeroed_u8(2048u64)
+        let rc = CpMacOs.choose_folder(init_b.view_of(), mut out_b.view_of_mut())
+        if rc > 0 {
+            let picked = std.text.from_utf8_lossy(out_b.view_of()[..rc.to_u64()]).trim()
+            if !picked.is_empty() && dir_exists(picked) {
+                s.settings.downloads_dir = picked
+                persist_settings(s)
+                push_toast(mut s, "Updated Downloads folder", false)
+            }
+        }
+    }
+
+    if s.settings_tidy.pending_choose_rule_cat is .Some(cat) {
+        s.settings_tidy.pending_choose_rule_cat = .None
+        let cur_rule = cp.fs.resolve_tidy_rule(cat, s.settings.tidy_rules)
+        let init_dir = if cur_rule.kind == .CustomFolder && dir_exists(cur_rule.target) {
+            cur_rule.target.clone()
+        } else {
+            s.settings.downloads_dir.clone()
+        }
+        let init_b = std.bytes.of_str(init_dir)
+        let out_b = std.Vec.zeroed_u8(2048u64)
+        let rc = CpMacOs.choose_folder(init_b.view_of(), mut out_b.view_of_mut())
+        if rc > 0 {
+            let picked = std.text.from_utf8_lossy(out_b.view_of()[..rc.to_u64()]).trim()
+            apply_chosen_tidy_folder(mut s, cat, picked)
+            any_visual_update = true
+        }
+    }
+
+    if flush_basics_macos_ops(mut s) {
+        any_visual_update = true
+    }
+    if flush_editor_macos_ops(mut s) {
+        any_visual_update = true
+    }
+
+    if s.pending_clipboard_write is .Some(txt) {
+        if !s.qa_audit_mode {
+            let _ = sh.clipboard_write(txt)
+        }
+        s.pending_clipboard_write = .None
+    }
+
+    if s.pending_clipboard_read_bookmark {
+        s.pending_clipboard_read_bookmark = false
+        if !s.qa_audit_mode {
+            if sh.clipboard_read() is .Some(txt) {
+                add_bookmark_from_text(mut s, txt)
+            } else {
+                push_toast(mut s, "Clipboard empty", false)
+            }
+        }
+    }
+
+    if s.pending_open_external is .Some(p) {
+        if !s.qa_audit_mode {
+            let b = std.bytes.of_str(p)
+            let _ = CpMacOs.open_file(b.view_of())
+        }
+        s.pending_open_external = .None
+    }
+
+    if s.pending_reveal_path is .Some(p) {
+        if !s.qa_audit_mode {
+            let b = std.bytes.of_str(p)
+            let _ = CpMacOs.reveal_file(b.view_of())
+        }
+        s.pending_reveal_path = .None
+    }
+
+    if s.pending_open_with is .Some((p, app)) {
+        if !s.qa_audit_mode {
+            let pb = std.bytes.of_str(p)
+            let ab = std.bytes.of_str(app)
+            if CpSettings.open_with_app(pb.view_of(), ab.view_of()) <= 0 {
+                let _ = CpMacOs.open_with_app(pb.view_of(), ab.view_of())
+            }
+        }
+        s.pending_open_with = .None
+    }
+
+    if s.pending_open_special is .Some(kind) {
+        let kb = std.bytes.of_str(kind)
+        let _ = CpMacOs.open_special(kb.view_of())
+        s.pending_open_special = .None
+    }
+
+    if !s.pending_trash_paths.is_empty() {
+        let paths = std.mem.take(mut s.pending_trash_paths)
+        let ops: Vec<cp.core.UndoFileOp> = []
+        let fallback_paths: Vec<str> = []
+        let unrecoverable_count: u64 = 0u64
+        let out_buf = std.Vec.zeroed_u8(2048u64)
+        for src in paths {
+            let sb = std.bytes.of_str(src)
+            let rc = CpMacOs.trash_file(sb.view_of(), mut out_buf.view_of_mut())
+            if rc > 0 {
+                let trashed = std.text.from_utf8_lossy(out_buf.view_of()[..rc.to_u64()])
+                ops.push(.Trash { original: src.clone(), trashed })
+            } else if rc == 0 {
+                // Trashed without a recoverable Trash URL — never advertise undo when recovery is impossible.
+                unrecoverable_count += 1u64
+            } else {
+                fallback_paths.push(src.clone())
+            }
+        }
+        if !fallback_paths.is_empty() {
+            if (try cp.fs.trash_entries_local(fallback_paths, local_trash_dir(s), s.now_ns)) is .Ok(frec) {
+                for op in frec.ops {
+                    ops.push(op.clone())
+                }
+            }
+        }
+        if !ops.is_empty() {
+            let cnt = ops.len()
+            let label = if cnt == 1u64 {
+                match ops[0] {
+                    .Trash { original, .. } => "Move \"${cp.core.path_basename(original)}\" to Trash"
+                    _ => "Move 1 item to Trash"
+                }
+            } else {
+                "Move ${cnt} items to Trash"
+            }
+            push_undo(mut s, cp.core.UndoRecord {
+                id: 0u64,
+                label,
+                ops: move ops,
+                created_ns: s.now_ns,
+            })
+            capture_pending_undo_fingerprints(mut s)
+            refresh_all_panes(mut s)
+            push_toast(mut s, "Moved ${cnt} item(s) to Trash", true)
+        } else if unrecoverable_count > 0u64 {
+            refresh_all_panes(mut s)
+            push_toast(mut s, "Removed ${unrecoverable_count} item(s) (cannot be undone)", false)
+        }
+        flush_undo_macos_ops(mut s)
+        if s.pages.clean_rescan_after_trash {
+            s.pages.clean_rescan_after_trash = false
+            cleanup_schedule_scan(mut s)
+        }
+    }
+
+    let wops = std.mem.take(mut s.pending_window_ops)
+    for op in wops {
+        match op {
+            .Resize { w, h, .. } => {
+                sh.set_logical_size(w, h)
+            }
+            .SetCursor { cursor, .. } => {
+                let _ = sh.set_cursor(cursor)
+            }
+        }
+    }
+    any_visual_update
+}

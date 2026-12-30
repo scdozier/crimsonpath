@@ -1,0 +1,155 @@
+namespace crimsonpath
+
+priv fn qa1_test_on(mut s: AppState, move msg: AppMsg, move c: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    update(mut s, move msg, mut c)
+    c
+}
+
+priv fn qa1_render_audit(s: AppState) {
+    let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    assert shell.quads > 0u64
+    assert run_layout_audit(s).is_empty()
+}
+
+test "qa1: search_match_workspaces and global_search format dates in local timezone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_qa1_tz")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let db = cp.core.join_path(root, "tz.db")
+        let work = cp.core.join_path(root, "work")
+        std.sys.Fs.make_dir_all(work)?
+
+        // 2026-12-29T01:30:00Z -> Dec 28, 2026 in UTC-5 (EST), Dec 29, 2026 in UTC.
+        let utc_midnight_ns: i64 = 1_798_507_800_000_000_000i64
+        let s = open_app_state(db, work, utc_midnight_ns, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenNewWorkspaceModal, mut cmds)
+        update(mut s, .SetWsModalName("MidnightWS"), mut cmds)
+        update(mut s, .ConfirmNewWorkspace, mut cmds)
+        s.workspaces[0u64].updated_ns = utc_midnight_ns
+        s.local_tz = cp.core.LocalTimeZone.from_fixed_offset(-18000i64)
+        s.search_query = "MidnightWS"
+
+        let hits = search_match_workspaces(s)
+        assert hits.len() == 1u64
+        assert hits[0u64].date_str == "Dec 28, 2026"
+
+        // global_search uses system /etc/localtime rather than UTC format_date_ns
+        let etc_tz = cp.core.LocalTimeZone.load_from_etc()
+        let expected_etc = cp.core.format_date_ns_in_tz(utc_midnight_ns, etc_tz)
+        let ghits = cp.fs.global_search([work.clone()], "MidnightWS", s.workspaces, [], 20u64)
+        assert ghits.len() >= 1u64
+        assert ghits[0u64].date_str == expected_etc
+    }
+}
+
+test "qa1: context menus render cleanly in short windows and omit real-dir actions in Trash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_qa1_ctx")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let db = cp.core.join_path(root, "qa1.db")
+        let work = cp.core.join_path(root, "work")
+        let sub = cp.core.join_path(work, "folder")
+        let pkg = cp.core.join_path(work, "Demo.app")
+        let f_pdf = cp.core.join_path(work, "sample.pdf")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(pkg)?
+        std.sys.write_text(f_pdf, "%PDF-1.4\n")?
+
+        let s = open_app_state(db, work, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(work.clone()), mut cmds)
+        for i in 0u64..6u64 {
+            update(mut s, .OpenNewWorkspaceModal, mut cmds)
+            update(mut s, .SetWsModalName("WS ${i}"), mut cmds)
+            update(mut s, .ConfirmNewWorkspace, mut cmds)
+        }
+        update(mut s, .SelectTab(.Folder), mut cmds)
+        s.win_w = 920.0
+        s.win_h = 480.0
+
+        // File, folder, and package context menus in short window with 6 workspaces
+        update(mut s, .OpenContextMenuFor { path: f_pdf.clone(), x: 240.0, y: 120.0 }, mut cmds)
+        qa1_render_audit(s)
+        update(mut s, .OpenContextMenuFor { path: sub.clone(), x: 240.0, y: 380.0 }, mut cmds)
+        qa1_render_audit(s)
+        s.theme = Theme.dark()
+        update(mut s, .OpenContextMenuFor { path: pkg.clone(), x: 240.0, y: 420.0 }, mut cmds)
+        qa1_render_audit(s)
+        update(mut s, .CloseContextMenu, mut cmds)
+
+        // Empty-space menu in writable folder vs Trash virtual view
+        s.theme = Theme.light()
+        update(mut s, .Import(.OpenFolderContextMenu { pane: 0u64, x: 200.0, y: 200.0 }), mut cmds)
+        qa1_render_audit(s)
+        update(mut s, .Import(.CloseFolderContextMenu), mut cmds)
+
+        update(mut s, .OpenLocation("finder://trash"), mut cmds)
+        assert is_virtual_finder_path(active_pane_path(s))
+        assert !device_import_can_offer(s)
+        update(mut s, .Import(.OpenFolderContextMenu { pane: 0u64, x: 200.0, y: 200.0 }), mut cmds)
+        qa1_render_audit(s)
+    }
+}
+
+test "qa1: Cmd+1..4 switch view mode and undo keys stay suppressed while text field or folder menu is active" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_qa1_keys")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let db = cp.core.join_path(root, "qa1_keys.db")
+        let work = cp.core.join_path(root, "work")
+        std.sys.Fs.make_dir_all(work)?
+
+        let s = open_app_state(db, work, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(work.clone()), mut cmds)
+        // Create one folder so undo_stack is non-empty
+        update(mut s, .OpenNewFolderModal, mut cmds)
+        update(mut s, .SetNewFolderName("KeepMe"), mut cmds)
+        update(mut s, .ConfirmNewFolder, mut cmds)
+        let kept = cp.core.join_path(work, "KeepMe")
+        assert std.sys.Fs.exists(kept)? && s.undo_stack.len() == 1u64
+
+        let sess = ui.Session.open<AppMsg>(4096u64, 1280.0, 820.0)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        // Cmd+2 -> List, Cmd+3 -> GroupByKind, Cmd+4 -> GroupByDate, Cmd+1 -> Grid
+        let cmd = ui.Mods { cmd: true }
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 50u32 }, mods: cmd }, draw_app, qa1_test_on)
+        assert s.panes[0u64].view_mode == .List
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 51u32 }, mods: cmd }, draw_app, qa1_test_on)
+        assert s.panes[0u64].view_mode == .GroupByKind
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 52u32 }, mods: cmd }, draw_app, qa1_test_on)
+        assert s.panes[0u64].view_mode == .GroupByDate
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 49u32 }, mods: cmd }, draw_app, qa1_test_on)
+        assert s.panes[0u64].view_mode == .Grid
+
+        // While text_field_focused is true, Cmd+Z / Ctrl+Z must NOT undo file operations.
+        s.undo.text_field_focused = true
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 122u32 }, mods: cmd }, draw_app, qa1_test_on)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 122u32 }, mods: ui.Mods { ctrl: true } }, draw_app, qa1_test_on)
+        assert std.sys.Fs.exists(kept)? && s.undo_stack.len() == 1u64
+
+        // While folder empty-space menu is open, Cmd+Z must also stay suppressed.
+        s.undo.text_field_focused = false
+        s.import_state.folder_menu_open = true
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 122u32 }, mods: cmd }, draw_app, qa1_test_on)
+        assert std.sys.Fs.exists(kept)? && s.undo_stack.len() == 1u64
+    }
+}

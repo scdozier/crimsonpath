@@ -1,0 +1,1859 @@
+namespace crimsonpath
+
+pub const LIST_COL_META_CACHE_MAX: u64 = 1024u64
+pub const LIST_COL_HEADER_H: f32 = 24.0
+pub const LIST_COL_REVEAL_MAX_ROWS: u64 = 20u64
+pub const LIST_COL_CLOSE_SETTLE_NS: i64 = 180_000_000i64
+
+pub const LAZY_COL_CREATED: u32 = 1u32
+pub const LAZY_COL_ADDED: u32 = 2u32
+pub const LAZY_COL_LAST_OPENED: u32 = 4u32
+pub const LAZY_COL_VERSION: u32 = 8u32
+pub const LAZY_COL_COMMENTS: u32 = 16u32
+pub const LAZY_COL_TAGS: u32 = 32u32
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ListColId {
+    Name
+    DateModified
+    DateCreated
+    DateLastOpened
+    DateAdded
+    Size
+    Kind
+    Version
+    Comments
+    Tags
+    CloudStatus
+}
+
+pub fn ListColId.to_key(c: ListColId) -> str {
+    match c {
+        .Name => "name"
+        .DateModified => "date_modified"
+        .DateCreated => "date_created"
+        .DateLastOpened => "date_last_opened"
+        .DateAdded => "date_added"
+        .Size => "size"
+        .Kind => "kind"
+        .Version => "version"
+        .Comments => "comments"
+        .Tags => "tags"
+        .CloudStatus => "cloud_status"
+    }
+}
+
+pub fn ListColId.from_key(k: str) -> Option<ListColId> {
+    match k {
+        "name" => .Some(.Name)
+        "date_modified" => .Some(.DateModified)
+        "date_created" => .Some(.DateCreated)
+        "date_last_opened" => .Some(.DateLastOpened)
+        "date_added" => .Some(.DateAdded)
+        "size" => .Some(.Size)
+        "kind" => .Some(.Kind)
+        "version" => .Some(.Version)
+        "comments" => .Some(.Comments)
+        "tags" => .Some(.Tags)
+        "cloud_status" | "icloud" => .Some(.CloudStatus)
+        _ => .None
+    }
+}
+
+pub fn ListColId.from_menu_tag(tag: i32) -> Option<ListColId> {
+    match tag {
+        1 => .Some(.DateModified)
+        2 => .Some(.DateCreated)
+        3 => .Some(.DateLastOpened)
+        4 => .Some(.DateAdded)
+        5 => .Some(.Size)
+        6 => .Some(.Kind)
+        7 => .Some(.Version)
+        8 => .Some(.Comments)
+        9 => .Some(.Tags)
+        10 => .Some(.CloudStatus)
+        _ => .None
+    }
+}
+
+pub fn ListColId.menu_bit(c: ListColId) -> u32 {
+    match c {
+        .DateModified => 1u32 << 0u32
+        .DateCreated => 1u32 << 1u32
+        .DateLastOpened => 1u32 << 2u32
+        .DateAdded => 1u32 << 3u32
+        .Size => 1u32 << 4u32
+        .Kind => 1u32 << 5u32
+        .Version => 1u32 << 6u32
+        .Comments => 1u32 << 7u32
+        .Tags => 1u32 << 8u32
+        .CloudStatus => 1u32 << 9u32
+        .Name => 0u32
+    }
+}
+
+pub fn ListColId.canonical_rank(c: ListColId) -> u64 {
+    match c {
+        .Name => 0u64
+        .CloudStatus => 1u64
+        .DateModified => 2u64
+        .DateCreated => 3u64
+        .DateLastOpened => 4u64
+        .DateAdded => 5u64
+        .Size => 6u64
+        .Kind => 7u64
+        .Version => 8u64
+        .Comments => 9u64
+        .Tags => 10u64
+    }
+}
+
+pub fn ListColId.label(c: ListColId) -> str {
+    match c {
+        .Name => "Name"
+        .DateModified => "Date Modified"
+        .DateCreated => "Date Created"
+        .DateLastOpened => "Date Last Opened"
+        .DateAdded => "Date Added"
+        .Size => "Size"
+        .Kind => "Kind"
+        .Version => "Version"
+        .Comments => "Comments"
+        .Tags => "Tags"
+        .CloudStatus => "iCloud Status"
+    }
+}
+
+pub fn ListColId.sort_key(c: ListColId) -> cp.core.SortKey {
+    match c {
+        .Name => .Name
+        .DateModified => .DateModified
+        .DateCreated => .DateCreated
+        .DateLastOpened => .DateLastOpened
+        .DateAdded => .DateAdded
+        .Size => .Size
+        .Kind => .Kind
+        .Version => .Version
+        .Comments => .Comments
+        .Tags => .Tags
+        .CloudStatus => .CloudStatus
+    }
+}
+
+pub fn ListColId.align_right(c: ListColId) -> bool {
+    c == .Size
+}
+
+pub fn ListColId.default_width(c: ListColId) -> f32 {
+    match c {
+        .Name => 280.0
+        .DateModified => 144.0
+        .DateCreated => 144.0
+        .DateLastOpened => 144.0
+        .DateAdded => 144.0
+        .Size => 76.0
+        .Kind => 116.0
+        .Version => 74.0
+        .Comments => 142.0
+        .Tags => 118.0
+        .CloudStatus => 92.0
+    }
+}
+
+pub fn ListColId.min_width(c: ListColId) -> f32 {
+    match c {
+        .Name => 120.0
+        .Size | .Version => 58.0
+        .CloudStatus => 74.0
+        _ => 76.0
+    }
+}
+
+pub fn ListColId.max_width(c: ListColId) -> f32 {
+    match c {
+        .Size | .Version | .CloudStatus => 260.0
+        _ => 520.0
+    }
+}
+
+pub fn ListColId.lazy_bit(c: ListColId) -> u32 {
+    match c {
+        .DateCreated => LAZY_COL_CREATED
+        .DateAdded => LAZY_COL_ADDED
+        .DateLastOpened => LAZY_COL_LAST_OPENED
+        .Version => LAZY_COL_VERSION
+        .Comments => LAZY_COL_COMMENTS
+        .Tags => LAZY_COL_TAGS
+        _ => 0u32
+    }
+}
+
+pub fn list_cols_default_non_name() -> Vec<ListColId> {
+    [.DateModified, .Size, .Kind]
+}
+
+pub fn list_cols_all_toggleable() -> Vec<ListColId> {
+    [
+        .DateModified,
+        .DateCreated,
+        .DateLastOpened,
+        .DateAdded,
+        .Size,
+        .Kind,
+        .Version,
+        .Comments,
+        .Tags,
+        .CloudStatus,
+    ]
+}
+
+@derive(Eq, Show)
+pub struct LazyColMeta {
+    pub created_ns: i64 = 0i64
+    pub added_ns: i64 = 0i64
+    pub last_opened_ns: i64 = 0i64
+    pub version: str = ""
+    pub comments: str = ""
+    pub tags: Vec<str> = []
+    pub fetched_mask: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct ClosingDirAnim {
+    pub pane_idx: u64 = 0u64
+    pub path: str = ""
+    pub started_ns: i64 = 0i64
+}
+
+pub struct ListColumnsState {
+    // Bounded LRU cache for lazy Finder column metadata (only populated for visible lazy columns)
+    pub meta_cache: Map<str, LazyColMeta> = Map.new()
+    pub meta_order: Vec<str> = []
+    pub colmeta_gen: u64 = 0u64
+    pub colmeta_inflight_gen: u64 = 0u64
+    pub colmeta_inflight_mask: u32 = 0u32
+    pub colmeta_inflight_paths: Vec<str> = []
+    pub colmeta_requested_mask: Map<str, u32> = Map.new()
+
+    // Smooth column divider drag state
+    pub drag_active: bool = false
+    pub drag_target_col: ListColId = .DateModified
+    pub drag_invert: bool = false
+    pub drag_start_x: f32 = 0.0
+    pub drag_start_w: f32 = 156.0
+
+    // Native column header right-click NSMenu deferred request
+    pub pending_col_menu: Option<(f32, f32)> = .None
+
+    // Smooth zero-wasted-I/O single-folder expand & collapse state
+    pub expand_gen: u64 = 0u64
+    pub expand_inflight_gen: u64 = 0u64
+    pub expand_pane_idx: u64 = 0u64
+    pub expand_target_path: str = ""
+    pub expand_parent_depth: u64 = 0u64
+    pub expand_accum: Vec<cp.core.FsEntry> = []
+    pub pending_expand_start: Option<(u64, str, u64, bool)> = .None
+    pub closing_dirs: Vec<ClosingDirAnim> = []
+    pub reduce_motion: bool = false
+
+    // Diagnostic counters used by tests & QA verification
+    pub expand_disk_reads: u64 = 0u64
+    pub collapse_disk_reads: u64 = 0u64
+    pub lazy_meta_batches_started: u64 = 0u64
+}
+
+pub enum ListColsMsg {
+    OpenColumnMenu { x: f32, y: f32 }
+    ToggleColumn(ListColId)
+    ToggleColumnByTag(i32)
+    DragColumnDivider { target_col: ListColId, invert: bool, ev: ui.DragEvent }
+    AutoFitColumn { pane: u64, col: ListColId }
+    MoveColumn { col: ListColId, delta: i32 }
+    SetColumnWidth { col: ListColId, width: f32 }
+    ResetColumns
+}
+
+// ---------- Column Visibility, Order & Width Persistence Helpers ----------
+
+pub fn list_cols_visible(s: AppState) -> Vec<ListColId> {
+    let out: Vec<ListColId> = [.Name]
+    if s.settings.visible_columns.is_empty() {
+        if s.cloud.show_cloud_column {
+            out.push(.CloudStatus)
+        }
+        for c in list_cols_default_non_name() {
+            out.push(c)
+        }
+        return out
+    }
+    let has_cloud = false
+    for k in s.settings.visible_columns {
+        if ListColId.from_key(k) is .Some(cid) {
+            if cid != .Name && !out.contains(cid) {
+                if cid == .CloudStatus { has_cloud = true }
+                out.push(cid)
+            }
+        }
+    }
+    if s.cloud.show_cloud_column && !has_cloud {
+        out.push(.CloudStatus)
+    }
+    out
+}
+
+pub fn list_cols_checked_mask(s: AppState) -> u32 {
+    let mask: u32 = 0u32
+    for c in list_cols_visible(s) {
+        mask |= ListColId.menu_bit(c)
+    }
+    mask
+}
+
+pub fn list_cols_visible_lazy_mask(s: AppState) -> u32 {
+    let mask: u32 = 0u32
+    for c in list_cols_visible(s) {
+        mask |= ListColId.lazy_bit(c)
+    }
+    mask
+}
+
+pub fn list_cols_clamp_width(col: ListColId, w: f32) -> f32 {
+    if !std.f32.is_finite(w) || w <= 0.0 {
+        return ListColId.default_width(col)
+    }
+    std.num.clamp(w, ListColId.min_width(col), ListColId.max_width(col))
+}
+
+pub fn list_cols_width(s: AppState, col: ListColId) -> f32 {
+    let key = ListColId.to_key(col)
+    for cw in s.settings.column_widths {
+        if cw.col == key && cw.width > 0.0 {
+            return list_cols_clamp_width(col, cw.width)
+        }
+    }
+    ListColId.default_width(col)
+}
+
+pub fn list_cols_set_width_in_settings(mut settings: cp.core.AppSettings, col: ListColId, width: f32) {
+    let key = ListColId.to_key(col)
+    let clamped = list_cols_clamp_width(col, width)
+    for i in 0u64..settings.column_widths.len() {
+        if settings.column_widths[i].col == key {
+            settings.column_widths[i].width = clamped
+            return
+        }
+    }
+    settings.column_widths.push(cp.core.ColumnWidthEntry { col: key, width: clamped })
+}
+
+priv fn ensure_visible_cols_materialized(mut s: AppState) {
+    if s.settings.visible_columns.is_empty() {
+        let keys: Vec<str> = []
+        if s.cloud.show_cloud_column {
+            keys.push(ListColId.to_key(.CloudStatus))
+        }
+        for c in list_cols_default_non_name() {
+            keys.push(ListColId.to_key(c))
+        }
+        s.settings.visible_columns = keys
+    }
+}
+
+pub fn list_cols_toggle_column(mut s: AppState, col: ListColId) needs { std.sys.Fs } {
+    if col == .Name {
+        return
+    }
+    ensure_visible_cols_materialized(mut s)
+    let key = ListColId.to_key(col)
+    if s.settings.visible_columns.contains(key) {
+        let next: Vec<str> = []
+        for k in s.settings.visible_columns {
+            if k != key { next.push(k.clone()) }
+        }
+        // Keep at least an explicit sentinel or allow Name-only cleanly:
+        // If user hides every extra column, keep "name" sentinel so empty doesn't reset to defaults.
+        if next.is_empty() {
+            next.push("name")
+        }
+        s.settings.visible_columns = next
+        if col == .CloudStatus {
+            s.cloud.show_cloud_column = false
+        }
+    } else {
+        // Insert in Finder's canonical column order while preserving custom order of existing columns
+        let rank = ListColId.canonical_rank(col)
+        let next: Vec<str> = []
+        let inserted = false
+        for k in s.settings.visible_columns {
+            if k == "name" { continue }
+            if !inserted {
+                if ListColId.from_key(k) is .Some(existing) {
+                    if ListColId.canonical_rank(existing) > rank {
+                        next.push(key.clone())
+                        inserted = true
+                    }
+                }
+            }
+            next.push(k.clone())
+        }
+        if !inserted {
+            next.push(key.clone())
+        }
+        s.settings.visible_columns = next
+        if col == .CloudStatus {
+            s.cloud.show_cloud_column = true
+        }
+    }
+    persist_settings(s)
+    // If a lazy column was just enabled, trigger fresh lazy scheduling on next flush
+    if ListColId.lazy_bit(col) != 0u32 {
+        s.list_cols.colmeta_inflight_gen = 0u64
+    }
+}
+
+pub fn list_cols_move_column(mut s: AppState, col: ListColId, delta: i32) needs { std.sys.Fs } {
+    if col == .Name || delta == 0 {
+        return
+    }
+    ensure_visible_cols_materialized(mut s)
+    let key = ListColId.to_key(col)
+    let clean: Vec<str> = []
+    for k in s.settings.visible_columns {
+        if k != "name" { clean.push(k.clone()) }
+    }
+    let idx_opt: Option<u64> = .None
+    for i in 0u64..clean.len() {
+        if clean[i] == key {
+            idx_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = idx_opt else { return }
+    let target: i64 = idx.to_i64() + delta.to_i64()
+    if target < 0i64 || target >= clean.len().to_i64() {
+        return
+    }
+    let ti = target.to_u64()
+    let tmp = clean[idx].clone()
+    clean[idx] = clean[ti].clone()
+    clean[ti] = tmp
+    s.settings.visible_columns = clean
+    persist_settings(s)
+}
+
+pub const LIST_COL_INSET: f32 = 10.0
+pub const LIST_GROUP_INSET: f32 = 8.0
+priv const LIST_COL_DIVIDER_W: f32 = 7.0
+priv const LIST_NAME_LEAD: f32 = 2.0
+priv const LIST_NAME_GAP: f32 = 5.0
+priv const LIST_DISCLOSURE_W: f32 = 18.0
+priv const LIST_ART_W: f32 = 16.0
+
+pub struct ListColsLayout {
+    pub cols: Vec<ListColId>
+    pub widths: Vec<f32>
+    pub tracks: Vec<ui.GridTrack>
+}
+
+pub fn list_cols_layout(s: AppState, pane_w: f32, inset: f32) -> ListColsLayout {
+    let vis = list_cols_visible(s)
+    let avail = std.num.max(0.0, pane_w - 2.0 * inset)
+    let min_name_w = std.num.min(185.0, avail * 0.32)
+    let sum_fixed: f32 = 0.0
+    for c in vis {
+        if c != .Name {
+            sum_fixed += list_cols_width(s, c)
+        }
+    }
+    let max_fixed = avail - min_name_w
+    let scale = if sum_fixed > max_fixed { max_fixed / sum_fixed } else { 1.0 }
+    let widths: Vec<f32> = Vec.with_capacity(vis.len())
+    let name_w = avail - sum_fixed * scale
+    let tracks: Vec<ui.GridTrack> = Vec.with_capacity(vis.len())
+    for c in vis {
+        let w = if c == .Name { name_w } else { list_cols_width(s, c) * scale }
+        widths.push(w)
+        tracks.push(.Fixed { pt: w })
+    }
+    ListColsLayout { cols: vis, widths, tracks }
+}
+
+pub fn list_cols_grid_tracks(s: AppState) -> Vec<ui.GridTrack> {
+    let (pane_w, _) = browser_pane_viewport(s, s.active_pane_idx)
+    list_cols_layout(s, pane_w, LIST_COL_INSET).tracks
+}
+
+priv fn list_cols_divider_width(layout: ListColsLayout, ci: u64) -> f32 {
+    if layout.cols.len() > 1u64 { std.num.min(LIST_COL_DIVIDER_W, layout.widths[ci] * 0.25) } else { 0.0 }
+}
+
+pub fn list_cols_cell_insets(layout: ListColsLayout, ci: u64) -> ui.Insets {
+    let col = layout.cols[ci]
+    let left = if col == .Name {
+        LIST_NAME_LEAD + LIST_DISCLOSURE_W + LIST_ART_W + 2.0 * LIST_NAME_GAP
+    } else {
+        8.0
+    }
+    let right = (if ListColId.align_right(col) { 10.0 } else { 6.0 }) + list_cols_divider_width(layout, ci)
+    ui.Insets { left, right, top: 0.0, bottom: 0.0, specified: true }
+}
+
+pub fn list_cols_text_width(layout: ListColsLayout, ci: u64) -> f32 {
+    let pad = list_cols_cell_insets(layout, ci)
+    std.num.max(0.0, layout.widths[ci] - pad.left - pad.right)
+}
+
+// ---------- Bounded Lazy Metadata Cache ----------
+
+pub fn list_cols_meta_lookup(s: AppState, path: str) -> Option<LazyColMeta> {
+    s.list_cols.meta_cache.lookup(path)
+}
+
+pub fn list_cols_meta_put(mut s: AppState, path: str, move meta: LazyColMeta) {
+    if !s.list_cols.meta_cache.contains(path) {
+        if s.list_cols.meta_order.len() >= LIST_COL_META_CACHE_MAX {
+            let evict = std.num.min(128u64, s.list_cols.meta_order.len())
+            let kept: Vec<str> = Vec.with_capacity(s.list_cols.meta_order.len() - evict)
+            for i in 0u64..s.list_cols.meta_order.len() {
+                if i < evict {
+                    let old_k = s.list_cols.meta_order[i]
+                    let _ = s.list_cols.meta_cache.remove(old_k)
+                    let _ = s.list_cols.colmeta_requested_mask.remove(old_k)
+                } else {
+                    kept.push(s.list_cols.meta_order[i].clone())
+                }
+            }
+            s.list_cols.meta_order = kept
+        }
+        s.list_cols.meta_order.push(path.clone())
+    }
+    s.list_cols.meta_cache.insert(path.clone(), move meta)
+}
+
+pub fn list_cols_on_memory_pressure(mut s: AppState, aggressive: bool) {
+    let limit = if aggressive { 128u64 } else { 384u64 }
+    if s.list_cols.meta_order.len() > limit {
+        let drop_n = s.list_cols.meta_order.len() - limit
+        let kept: Vec<str> = Vec.with_capacity(limit)
+        for i in 0u64..s.list_cols.meta_order.len() {
+            if i < drop_n {
+                let k = s.list_cols.meta_order[i]
+                let _ = s.list_cols.meta_cache.remove(k)
+                let _ = s.list_cols.colmeta_requested_mask.remove(k)
+            } else {
+                kept.push(s.list_cols.meta_order[i].clone())
+            }
+        }
+        s.list_cols.meta_order = kept
+    }
+}
+
+/// Computes the list of visible paths in `pane_idx` that need lazy column metadata for currently visible columns.
+/// Returns `([], 0)` when no lazy columns are visible (zero overhead for default columns!).
+pub fn list_cols_collect_needed_lazy_paths(s: AppState, pane_idx: u64) -> (Vec<str>, u32) {
+    let needed_mask = list_cols_visible_lazy_mask(s)
+    if needed_mask == 0u32 || pane_idx >= s.panes.len() {
+        return ([], 0u32)
+    }
+    let pane = s.panes[pane_idx]
+    if pane.entries.is_empty() || pane.view_mode == .Grid {
+        return ([], 0u32)
+    }
+    let vis = browser_pane_visible_indices(s, pane_idx)
+    let out: Vec<str> = []
+    for ei in vis {
+        if ei >= pane.entries.len() || out.len() >= 96u64 {
+            continue
+        }
+        let p = pane.entries[ei].path
+        let have_cached = if s.list_cols.meta_cache.lookup(p) is .Some(m) { m.fetched_mask } else { 0u32 }
+        let have_req = s.list_cols.colmeta_requested_mask.lookup(p) ?? 0u32
+        let covered = have_cached | have_req
+        if (covered & needed_mask) != needed_mask {
+            out.push(p.clone())
+        }
+    }
+    (out, needed_mask)
+}
+
+// ---------- Sorting (supports all columns including lazy metadata) ----------
+
+priv fn lc_cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn lc_cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn lc_flip(o: Ordering, asc: bool) -> Ordering {
+    if asc { return o }
+    match o {
+        .Less => .Greater
+        .Greater => .Less
+        .Equal => .Equal
+    }
+}
+
+priv fn lc_entry_name_cmp(a: cp.core.FsEntry, b: cp.core.FsEntry) -> Ordering {
+    let an = cp.core.FsEntry.shown_name(a)
+    let bn = cp.core.FsEntry.shown_name(b)
+    cp.core.natural_cmp_str(an, bn)
+}
+
+pub fn list_cols_sort_entries(
+    s: AppState,
+    move entries: Vec<cp.core.FsEntry>,
+    key: cp.core.SortKey,
+    asc: bool,
+) -> Vec<cp.core.FsEntry> {
+    match key {
+        .Name | .Kind | .DateModified | .Size => {
+            return cp.fs.sort_entries_by(move entries, key, asc)
+        }
+        _ => ()
+    }
+    entries.sort_by { a, b =>
+        let ma = s.list_cols.meta_cache.lookup(a.path)
+        let mb = s.list_cols.meta_cache.lookup(b.path)
+        let primary: Ordering = match key {
+            .DateCreated => {
+                let ca = if a.created_ns > 0i64 { a.created_ns } else if ma is .Some(m) { m.created_ns } else { 0i64 }
+                let cb = if b.created_ns > 0i64 { b.created_ns } else if mb is .Some(m) { m.created_ns } else { 0i64 }
+                lc_cmp_i64(ca, cb)
+            }
+            .DateAdded => {
+                let aa = if a.added_ns > 0i64 { a.added_ns } else if ma is .Some(m) { m.added_ns } else { 0i64 }
+                let ab = if b.added_ns > 0i64 { b.added_ns } else if mb is .Some(m) { m.added_ns } else { 0i64 }
+                lc_cmp_i64(aa, ab)
+            }
+            .DateLastOpened => {
+                let la = if ma is .Some(m) { m.last_opened_ns } else { 0i64 }
+                let lb = if mb is .Some(m) { m.last_opened_ns } else { 0i64 }
+                lc_cmp_i64(la, lb)
+            }
+            .Version => {
+                let va = if ma is .Some(m) { m.version } else { "" }
+                let vb = if mb is .Some(m) { m.version } else { "" }
+                cp.core.natural_cmp_str(va, vb)
+            }
+            .Comments => {
+                let ca = if ma is .Some(m) { m.comments } else { "" }
+                let cb = if mb is .Some(m) { m.comments } else { "" }
+                cp.core.natural_cmp_str(ca, cb)
+            }
+            .Tags => {
+                let ta = list_cols_tags_label(s, a)
+                let tb = list_cols_tags_label(s, b)
+                cp.core.natural_cmp_str(ta, tb)
+            }
+            .CloudStatus => {
+                let sa = cloud_status_label(cloud_state_for(s, a.path).status)
+                let sb = cloud_status_label(cloud_state_for(s, b.path).status)
+                cp.core.natural_cmp_str(sa, sb)
+            }
+            _ => lc_entry_name_cmp(a, b)
+        }
+        let ord = lc_flip(primary, asc)
+        if ord != .Equal { ord } else { lc_entry_name_cmp(a, b) }
+    }
+    entries
+}
+
+/// Re-sorts a pane's entries in memory (preserving expanded subtrees, folder sizes, selection, and scroll).
+pub fn list_cols_sort_pane_in_place(mut s: AppState, pane_idx: u64) {
+    if pane_idx >= s.panes.len() { return }
+    let key = s.panes[pane_idx].sort_key
+    let asc = s.panes[pane_idx].sort_asc
+    let all = std.mem.take(mut s.panes[pane_idx].entries)
+    let sorted = sort_tree_rows(s, move all, key, asc)
+    s.panes[pane_idx].entries = sorted
+}
+
+priv fn sort_tree_rows(
+    s: AppState,
+    move rows: Vec<cp.core.FsEntry>,
+    key: cp.core.SortKey,
+    asc: bool,
+) -> Vec<cp.core.FsEntry> {
+    if rows.len() <= 1u64 {
+        return rows
+    }
+    let has_nested = false
+    for r in rows {
+        if r.depth > 0u64 {
+            has_nested = true
+            break
+        }
+    }
+    if !has_nested {
+        return list_cols_sort_entries(s, move rows, key, asc)
+    }
+    // Group each top-level (depth 0) item with its contiguous descendant block, sort top-level,
+    // and recursively sort each direct-child block.
+    sort_tree_at_depth(s, move rows, 0u64, key, asc)
+}
+
+priv fn sort_tree_at_depth(
+    s: AppState,
+    move rows: Vec<cp.core.FsEntry>,
+    depth: u64,
+    key: cp.core.SortKey,
+    asc: bool,
+) -> Vec<cp.core.FsEntry> {
+    let heads: Vec<cp.core.FsEntry> = []
+    let blocks: Map<str, Vec<cp.core.FsEntry>> = Map.new()
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let head = rows[i].clone()
+        let j = i + 1u64
+        let kids: Vec<cp.core.FsEntry> = []
+        while j < rows.len() && rows[j].depth > depth {
+            kids.push(rows[j].clone())
+            j += 1u64
+        }
+        if !kids.is_empty() {
+            let sorted_kids = sort_tree_at_depth(s, move kids, depth + 1u64, key, asc)
+            blocks.insert(head.path.clone(), sorted_kids)
+        }
+        heads.push(move head)
+        i = j
+    }
+    let sorted_heads = list_cols_sort_entries(s, move heads, key, asc)
+    let out: Vec<cp.core.FsEntry> = Vec.with_capacity(rows.len())
+    for h in sorted_heads {
+        let hp = h.path.clone()
+        out.push(h.clone())
+        if blocks.lookup(hp) is .Some(kids) {
+            for k in kids {
+                out.push(k.clone())
+            }
+        }
+    }
+    out
+}
+
+// ---------- Smooth Zero-Wasted-I/O Folder Expand & Collapse ----------
+
+pub fn list_cols_is_dir_closing(s: AppState, pane_idx: u64, path: str) -> bool {
+    for cd in s.list_cols.closing_dirs {
+        if cd.pane_idx == pane_idx && cd.path == path {
+            return true
+        }
+    }
+    false
+}
+
+pub fn list_cols_has_closing_dirs(s: AppState) -> bool {
+    !s.list_cols.closing_dirs.is_empty()
+}
+
+pub fn list_cols_clear_pane_anims(mut s: AppState, pane_idx: u64) {
+    let kept: Vec<ClosingDirAnim> = []
+    for cd in s.list_cols.closing_dirs {
+        if cd.pane_idx != pane_idx {
+            kept.push(cd.clone())
+        }
+    }
+    s.list_cols.closing_dirs = kept
+    if s.list_cols.expand_pane_idx == pane_idx && s.list_cols.expand_inflight_gen != 0u64 {
+        s.list_cols.expand_gen += 1u64
+        s.list_cols.expand_inflight_gen = 0u64
+        s.list_cols.expand_target_path = ""
+        s.list_cols.expand_accum.clear()
+    }
+    if s.list_cols.pending_expand_start is .Some((pi, _, _, _)) && pi == pane_idx {
+        s.list_cols.pending_expand_start = .None
+    }
+}
+
+/// Removes all consecutive descendant rows of `parent_path` directly from `pane.entries` in memory.
+/// Performs ZERO disk reads and preserves `dir_counts`, `dir_bytes`, `scroll_y`, and unrelated selections.
+pub fn list_cols_collapse_dir_in_memory(mut s: AppState, pane_idx: u64, parent_path: str) -> u64 {
+    if pane_idx >= s.panes.len() { return 0u64 }
+    let clean = normalize_dir_path(parent_path)
+    let parent_ix: Option<u64> = .None
+    for i in 0u64..s.panes[pane_idx].entries.len() {
+        if s.panes[pane_idx].entries[i].path == clean {
+            parent_ix = .Some(i)
+            break
+        }
+    }
+    let .Some(pix) = parent_ix else { return 0u64 }
+    let pdepth = s.panes[pane_idx].entries[pix].depth
+    let end_ix = pix + 1u64
+    while end_ix < s.panes[pane_idx].entries.len() && s.panes[pane_idx].entries[end_ix].depth > pdepth {
+        end_ix += 1u64
+    }
+    let removed = end_ix - (pix + 1u64)
+    if removed == 0u64 {
+        return 0u64
+    }
+    let next_entries: Vec<cp.core.FsEntry> = Vec.with_capacity(s.panes[pane_idx].entries.len() - removed)
+    for i in 0u64..s.panes[pane_idx].entries.len() {
+        if i <= pix || i >= end_ix {
+            next_entries.push(s.panes[pane_idx].entries[i].clone())
+        }
+    }
+    s.panes[pane_idx].entries = next_entries
+
+    // Drop selections that were inside the collapsed subtree, keeping outside selections intact.
+    let prefix = if clean == "/" { "/" } else { "${clean}/" }
+    let next_sel: Vec<str> = []
+    let next_anchor: Option<u64> = .None
+    for sp in s.panes[pane_idx].selected_paths {
+        if !sp.starts_with(prefix) {
+            next_sel.push(sp.clone())
+        }
+    }
+    if !next_sel.is_empty() {
+        let last_p = next_sel[next_sel.len() - 1u64]
+        for i in 0u64..s.panes[pane_idx].entries.len() {
+            if s.panes[pane_idx].entries[i].path == last_p {
+                next_anchor = .Some(i)
+                break
+            }
+        }
+    }
+    s.panes[pane_idx].selected_paths = next_sel
+    s.panes[pane_idx].last_clicked_idx = next_anchor
+    removed
+}
+
+/// Splices sorted `children` directly beneath `parent_path` in `pane.entries` without touching
+/// any other row, without re-reading the parent directory, and without clearing `dir_counts`/`dir_bytes`.
+pub fn list_cols_splice_expanded_children(
+    mut s: AppState,
+    pane_idx: u64,
+    parent_path: str,
+    move children: Vec<cp.core.FsEntry>,
+) needs { std.sys.Fs } {
+    if pane_idx >= s.panes.len() { return }
+    let clean = normalize_dir_path(parent_path)
+    if !s.panes[pane_idx].expanded_dirs.contains(clean) {
+        return
+    }
+    let parent_ix: Option<u64> = .None
+    for i in 0u64..s.panes[pane_idx].entries.len() {
+        if s.panes[pane_idx].entries[i].path == clean {
+            parent_ix = .Some(i)
+            break
+        }
+    }
+    let .Some(pix) = parent_ix else { return }
+    let pdepth = s.panes[pane_idx].entries[pix].depth
+
+    // Remove any existing stale children of `parent_path` first (e.g. from a superseded expand)
+    let skip_end = pix + 1u64
+    while skip_end < s.panes[pane_idx].entries.len() && s.panes[pane_idx].entries[skip_end].depth > pdepth {
+        skip_end += 1u64
+    }
+
+    let sorted = list_cols_sort_entries(s, move children, s.panes[pane_idx].sort_key, s.panes[pane_idx].sort_asc)
+    let db_tags = store_all_tags(s.db_path)
+    for ci in 0u64..sorted.len() {
+        sorted[ci].depth = pdepth + 1u64
+        if sorted[ci].tags.is_empty() && db_tags.lookup(sorted[ci].path) is .Some(tags) {
+            sorted[ci].tags = tags.clone()
+        }
+    }
+    fill_entry_local_dates(mut sorted, s.now_ns, s.local_tz)
+
+    let total_old = s.panes[pane_idx].entries.len()
+    let next_entries: Vec<cp.core.FsEntry> = Vec.with_capacity(total_old - (skip_end - pix - 1u64) + sorted.len())
+    for i in 0u64..(pix + 1u64) {
+        next_entries.push(s.panes[pane_idx].entries[i].clone())
+    }
+    for c in sorted {
+        next_entries.push(c.clone())
+    }
+    for i in skip_end..total_old {
+        next_entries.push(s.panes[pane_idx].entries[i].clone())
+    }
+    s.panes[pane_idx].entries = next_entries
+
+    // Update anchor index without clearing selection or scroll_y or dir_counts/dir_bytes!
+    if !s.panes[pane_idx].selected_paths.is_empty() {
+        let last_sel = s.panes[pane_idx].selected_paths[s.panes[pane_idx].selected_paths.len() - 1u64]
+        for i in 0u64..s.panes[pane_idx].entries.len() {
+            if s.panes[pane_idx].entries[i].path == last_sel {
+                s.panes[pane_idx].last_clicked_idx = .Some(i)
+                break
+            }
+        }
+    }
+}
+
+priv fn remove_closing_anim(mut s: AppState, pane_idx: u64, clean: str) -> bool {
+    let found = false
+    let kept: Vec<ClosingDirAnim> = []
+    for cd in s.list_cols.closing_dirs {
+        if cd.pane_idx == pane_idx && cd.path == clean {
+            found = true
+        } else {
+            kept.push(cd.clone())
+        }
+    }
+    s.list_cols.closing_dirs = kept
+    found
+}
+
+/// Handles `.ToggleDirExpanded { pane, path }`:
+/// - Closing reads ZERO bytes from disk (collapses descendants in memory after spring retracts).
+/// - Re-clicking mid-close smoothly reverses back open with ZERO disk reads.
+/// - Opening reads ONLY the single target folder (asynchronously in the real app) and splices
+///   sorted children directly under the parent without clearing `dir_counts`/`dir_bytes`.
+pub fn list_cols_toggle_dir_expanded(mut s: AppState, pane: u64, path: str) needs { std.sys.Fs } {
+    if pane >= s.panes.len() { return }
+    s.active_pane_idx = pane
+    let clean = normalize_dir_path(path)
+    if is_entry_package_or_app(s, pane, clean) || !dir_exists(clean) {
+        return
+    }
+
+    // 1. Mid-close reversal: children are still in memory, flip target back to 1.0 with zero disk I/O!
+    if remove_closing_anim(mut s, pane, clean) {
+        if !s.panes[pane].expanded_dirs.contains(clean) {
+            s.panes[pane].expanded_dirs.push(clean)
+        }
+        return
+    }
+
+    // 2. Currently open -> close (ZERO disk reads!)
+    if s.panes[pane].expanded_dirs.contains(clean) {
+        // Cancel if an async expand for this exact dir was still in flight
+        if s.list_cols.expand_inflight_gen != 0u64 && s.list_cols.expand_pane_idx == pane && s.list_cols.expand_target_path == clean {
+            s.list_cols.expand_gen += 1u64
+            s.list_cols.expand_inflight_gen = 0u64
+            s.list_cols.expand_target_path = ""
+            s.list_cols.expand_accum.clear()
+        }
+        if s.list_cols.pending_expand_start is .Some((pi, pp, _, _)) && pi == pane && pp == clean {
+            s.list_cols.pending_expand_start = .None
+        }
+
+        // Remove `clean` and any nested expanded dirs beneath it
+        let prefix = if clean == "/" { "/" } else { "${clean}/" }
+        let next_open: Vec<str> = []
+        for x in s.panes[pane].expanded_dirs {
+            if x != clean && !x.starts_with(prefix) {
+                next_open.push(x.clone())
+            }
+        }
+        s.panes[pane].expanded_dirs = next_open
+
+        // Check whether any descendant rows currently exist in `pane.entries`
+        let has_desc = false
+        for i in 0u64..s.panes[pane].entries.len() {
+            if s.panes[pane].entries[i].path == clean {
+                if i + 1u64 < s.panes[pane].entries.len() && s.panes[pane].entries[i + 1u64].depth > s.panes[pane].entries[i].depth {
+                    has_desc = true
+                }
+                break
+            }
+        }
+        if !has_desc {
+            return
+        }
+        if s.list_cols.reduce_motion || !s.cloud.native_ready {
+            let _ = list_cols_collapse_dir_in_memory(mut s, pane, clean)
+        } else {
+            s.list_cols.closing_dirs.push(ClosingDirAnim {
+                pane_idx: pane,
+                path: clean,
+                started_ns: s.now_ns,
+            })
+        }
+        return
+    }
+
+    // 3. Currently closed -> open ONLY this folder (never re-read parent, never clear dir_counts/dir_bytes!)
+    let parent_depth: u64 = 0u64
+    let found_parent = false
+    for i in 0u64..s.panes[pane].entries.len() {
+        if s.panes[pane].entries[i].path == clean {
+            parent_depth = s.panes[pane].entries[i].depth
+            found_parent = true
+            break
+        }
+    }
+    if !found_parent || parent_depth >= 16u64 {
+        return
+    }
+    s.panes[pane].expanded_dirs.push(clean.clone())
+    s.list_cols.expand_disk_reads += 1u64
+
+    if s.cloud.native_ready {
+        s.list_cols.expand_gen += 1u64
+        s.list_cols.pending_expand_start = .Some((pane, clean, parent_depth, s.settings.show_hidden))
+    } else {
+        // Synchronous single-folder fallback for headless unit tests (reads ONLY `clean`, never parent)
+        let kids = cp.fs.list_directory(clean, s.settings.show_hidden, s.panes[pane].sort_key, s.panes[pane].sort_asc, "")
+        list_cols_splice_expanded_children(mut s, pane, clean, move kids)
+    }
+}
+
+/// Completes any closing animations whose spring has settled (zero disk I/O).
+pub fn list_cols_cleanup_closed_dirs(mut s: AppState) -> bool {
+    if s.list_cols.closing_dirs.is_empty() {
+        return false
+    }
+    let now = s.now_ns
+    let changed = false
+    let still_closing: Vec<ClosingDirAnim> = []
+    let finished: Vec<(u64, str)> = []
+    for cd in s.list_cols.closing_dirs {
+        let elapsed = if now >= cd.started_ns { now - cd.started_ns } else { LIST_COL_CLOSE_SETTLE_NS }
+        if s.list_cols.reduce_motion || elapsed >= LIST_COL_CLOSE_SETTLE_NS {
+            finished.push((cd.pane_idx, cd.path.clone()))
+            changed = true
+        } else {
+            still_closing.push(cd.clone())
+        }
+    }
+    s.list_cols.closing_dirs = still_closing
+    for (pidx, ppath) in finished {
+        let _ = list_cols_collapse_dir_in_memory(mut s, pidx, ppath)
+    }
+    changed
+}
+
+// ---------- Spring Sampling & Animated Virtual Row Builder ----------
+
+priv fn dir_spring_target(s: AppState, pane: PaneState, pane_idx: u64, dir_path: str) -> f32 {
+    if list_cols_is_dir_closing(s, pane_idx, dir_path) {
+        return 0.0
+    }
+    // Wait until async single-folder expand children have landed before flipping 0.0 -> 1.0
+    // so disclosure arrow rotation and child-row reveal start on the exact same frame!
+    if s.list_cols.expand_inflight_gen != 0u64 && s.list_cols.expand_pane_idx == pane_idx && s.list_cols.expand_target_path == dir_path {
+        return 0.0
+    }
+    if s.list_cols.pending_expand_start is .Some((pi, pp, _, _)) && pi == pane_idx && pp == dir_path {
+        return 0.0
+    }
+    if pane.expanded_dirs.contains(dir_path) { 1.0 } else { 0.0 }
+}
+
+/// Samples a SINGLE `v.spring` value per visible/active expandable folder in a consistent parent scope,
+/// driving BOTH the disclosure chevron rotation AND child-row clip height together!
+pub fn list_cols_sample_dir_springs(
+    s: AppState,
+    pane: PaneState,
+    pane_idx: u64,
+    entries: Vec<u64>,
+    viewport_h: f32,
+    mut v: ui.View<AppMsg>,
+) -> Map<str, f32> {
+    let out: Map<str, f32> = Map.new()
+    if pane.view_mode != .List || entries.is_empty() {
+        return out
+    }
+    let reduce = s.list_cols.reduce_motion
+    let row_h: f32 = 21.0
+    let approx_first = if pane.scroll_y > row_h * 6.0 { ((pane.scroll_y / row_h) - 6.0).to_u64() } else { 0u64 }
+    let vis_rows = std.num.max(20u64, (viewport_h / row_h).to_u64() + 30u64)
+    let approx_end = std.num.min(entries.len(), approx_first + vis_rows)
+
+    // 1. Sample every expandable dir near the viewport so its spring is already registered at 0.0 before click!
+    for n in approx_first..approx_end {
+        let ei = entries[n]
+        if ei >= pane.entries.len() { continue }
+        let ent = pane.entries[ei]
+        if cp.core.FsEntry.is_expandable_dir(ent) && !out.contains_str(ent.path) {
+            let target = dir_spring_target(s, pane, pane_idx, ent.path)
+            let p = if reduce {
+                target
+            } else {
+                std.num.clamp(v.spring("dir_exp:${ent.path}", target, motion.SWIFT), 0.0, 1.0)
+            }
+            out.insert(ent.path.clone(), p)
+        }
+    }
+    // 2. Also ensure every currently expanded or closing dir is sampled (even if scrolled slightly above viewport)
+    for ep in pane.expanded_dirs {
+        if !out.contains_str(ep) {
+            let target = dir_spring_target(s, pane, pane_idx, ep)
+            let p = if reduce {
+                target
+            } else {
+                std.num.clamp(v.spring("dir_exp:${ep}", target, motion.SWIFT), 0.0, 1.0)
+            }
+            out.insert(ep.clone(), p)
+        }
+    }
+    for cd in s.list_cols.closing_dirs {
+        if cd.pane_idx == pane_idx && !out.contains_str(cd.path) {
+            let p = if reduce {
+                0.0
+            } else {
+                std.num.clamp(v.spring("dir_exp:${cd.path}", 0.0, motion.SWIFT), 0.0, 1.0)
+            }
+            out.insert(cd.path.clone(), p)
+        }
+    }
+    out
+}
+
+/// Builds virtual list rows using each animating folder's single spring value to compute
+/// smooth clipped reveal heights (`0 -> M * 21px`), pushing rows below down with zero FLIP jitter.
+pub fn list_cols_build_animated_list_rows(
+    pane: PaneState,
+    entries: Vec<u64>,
+    dir_springs: Map<str, f32>,
+) -> Vec<BrowserVRowItem> {
+    let row_h: f32 = 21.0
+    let out: Vec<BrowserVRowItem> = Vec.with_capacity(entries.len())
+    // Stack of active animating ancestors: (parent_depth, remaining_reveal_px)
+    let anim_stack: Vec<(u64, f32)> = []
+    let visible_n: u64 = 0u64
+
+    for n in 0u64..entries.len() {
+        let ei = entries[n]
+        let ent = pane.entries[ei]
+        let d = ent.depth
+
+        while !anim_stack.is_empty() {
+            let top_ix = anim_stack.len() - 1u64
+            let (pd, _) = anim_stack[top_ix]
+            if pd >= d {
+                let _ = try anim_stack.pop()
+            } else {
+                break
+            }
+        }
+
+        let eff_h = row_h
+        for si in 0u64..anim_stack.len() {
+            let (pd, rem) = anim_stack[si]
+            let avail = std.num.clamp(rem, 0.0, row_h)
+            anim_stack[si] = (pd, std.num.max(0.0, rem - row_h))
+            if avail < eff_h {
+                eff_h = avail
+            }
+        }
+
+        if eff_h > 0.25 {
+            out.push(BrowserVRowItem {
+                row: .ListEntry { entry_idx: ei, striped: visible_n % 2u64 == 1u64 },
+                height: eff_h,
+                first_entry: .Some(ei),
+                last_entry: .Some(ei),
+            })
+            visible_n += 1u64
+        }
+
+        // If this entry is an expandable directory with descendants following it and an active spring < 0.999,
+        // push its reveal curtain onto `anim_stack`.
+        if cp.core.FsEntry.is_expandable_dir(ent) && n + 1u64 < entries.len() {
+            let next_ei = entries[n + 1u64]
+            if pane.entries[next_ei].depth > d {
+                if dir_springs.lookup(ent.path) is .Some(p) {
+                    if p < 0.999 {
+                        let desc_n: u64 = 0u64
+                        let k = n + 1u64
+                        while k < entries.len() && pane.entries[entries[k]].depth > d && desc_n < LIST_COL_REVEAL_MAX_ROWS {
+                            desc_n += 1u64
+                            k += 1u64
+                        }
+                        let reveal_px = std.num.clamp(p, 0.0, 1.0) * desc_n.to_f32() * row_h
+                        anim_stack.push((d, reveal_px))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------- Message Handler ----------
+
+pub fn handle_list_cols_msg(mut s: AppState, msg: ListColsMsg) needs { std.sys.Fs } {
+    match msg {
+        .OpenColumnMenu { x, y } => {
+            close_transient_menus(mut s)
+            s.list_cols.pending_col_menu = .Some((x, y))
+        }
+        .ToggleColumn(col) => {
+            list_cols_toggle_column(mut s, col)
+        }
+        .ToggleColumnByTag(tag) => {
+            if ListColId.from_menu_tag(tag) is .Some(col) {
+                list_cols_toggle_column(mut s, col)
+            }
+        }
+        .DragColumnDivider { target_col, invert, ev } => {
+            match ev.kind {
+                .Start => {
+                    s.list_cols.drag_active = true
+                    s.list_cols.drag_target_col = target_col
+                    s.list_cols.drag_invert = invert
+                    s.list_cols.drag_start_x = ev.x
+                    s.list_cols.drag_start_w = list_cols_width(s, target_col)
+                    s.pending_window_ops.push(.SetCursor { win: s.win_mgr.active_win, cursor: .ResizeEW })
+                }
+                .Move => {
+                    if s.list_cols.drag_active {
+                        let raw_dx = ev.x - s.list_cols.drag_start_x
+                        let dx = if s.list_cols.drag_invert { -raw_dx } else { raw_dx }
+                        let next_w = list_cols_clamp_width(s.list_cols.drag_target_col, s.list_cols.drag_start_w + dx)
+                        list_cols_set_width_in_settings(mut s.settings, s.list_cols.drag_target_col, next_w)
+                    }
+                }
+                .End | .Cancel => {
+                    if s.list_cols.drag_active {
+                        s.list_cols.drag_active = false
+                        s.pending_window_ops.push(.SetCursor { win: s.win_mgr.active_win, cursor: .Default })
+                        persist_settings(s)
+                    }
+                }
+            }
+        }
+        .AutoFitColumn { pane, col } => {
+            if col == .Name || pane >= s.panes.len() { return }
+            let best: f32 = ListColId.min_width(col)
+            let hdr_w = ListColId.label(col).len().to_f32() * 6.8 + 30.0
+            if hdr_w > best { best = hdr_w }
+            let p = s.panes[pane]
+            let vis = browser_pane_visible_indices(s, pane)
+            let checked: u64 = 0u64
+            for ei in vis {
+                if ei >= p.entries.len() || checked >= 80u64 { break }
+                checked += 1u64
+                let txt = list_cols_cell_text(s, p, p.entries[ei], col)
+                let est = txt.len().to_f32() * 6.8 + 24.0
+                if est > best { best = est }
+            }
+            list_cols_set_width_in_settings(mut s.settings, col, best)
+            persist_settings(s)
+        }
+        .MoveColumn { col, delta } => {
+            list_cols_move_column(mut s, col, delta)
+        }
+        .SetColumnWidth { col, width } => {
+            if col != .Name {
+                list_cols_set_width_in_settings(mut s.settings, col, width)
+                persist_settings(s)
+            }
+        }
+        .ResetColumns => {
+            s.settings.visible_columns = []
+            s.settings.column_widths = []
+            s.cloud.show_cloud_column = false
+            persist_settings(s)
+        }
+    }
+}
+
+priv fn lc_parse_u64(raw: str) -> u64 {
+    let o: Option<u64> = try std.num.parse_u64(raw.trim())
+    o ?? 0u64
+}
+
+priv fn lc_parse_i64(raw: str) -> i64 {
+    let o: Option<i64> = try std.num.parse_i64(raw.trim())
+    o ?? 0i64
+}
+
+// ---------- Native Runtime Flush (called from flush_cloud_runtime) ----------
+
+pub fn list_cols_flush_runtime(mut s: AppState, now_ns: i64) -> bool needs { std.sys.Fs, CpCloud } {
+    let visual = false
+    if now_ns > 0i64 {
+        s.now_ns = now_ns
+    }
+
+    // 1. Clean up any finished close animations (zero disk I/O)
+    if list_cols_cleanup_closed_dirs(mut s) {
+        visual = true
+    }
+
+    // 2. Start pending async single-folder expand
+    if std.mem.take(mut s.list_cols.pending_expand_start) is .Some((pane_idx, dir, pdepth, show_hidden)) {
+        s.list_cols.expand_inflight_gen = s.list_cols.expand_gen
+        s.list_cols.expand_pane_idx = pane_idx
+        s.list_cols.expand_target_path = dir.clone()
+        s.list_cols.expand_parent_depth = pdepth
+        s.list_cols.expand_accum.clear()
+        let db = std.bytes.of_str(dir)
+        let _ = CpCloud.expand_start(s.list_cols.expand_gen, db.view_of(), if show_hidden { 1 } else { 0 })
+    }
+
+    // 3. Poll ready async single-folder expand chunks
+    if s.list_cols.expand_inflight_gen != 0u64 {
+        let ebuf = std.Vec.zeroed_u8(65536u64)
+        let loops: u64 = 0u64
+        while loops < 16u64 {
+            loops += 1u64
+            let out_gen: u64 = 0u64
+            let out_more: i32 = 0
+            let rc = CpCloud.expand_poll(mut out_gen, mut out_more, mut ebuf.view_of_mut())
+            if rc == 0 { break }
+            if out_gen != s.list_cols.expand_inflight_gen { continue }
+            let target_dir = s.list_cols.expand_target_path.clone()
+            let pane_idx = s.list_cols.expand_pane_idx
+            if rc > 0 {
+                let raw = std.text.from_utf8_lossy(ebuf.view_of()[..rc.to_u64()])
+                cloud_parse_list_chunk_into(target_dir.clone(), raw, is_cloud_location(target_dir), mut s.list_cols.expand_accum, mut s.cloud.status_map)
+            }
+            if rc < 0 || out_more == 0 {
+                s.list_cols.expand_inflight_gen = 0u64
+                s.list_cols.expand_target_path = ""
+                let done_kids = std.mem.take(mut s.list_cols.expand_accum)
+                list_cols_splice_expanded_children(mut s, pane_idx, target_dir, move done_kids)
+                visual = true
+                break
+            }
+        }
+    }
+
+    // 4. Lazily schedule extra Finder column metadata ONLY for currently visible columns & onscreen rows
+    let active_pi = s.active_pane_idx
+    if s.active_tab == .Folder && s.list_cols.colmeta_inflight_gen == 0u64 {
+        let (needed_paths, needed_mask) = list_cols_collect_needed_lazy_paths(s, active_pi)
+        // The metadata cache is keyed by path, so one bounded batch also
+        // supplies dates for secondary panes without waiting for pane focus.
+        if needed_paths.len() < 96u64 && list_cols_visible_lazy_mask(s) != 0u32 {
+            for pi in 0u64..s.panes.len() {
+                if pi == active_pi || needed_paths.len() >= 96u64 { continue }
+                let (extra, mask) = list_cols_collect_needed_lazy_paths(s, pi)
+                needed_mask |= mask
+                for path in move extra {
+                    if needed_paths.len() >= 96u64 { break }
+                    if !needed_paths.contains(path) { needed_paths.push(move path) }
+                }
+            }
+        }
+        if needed_mask != 0u32 && !needed_paths.is_empty() {
+            s.list_cols.colmeta_gen += 1u64
+            s.list_cols.colmeta_inflight_gen = s.list_cols.colmeta_gen
+            s.list_cols.colmeta_inflight_mask = needed_mask
+            s.list_cols.colmeta_inflight_paths = needed_paths.clone()
+            s.list_cols.lazy_meta_batches_started += 1u64
+            for np in needed_paths {
+                let prev = s.list_cols.colmeta_requested_mask.lookup(np) ?? 0u32
+                s.list_cols.colmeta_requested_mask.insert(np.clone(), prev | needed_mask)
+            }
+            let joined = std.text.join(needed_paths, "\n")
+            let pb = std.bytes.of_str(joined)
+            let _ = CpCloud.colmeta_start(s.list_cols.colmeta_gen, needed_mask, pb.view_of())
+        }
+    }
+
+    // 5. Poll ready lazy column metadata batches
+    if s.list_cols.colmeta_inflight_gen != 0u64 {
+        let cbuf = std.Vec.zeroed_u8(65536u64)
+        let received_any = false
+        let highest_idx: u64 = 0u64
+        for _ in 0u64..4u64 {
+            let out_gen: u64 = 0u64
+            let rc = CpCloud.colmeta_poll(mut out_gen, mut cbuf.view_of_mut())
+            if rc <= 0 { break }
+            if out_gen != s.list_cols.colmeta_inflight_gen { continue }
+            received_any = true
+            let raw = std.text.from_utf8_lossy(cbuf.view_of()[..rc.to_u64()])
+            for ln in raw.split("\n") {
+                if ln.is_empty() { continue }
+                let cols = ln.split("\t")
+                if cols.len() < 8u64 { continue }
+                let idx_opt: Option<u64> = try std.num.parse_u64(cols[0])
+                let .Some(ei) = idx_opt else { continue }
+                if ei >= s.list_cols.colmeta_inflight_paths.len() { continue }
+                if ei + 1u64 > highest_idx { highest_idx = ei + 1u64 }
+                let path = s.list_cols.colmeta_inflight_paths[ei].clone()
+                let got_mask = lc_parse_u64(cols[1]).to_u32()
+                let cr_ns = lc_parse_i64(cols[2])
+                let ad_ns = lc_parse_i64(cols[3])
+                let lo_ns = lc_parse_i64(cols[4])
+                let ver = cols[5].trim()
+                let cmt = cols[6].trim()
+                let tags_csv = cols[7].trim()
+
+                let cur = s.list_cols.meta_cache.lookup(path) ?? LazyColMeta {}
+                if (got_mask & LAZY_COL_CREATED) != 0u32 && cr_ns > 0i64 { cur.created_ns = cr_ns }
+                if (got_mask & LAZY_COL_ADDED) != 0u32 && ad_ns > 0i64 { cur.added_ns = ad_ns }
+                if (got_mask & LAZY_COL_LAST_OPENED) != 0u32 { cur.last_opened_ns = lo_ns }
+                if (got_mask & LAZY_COL_VERSION) != 0u32 { cur.version = ver }
+                if (got_mask & LAZY_COL_COMMENTS) != 0u32 { cur.comments = cmt }
+                if (got_mask & LAZY_COL_TAGS) != 0u32 {
+                    let tv: Vec<str> = []
+                    if !tags_csv.is_empty() {
+                        for tp in tags_csv.split(",") {
+                            let clean_t = tp.trim()
+                            if !clean_t.is_empty() { tv.push(clean_t) }
+                        }
+                    }
+                    cur.tags = tv
+                }
+                cur.fetched_mask |= got_mask
+                list_cols_meta_put(mut s, path.clone(), move cur)
+
+                // Backfill real created_ns / added_ns / tags onto matching pane entry if present
+                if active_pi < s.panes.len() {
+                    for k in 0u64..s.panes[active_pi].entries.len() {
+                        if s.panes[active_pi].entries[k].path == path {
+                            if cr_ns > 0i64 { s.panes[active_pi].entries[k].created_ns = cr_ns }
+                            if ad_ns > 0i64 { s.panes[active_pi].entries[k].added_ns = ad_ns }
+                            if (got_mask & LAZY_COL_TAGS) != 0u32 && !tags_csv.is_empty() && s.panes[active_pi].entries[k].tags.is_empty() {
+                                let tv2: Vec<str> = []
+                                for tp in tags_csv.split(",") {
+                                    let clean_t = tp.trim()
+                                    if !clean_t.is_empty() { tv2.push(clean_t) }
+                                }
+                                if !tv2.is_empty() { s.panes[active_pi].entries[k].tags = tv2 }
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            visual = true
+        }
+        if received_any && highest_idx >= s.list_cols.colmeta_inflight_paths.len() {
+            s.list_cols.colmeta_inflight_gen = 0u64
+        }
+    }
+
+    visual
+}
+
+// ---------- Cell Value Formatting ----------
+
+priv fn format_optional_date(ts_ns: i64, now_ns: i64, tz: cp.core.LocalTimeZone) -> str {
+    if ts_ns <= 0i64 {
+        return "--"
+    }
+    cp.core.format_finder_date_ns_in_tz(ts_ns, now_ns, tz)
+}
+
+pub fn list_cols_date_timestamp(s: AppState, ent: cp.core.FsEntry, col: ListColId) -> i64 {
+    match col {
+        .DateModified => ent.modified_ns
+        .DateCreated => {
+            if ent.created_ns > 0i64 { ent.created_ns }
+            else if s.list_cols.meta_cache.lookup(ent.path) is .Some(m) { m.created_ns }
+            else { 0i64 }
+        }
+        .DateAdded => {
+            if ent.added_ns > 0i64 { ent.added_ns }
+            else if s.list_cols.meta_cache.lookup(ent.path) is .Some(m) { m.added_ns }
+            else { 0i64 }
+        }
+        .DateLastOpened => {
+            if s.list_cols.meta_cache.lookup(ent.path) is .Some(m) { m.last_opened_ns } else { 0i64 }
+        }
+        _ => 0i64
+    }
+}
+
+pub fn list_cols_tags_for_entry(s: AppState, ent: cp.core.FsEntry) -> Vec<str> {
+    if !ent.tags.is_empty() {
+        return ent.tags.clone()
+    }
+    if s.list_cols.meta_cache.lookup(ent.path) is .Some(m) && !m.tags.is_empty() {
+        return m.tags.clone()
+    }
+    []
+}
+
+pub fn list_cols_tags_label(s: AppState, ent: cp.core.FsEntry) -> str {
+    let tags = list_cols_tags_for_entry(s, ent)
+    if tags.is_empty() {
+        return "--"
+    }
+    std.text.join(tags, ", ")
+}
+
+pub fn list_cols_cell_text(s: AppState, pane: PaneState, ent: cp.core.FsEntry, col: ListColId) -> str {
+    match col {
+        .Name => browser_entry_label(s, ent)
+        .DateModified | .DateCreated | .DateAdded | .DateLastOpened =>
+            format_optional_date(list_cols_date_timestamp(s, ent, col), s.now_ns, s.local_tz)
+        .Size => views_entry_size_label(s, pane, ent)
+        .Kind => {
+            if !ent.kind_desc.is_empty() {
+                ent.kind_desc.clone()
+            } else if ent.is_dir {
+                "Folder"
+            } else {
+                cp.core.FileCategory.label(ent.category)
+            }
+        }
+        .Version => {
+            if s.list_cols.meta_cache.lookup(ent.path) is .Some(m) && !m.version.is_empty() {
+                m.version.clone()
+            } else {
+                "--"
+            }
+        }
+        .Comments => {
+            if s.list_cols.meta_cache.lookup(ent.path) is .Some(m) && !m.comments.is_empty() {
+                m.comments.clone()
+            } else {
+                "--"
+            }
+        }
+        .Tags => list_cols_tags_label(s, ent)
+        .CloudStatus => {
+            let cs = cloud_state_for(s, ent.path)
+            if cs.status == .None { "--" } else { cloud_status_label(cs.status) }
+        }
+    }
+}
+
+// ---------- Header, Disclosure & Row Rendering ----------
+
+pub fn list_cols_draw_header(s: AppState, pane: PaneState, idx: u64, layout: ListColsLayout, inset: f32, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let vis = layout.cols
+    let hdr_bg = v.style(ui.Style { bg: .Some(th.canvas_bg) })
+    let focused = is_active_window_focused(s)
+    let div_col = if th.dark || th.increase_contrast { th.hairline } else { ui.Color.from_rgb(0xdededeu32, 1.0) }
+    let div_st = v.style(ui.Style { bg: .Some(div_col) })
+    let div_hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.with_alpha(th.accent, 0.28)), radius: 2.0 })
+
+    v.grid("headers", ui.Box { style: hdr_bg, h: ui.Sizing.fixed(LIST_COL_HEADER_H), gap: 0.0, pad: ui.Insets.xy(inset, 0.0) }, layout.tracks.view_of()) { mut v =>
+        for ci in 0u64..vis.len() {
+            let col = vis[ci]
+            let key = ListColId.sort_key(col)
+            let active = pane.sort_key == key
+            let title = ListColId.label(col)
+            let right_aligned = ListColId.align_right(col)
+            let msg: AppMsg = if active { .TogglePaneSortAsc(idx) } else { .SetPaneSort { pane: idx, key } }
+            let cell_st = v.style(ui.Style { hover_bg: .Some(if focused { th.card_hover } else { ui.Color.clear() }), radius: 0.0 })
+            let label_ink = appearance_header_ink(th, active)
+            let lbl_st = v.style(ui.Style {
+                color: .Some(label_ink),
+                text_align: .Some(if right_aligned { .Right } else { .Left }),
+                text_trim: .Cap,
+                font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+            })
+            let hit_w = list_cols_divider_width(layout, ci)
+            let pad = list_cols_cell_insets(layout, ci)
+            let col_key = ListColId.to_key(col)
+
+            v.row("col_${col_key}", ui.Box { style: cell_st, h: ui.Sizing.fixed(LIST_COL_HEADER_H), align: .Center, gap: 0.0 }) { mut v =>
+                v.row("inner_${col_key}", ui.Box {
+                    w: ui.Sizing.fill(),
+                    h: ui.Sizing.fixed(LIST_COL_HEADER_H),
+                    align: .Center,
+                    justify: if right_aligned { .End } else { .Start },
+                    gap: 4.0,
+                    pad: ui.Insets { right: pad.right - hit_w, ..pad },
+                }) { mut v =>
+                    v.on_click(move msg)
+                    let arrow_w: f32 = 14.0
+                    let label_w = std.num.max(0.0, list_cols_text_width(layout, ci) - (if active { arrow_w + 4.0 } else { 0.0 }))
+                    let text_w = ui.Sizing.fixed(std.num.min(label_w, v.measure_text(title, ui.Font.sized(11.5, ui.FACE_MEDIUM))))
+                    if right_aligned {
+                        if active {
+                            icon_view_weighted(mut v, "sort_arrow", if pane.sort_asc { .ChevronUp } else { .ChevronDown }, arrow_w, 11.0, ui.FACE_SEMIBOLD, label_ink)
+                        }
+                        v.text_box("title", title, text_w, ui.Sizing.hug(), lbl_st)
+                    } else {
+                        v.text_box("title", title, text_w, ui.Sizing.hug(), lbl_st)
+                        if active {
+                            icon_view_weighted(mut v, "sort_arrow", if pane.sort_asc { .ChevronUp } else { .ChevronDown }, arrow_w, 11.0, ui.FACE_SEMIBOLD, label_ink)
+                        }
+                    }
+                }
+
+                // Thin vertical Finder column divider with smooth drag-to-resize & double-click auto-fit!
+                let has_next = ci + 1u64 < vis.len()
+                if has_next || ci > 0u64 {
+                    let target_col = if ci == 0u64 { vis[1u64] } else { col }
+                    let invert = ci == 0u64
+                    v.row("div_${col_key}", ui.Box { style: div_hit_st, w: ui.Sizing.fixed(hit_w), h: ui.Sizing.fixed(LIST_COL_HEADER_H), align: .Center, justify: .Center }) { mut v =>
+                        if has_next {
+                            v.rect("line", ui.Box { style: div_st, w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(13.0) })
+                        }
+                    }
+                    v.on_drag { ev => .Some(AppMsg.ListCols(.DragColumnDivider { target_col, invert, ev })) }
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Down { button: .Left, clicks: 2u32 } => .Send(.ListCols(.AutoFitColumn { pane: idx, col: target_col })),
+                            _ => .Pass,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button: .Right, .. } => .Take,
+            .Up { button: .Right } => .Send(.ListCols(.OpenColumnMenu { x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })),
+            .Wheel { dy, .. } => .Send(.ScrollPane { pane: idx, dy }),
+            _ => .Pass,
+        }
+    }
+}
+
+pub fn list_cols_draw_bottom_rule(th: Theme, mut v: ui.View<AppMsg>) {
+    let ink = if th.dark || th.increase_contrast { th.hairline } else { ui.Color.from_rgb(0xdcdcdcu32, 1.0) }
+    let st = v.style(ui.Style { bg: .Some(ink) })
+    v.rect("list_header_bottom", ui.Box { style: st, h: ui.Sizing.fixed(1.0) })
+}
+
+pub fn list_cols_draw_disclosure(
+    s: AppState,
+    pane: PaneState,
+    idx: u64,
+    ent: cp.core.FsEntry,
+    selected: bool,
+    dir_springs: Map<str, f32>,
+    mut v: ui.View<AppMsg>,
+) {
+    let depth = ent.depth
+    if depth > 0u64 {
+        let guide_col = if selected {
+            ui.Color.with_alpha(s.theme.on_accent, 0.25)
+        } else {
+            chrome_soft_divider(s.theme)
+        }
+        let guide_st = v.style(ui.Style { bg: .Some(guide_col), transition: .Snap })
+        v.row("indent_guides", ui.Box { w: ui.Sizing.fixed(depth.to_f32() * 18.0), h: ui.Sizing.fixed(21.0), align: .Center }) { mut v =>
+            for d in 0u64..depth {
+                v.row("lvl_${d}", ui.Box { w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(21.0), align: .Center, pad: ui.Insets { left: 8.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                    v.rect("line", ui.Box { style: guide_st, w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(21.0) })
+                }
+            }
+        }
+    }
+
+    let open = pane.expanded_dirs.contains(ent.path) && !list_cols_is_dir_closing(s, idx, ent.path)
+    let p = dir_springs.lookup(ent.path) ?? (if open { 1.0 } else { 0.0 })
+    let chevron_ink = if selected {
+        ui.Color.with_alpha(s.theme.on_accent, 0.96)
+    } else if p > 0.5 {
+        s.theme.text
+    } else {
+        s.theme.text_secondary
+    }
+    v.stack("disclosure", ui.Box { w: ui.Sizing.fixed(LIST_DISCLOSURE_W), h: ui.Sizing.fixed(21.0) }) { mut v =>
+        if cp.core.FsEntry.is_expandable_dir(ent) && !is_virtual_finder_path(pane.path) {
+            let clear = ui.Color.clear()
+            let style = v.style(ui.Style {
+                bg: .Some(clear),
+                hover_bg: .Some(clear),
+                pressed_bg: .Some(clear),
+                border: .Some(clear),
+                hover_border: .Some(clear),
+                pressed_border: .Some(clear),
+                border_w: 0.0,
+                color: .Some(clear),
+                pad: ui.Insets.zero(),
+                radius: 0.0,
+                font: ui.Font.sized(0.0, 0u8),
+                transition: .Snap,
+            })
+            let verb = if open { "Collapse" } else { "Expand" }
+            v.button_box("toggle", "${verb} ${cp.core.FsEntry.shown_name(ent)}", ui.Sizing.fill(), ui.Sizing.fill(), style, .ToggleDirExpanded { pane: idx, path: ent.path.clone() })
+            let rot_st = v.style(ui.Style {
+                rotation: std.num.clamp(p, 0.0, 1.0) * 90.0,
+                anchor_x: 0.5,
+                anchor_y: 0.5,
+                transition: .Snap,
+            })
+            v.col("glyph", ui.Box { h: ui.Sizing.fill(), align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                v.system_symbol_styled(
+                    "chevron",
+                    icon_symbol(.ChevronRight),
+                    14.0,
+                    12.5,
+                    if p > 0.5 { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM },
+                    ui.IconTint.Color { color: chevron_ink },
+                    rot_st,
+                )
+            }
+        }
+    }
+}
+
+priv fn list_cols_draw_text_cell(
+    mut v: ui.View<AppMsg>, th: Theme, key: str, label: str,
+    pad: ui.Insets, align_right: bool, selected: bool, trim: ui.TextTrim,
+) {
+    let ink = if selected { ui.Color.with_alpha(th.on_accent, 0.90) } else { th.text_secondary }
+    let style = v.style(ui.Style {
+        color: .Some(ink),
+        text_align: .Some(if align_right { .Right } else { .Left }),
+        text_trim: trim,
+        pad: ui.Insets { top: 3.0, ..pad },
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        transition: .Snap,
+    })
+    v.text_box(key, label, ui.Sizing.fill(), ui.Sizing.fixed(21.0), style)
+}
+
+priv fn list_cols_draw_tags_cell(s: AppState, ent: cp.core.FsEntry, selected: bool, pad: ui.Insets, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let tags = list_cols_tags_for_entry(s, ent)
+    if tags.is_empty() {
+        list_cols_draw_text_cell(mut v, th, "tags_empty", "--", pad, false, selected, .Cap)
+        return
+    }
+    let ink = if selected { ui.Color.with_alpha(th.on_accent, 0.92) } else { th.text_secondary }
+    let txt_st = v.style(ui.Style {
+        color: .Some(ink),
+        text_trim: .Cap,
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+        transition: .Snap,
+    })
+    v.row("tags_cell", ui.Box { h: ui.Sizing.fixed(21.0), align: .Center, gap: 4.0, pad }) { mut v =>
+        for ti in 0u64..std.num.min(3u64, tags.len()) {
+            tags_draw_dot(mut v, th, "tdot_${ti}", tag_color_for_name(s, tags[ti]), 7.0, selected, false)
+        }
+        v.text_box("tlabel", std.text.join(tags, ", "), ui.Sizing.fill(), ui.Sizing.hug(), txt_st)
+    }
+}
+
+pub fn list_cols_draw_row(
+    s: AppState,
+    pane: PaneState,
+    idx: u64,
+    ent: cp.core.FsEntry,
+    striped: bool,
+    dir_springs: Map<str, f32>,
+    row_h: f32,
+    layout: ListColsLayout,
+    mut v: ui.View<AppMsg>,
+) {
+    let th = s.theme
+    let selected = pane_is_selected(pane, ent.path)
+    let focused = is_active_window_focused(s)
+    let sel_active = selected && focused
+    let bg = appearance_list_row_bg(th, selected, striped, focused)
+    let hov = appearance_list_row_hover_bg(th, selected, striped, focused)
+    // Explicitly `transition: .Snap` + `animate: false` so shifted rows below never double-slide via FLIP!
+    let row_st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(hov),
+        corners: .Squircle,
+        radius: 6.0,
+        clip_children: true,
+        transition: .Snap,
+        animate: false,
+    })
+    let clipped = row_h < 20.95
+
+    if clipped {
+        let clip_st = v.style(ui.Style { clip_children: true, transition: .Snap, animate: false })
+        v.col("clip_${ent.path}", ui.Box { style: clip_st, h: ui.Sizing.fixed(std.num.max(0.5, row_h)) }) { mut v =>
+            list_cols_draw_row_inner(s, pane, idx, ent, sel_active, row_st, layout, dir_springs, mut v)
+        }
+    } else {
+        list_cols_draw_row_inner(s, pane, idx, ent, sel_active, row_st, layout, dir_springs, mut v)
+    }
+}
+
+priv fn list_cols_draw_row_inner(
+    s: AppState,
+    pane: PaneState,
+    idx: u64,
+    ent: cp.core.FsEntry,
+    sel_active: bool,
+    row_st: ui.StyleId,
+    layout: ListColsLayout,
+    dir_springs: Map<str, f32>,
+    mut v: ui.View<AppMsg>,
+) {
+    let th = s.theme
+    v.grid(ent.path, ui.Box { style: row_st, h: ui.Sizing.fixed(21.0), gap: 0.0 }, layout.tracks.view_of()) { mut v =>
+        for ci in 0u64..layout.cols.len() {
+            let col = layout.cols[ci]
+            let pad = list_cols_cell_insets(layout, ci)
+            match col {
+                .Name => {
+                    v.row("identity", ui.Box { style: v.style(ui.Style { clip_children: true }), h: ui.Sizing.fixed(21.0), align: .Center, gap: LIST_NAME_GAP, pad: ui.Insets { left: LIST_NAME_LEAD, ..pad } }) { mut v =>
+                        let name_w = list_cols_text_width(layout, ci) - (if ent.depth > 0u64 { ent.depth.to_f32() * 18.0 + LIST_NAME_GAP } else { 0.0 })
+                        let cloud_w = cloud_status_badge_width(s, idx, ent)
+                        if cloud_w > 0.0 { name_w -= cloud_w + LIST_NAME_GAP }
+                        if !ent.git_status.is_empty() {
+                            name_w -= 9.0 + LIST_NAME_GAP + v.measure_text(ent.git_status, ui.Font.sized(10.5, ui.FACE_REGULAR))
+                        }
+                        let tags = if layout.cols.contains(.Tags) { [] } else { list_cols_tags_for_entry(s, ent) }
+                        let tag_n = std.num.min(3u64, std.num.min(tags.len(), (std.num.max(0.0, name_w - 48.0) / (7.0 + LIST_NAME_GAP)).to_u64()))
+                        name_w -= tag_n.to_f32() * (7.0 + LIST_NAME_GAP)
+                        list_cols_draw_disclosure(s, pane, idx, ent, sel_active, dir_springs, mut v)
+                        cloud_draw_entry_art(s, ent, LIST_ART_W, LIST_ART_W, true, mut v)
+                        list_cols_draw_entry_name(s, pane, idx, ent, sel_active, name_w, mut v)
+                        for ti in 0u64..tag_n {
+                            tags_draw_dot(mut v, th, "tag_${ti}", tag_color_for_name(s, tags[ti]), 7.0, sel_active, false)
+                        }
+                        if !ent.git_status.is_empty() {
+                            let gink = if sel_active {
+                                ui.Color.with_alpha(th.on_accent, 0.90)
+                            } else {
+                                match ent.git_status { "A" => th.green, "D" => th.danger, _ => th.warning }
+                            }
+                            let gdot = v.style(ui.Style { bg: .Some(gink), radius: 3.0, transition: .Snap })
+                            v.row("git_mark", ui.Box { w: ui.Sizing.hug(), gap: 4.0, align: .Center }) { mut v =>
+                                v.rect("dot", ui.Box { style: gdot, w: ui.Sizing.fixed(5.0), h: ui.Sizing.fixed(5.0) })
+                                chrome_text(mut v, "status", ent.git_status.clone(), ui.Sizing.hug(), gink, 10.5, ui.FACE_REGULAR)
+                            }
+                        }
+                        cloud_draw_status_badge(s, idx, ent, sel_active, mut v)
+                    }
+                }
+                .CloudStatus => {
+                    cloud_draw_status_column_cell(s, ent, sel_active, pad, mut v)
+                }
+                .Tags => {
+                    list_cols_draw_tags_cell(s, ent, sel_active, pad, mut v)
+                }
+                .DateModified | .DateCreated | .DateAdded | .DateLastOpened => {
+                    let ts = list_cols_date_timestamp(s, ent, col)
+                    let fit = list_date_to_width(ts, s.now_ns, s.local_tz, list_cols_text_width(layout, ci), mut v) { mut ctx, move label =>
+                        ctx.measure_text(label, ui.Font.sized(12.0, ui.FACE_REGULAR))
+                    }
+                    list_cols_draw_text_cell(mut v, th, ListColId.to_key(col), fit.text, pad, false, sel_active, .None)
+                    if !fit.tooltip.is_empty() { list_cols_attach_tooltip(mut v, fit.tooltip, idx, ent) }
+                }
+                _ => {
+                    let txt = list_cols_cell_text(s, pane, ent, col)
+                    list_cols_draw_text_cell(mut v, th, ListColId.to_key(col), txt, pad, ListColId.align_right(col), sel_active, .Cap)
+                }
+            }
+        }
+    }
+}
+
+priv fn list_cols_draw_entry_name(s: AppState, pane: PaneState, idx: u64, ent: cp.core.FsEntry, selected_row: bool, width: f32, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let renaming = pane.renaming_path is .Some(path) && path == ent.path
+    let ink = if renaming { ui.Color.clear() } else if selected_row { th.on_accent } else { th.text }
+    let style = v.style(ui.Style {
+        color: .Some(ink),
+        text_align: .Some(.Left),
+        text_trim: .None,
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        transition: .Snap,
+    })
+    let shown = browser_entry_label(s, ent)
+    let fit = if renaming { shown.clone() } else {
+        middle_truncate_to_width(shown, width, mut v) { mut ctx, move label =>
+            ctx.measure_text(label, ui.Font.sized(13.0, ui.FACE_REGULAR))
+        }
+    }
+    v.text_box("name", fit, ui.Sizing.fill(), ui.Sizing.fixed(18.0), style)
+    if fit != shown { list_cols_attach_tooltip(mut v, if ent.name.is_empty() { shown } else { ent.name }, idx, ent) }
+}
+
+priv fn list_cols_attach_tooltip(mut v: ui.View<AppMsg>, text: str, idx: u64, ent: cp.core.FsEntry) {
+    let tip = text.clone()
+    let path = ent.path.clone()
+    let folder = ent.is_dir
+    v.on_input { move ev => list_cols_tooltip_reply(tip, idx, path, folder, ev) }
+}
+
+pub fn list_cols_tooltip_reply(tip: str, idx: u64, path: str, folder: bool, ev: ui.InputEvent) -> ui.Reply<AppMsg> {
+    match ev.kind {
+        .Move => .Send(.Cloud(.ShowTooltip { text: tip.clone(), x: ev.rect.x, y: ev.rect.y + ev.rect.h + 4.0 })),
+        .Leave => .Send(.Cloud(.HideTooltip)),
+        // Raw button input goes to the innermost handler; forward it with the
+        // same semantics as a press on the rest of the row.
+        _ => browser_entry_reply(idx, path, folder, ev),
+    }
+}

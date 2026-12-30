@@ -1,0 +1,507 @@
+namespace cp.core
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Extracts lowercase file extension without dot (e.g. "Launch plan.md" -> "md").
+pub fn file_extension(name: str) -> str {
+    if name.is_empty() || name == "." || name == ".." {
+        return ""
+    }
+    let last_dot: Option<u64> = .None
+    let i = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = name.byte(i)
+        if b == '/' {
+            break
+        }
+        if b == '.' {
+            if i > 0u64 && name.byte(i - 1u64) != '/' {
+                last_dot = .Some(i)
+            }
+            break
+        }
+    }
+    let .Some(dot_ix) = last_dot else {
+        return ""
+    }
+    if dot_ix + 1u64 >= name.len() {
+        return ""
+    }
+    let slice: view str = name[dot_ix + 1u64..]
+    ascii_lower(slice.to_owned())
+}
+
+/// Extracts leaf file/folder name from a path.
+pub fn path_basename(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed == "/" {
+        return "Macintosh HD"
+    }
+    let end = trimmed.len()
+    while end > 1u64 && trimmed.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        if trimmed.byte(i) == '/' {
+            let s: view str = trimmed[i + 1u64..end]
+            return s.to_owned()
+        }
+    }
+    let s: view str = trimmed[..end]
+    s.to_owned()
+}
+
+/// Extracts parent directory of `path`.
+pub fn path_parent(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/"
+    }
+    let end = trimmed.len()
+    while end > 1u64 && trimmed.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        if trimmed.byte(i) == '/' {
+            if i == 0u64 {
+                return "/"
+            }
+            let p: view str = trimmed[..i]
+            return p.to_owned()
+        }
+    }
+    "/"
+}
+
+/// Joins two paths cleanly without duplicate slashes.
+pub fn join_path(dir: str, name: str) -> str {
+    if dir.is_empty() {
+        return name.clone()
+    }
+    if dir == "/" {
+        return "/${name}"
+    }
+    if dir.ends_with("/") {
+        "${dir}${name}"
+    } else {
+        "${dir}/${name}"
+    }
+}
+
+/// Returns compact display path relative to HOME (`~/Documents/...`).
+pub fn compact_path(path: str, home: str) -> str {
+    if !home.is_empty() && path == home {
+        return "~"
+    }
+    if !home.is_empty() && path.starts_with("${home}/") {
+        let rest: view str = path[home.len()..]
+        return "~${rest}"
+    }
+    path.clone()
+}
+
+/// Returns true when `ext` (lowercase, no dot) identifies a macOS bundle/package directory.
+pub fn is_known_package_ext(ext: str) -> bool {
+    match ext {
+        "app" | "bundle" | "framework" | "kext" | "plugin" | "prefpane" | "qlgenerator"
+        | "appex" | "xpc" | "component" | "pkg" | "mpkg" | "rtfd" | "pages" | "numbers"
+        | "key" | "xcodeproj" | "xcworkspace" | "playground" | "photoslibrary"
+        | "fcpbundle" | "logicx" | "band" | "scptd" | "workflow" | "action" | "saver"
+        | "mdimporter" | "spotlightimporter" | "wdgt" | "dvdproj" | "imovielibrary"
+        | "tvlibrary" | "musiclibrary" => true
+        _ => false
+    }
+}
+
+/// Computes the fallback display name for an item (hides `.app` extension on applications).
+pub fn display_name_for(name: str, is_app: bool) -> str {
+    if is_app && name.len() > 4u64 && ascii_lower(name).ends_with(".app") {
+        let stripped: view str = name[..name.len() - 4u64]
+        return stripped.to_owned()
+    }
+    name.clone()
+}
+
+/// Classifies a filename into a `FileCategory` and friendly description string.
+pub fn classify_file(name: str, is_dir: bool) -> (FileCategory, str) {
+    let ext = file_extension(name)
+    if ext == "app" {
+        return (.Application, "Application")
+    }
+    if is_dir {
+        match ext {
+            "pages" => return (.Document, "Pages Publication")
+            "rtfd" => return (.Document, "Rich Text Document")
+            "numbers" => return (.Spreadsheet, "Numbers Spreadsheet")
+            "key" => return (.Presentation, "Keynote Presentation")
+            "xcodeproj" | "xcworkspace" => return (.Code, "Xcode Project")
+            "playground" => return (.Code, "Xcode Playground")
+            "pkg" | "mpkg" => return (.Installer, "Installer Package")
+            "photoslibrary" => return (.Image, "Photos Library")
+            _ => {
+                if is_known_package_ext(ext) {
+                    return (.Other, "Package")
+                }
+                return (.Folder, "Folder")
+            }
+        }
+    }
+    match ext {
+        "md" | "markdown" | "mdx" => (.Markdown, "Markdown document")
+        "pdf" => (.Pdf, "PDF document")
+        "png" => (.Image, "PNG image")
+        "jpg" | "jpeg" => (.Image, "JPEG image")
+        "heic" | "heif" => (.Image, "HEIF image")
+        "webp" | "gif" | "bmp" | "tiff" | "tif" | "ico" => (.Image, "Image")
+        "svg" => (.Image, "SVG vector")
+        "mov" => (.Video, "QuickTime movie")
+        "mp4" | "m4v" => (.Video, "MPEG-4 movie")
+        "mkv" | "avi" | "webm" => (.Video, "Video")
+        "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" => (.Audio, "Audio")
+        "doc" | "docx" | "pages" | "rtf" | "rtfd" | "txt" | "odt" => (.Document, "Document")
+        "xls" | "xlsx" | "numbers" | "csv" | "tsv" => (.Spreadsheet, "Spreadsheet")
+        "key" | "ppt" | "pptx" => (.Presentation, "Presentation")
+        "dmg" => (.Installer, "Disk Image")
+        "pkg" | "mpkg" => (.Installer, "Installer package")
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" => (.Archive, "Archive")
+        "blood" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "swift" | "go" | "c" | "h" | "m" | "mm" | "cpp" | "json" | "toml" | "yaml" | "yml" | "sh" | "zsh" | "html" | "css" | "sql" | "xcodeproj" | "xcworkspace" | "playground" => (.Code, "Source code")
+        _ => (.Other, if ext.is_empty() { "Document" } else { "${ascii_upper(ext)} file" })
+    }
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Finder-style natural case-insensitive comparison ("Item 2" < "Item 10").
+pub fn natural_cmp_str(a: str, b: str) -> Ordering {
+    let ia = 0u64
+    let ib = 0u64
+    let na = a.len()
+    let nb = b.len()
+    while ia < na && ib < nb {
+        let ba = a.byte(ia)
+        let bb = b.byte(ib)
+        if is_digit_byte(ba) && is_digit_byte(bb) {
+            let za = ia
+            while za < na && a.byte(za) == '0' { za += 1u64 }
+            let ea = za
+            while ea < na && is_digit_byte(a.byte(ea)) { ea += 1u64 }
+            let zb = ib
+            while zb < nb && b.byte(zb) == '0' { zb += 1u64 }
+            let eb = zb
+            while eb < nb && is_digit_byte(b.byte(eb)) { eb += 1u64 }
+
+            let len_a = ea - za
+            let len_b = eb - zb
+            if len_a != len_b {
+                return if len_a < len_b { .Less } else { .Greater }
+            }
+            for k in 0u64..len_a {
+                let da = a.byte(za + k)
+                let db = b.byte(zb + k)
+                if da != db {
+                    return if da < db { .Less } else { .Greater }
+                }
+            }
+            let raw_a = ea - ia
+            let raw_b = eb - ib
+            if raw_a != raw_b {
+                return if raw_a < raw_b { .Less } else { .Greater }
+            }
+            ia = ea
+            ib = eb
+        } else {
+            let la = lower_byte(ba)
+            let lb = lower_byte(bb)
+            if la != lb {
+                return if la < lb { .Less } else { .Greater }
+            }
+            ia += 1u64
+            ib += 1u64
+        }
+    }
+    if ia < na {
+        return .Greater
+    }
+    if ib < nb {
+        return .Less
+    }
+    for i in 0u64..na {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return if ba < bb { .Less } else { .Greater }
+        }
+    }
+    .Equal
+}
+
+/// Detects partial browser downloads that Tidy Downloads must leave untouched.
+pub fn is_in_progress_download(name: str) -> bool {
+    let low = ascii_lower(name)
+    low.ends_with(".crdownload")
+        || low.ends_with(".download")
+        || low.ends_with(".part")
+        || low.ends_with(".tmp")
+}
+
+/// Formats bytes into crisp macOS finder strings ("Zero bytes", "4 KB", "2.4 MB", "147.8 GB").
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes == 0u64 {
+        return "0 B"
+    }
+    let kb: u64 = 1000u64
+    let mb: u64 = 1000u64 * 1000u64
+    let gb: u64 = 1000u64 * 1000u64 * 1000u64
+    if bytes < kb {
+        "${bytes} B"
+    } else if bytes < mb {
+        "${(bytes + 500u64) / kb} KB"
+    } else if bytes < gb {
+        let whole = bytes / mb
+        let tenths = ((bytes % mb) * 10u64) / mb
+        if whole >= 100u64 {
+            "${whole} MB"
+        } else {
+            "${whole}.${tenths} MB"
+        }
+    } else {
+        let whole = bytes / gb
+        let tenths = ((bytes % gb) * 10u64) / gb
+        if whole >= 100u64 && tenths == 0u64 {
+            "${whole} GB"
+        } else {
+            "${whole}.${tenths} GB"
+        }
+    }
+}
+
+/// Formats integer counts with commas (e.g. 1204 -> "1,204").
+pub fn format_count(n: u64) -> str {
+    let s = "${n}"
+    if s.len() <= 3u64 {
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + s.len() / 3u64)
+    let rem = s.len() % 3u64
+    let first_group = if rem == 0u64 { 3u64 } else { rem }
+    for i in 0u64..s.len() {
+        if i >= first_group && ((i - first_group) % 3u64 == 0u64) {
+            out.push_byte(',')
+        }
+        out.push_byte(s.byte(i))
+    }
+    out.to_str() ?? s
+}
+
+/// Formats token counts cleanly ("9.4 million", "7.1M", "420K", "850").
+pub fn format_tokens_short(tokens: u64) -> str {
+    if tokens >= 1_000_000u64 {
+        let whole = tokens / 1_000_000u64
+        let tenths = ((tokens % 1_000_000u64) * 10u64) / 1_000_000u64
+        "${whole}.${tenths}M"
+    } else if tokens >= 1_000u64 {
+        "${tokens / 1_000u64}K"
+    } else {
+        "${tokens}"
+    }
+}
+
+/// Formats relative timestamps ("just now", "12 min ago", "2 hr ago", "yesterday", "14 Nov 2026").
+pub fn format_relative_ns(ts_ns: i64, now_ns: i64) -> str {
+    if ts_ns <= 0i64 {
+        return "—"
+    }
+    let ts_s = ts_ns / 1_000_000_000i64
+    let now_s = now_ns / 1_000_000_000i64
+    let diff = now_s - ts_s
+    if diff < 60i64 {
+        return "just now"
+    }
+    if diff < 3600i64 {
+        return "${diff / 60i64} min ago"
+    }
+    if diff < 86400i64 {
+        return "${diff / 3600i64} hr ago"
+    }
+    if diff < 172800i64 {
+        return "yesterday"
+    }
+    format_date_ns(ts_ns)
+}
+
+priv struct CivilDate {
+    year: i64
+    month: i64
+    day: i64
+}
+
+priv fn civil_from_days(z_in: i64) -> CivilDate {
+    let z = z_in + 719468i64
+    let era = if z >= 0i64 { z } else { z - 146096i64 } / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let yr = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+    CivilDate { year: yr, month: m, day: d }
+}
+
+priv fn month_abbrev(m: i64) -> str {
+    match m {
+        1i64 => "Jan"
+        2i64 => "Feb"
+        3i64 => "Mar"
+        4i64 => "Apr"
+        5i64 => "May"
+        6i64 => "Jun"
+        7i64 => "Jul"
+        8i64 => "Aug"
+        9i64 => "Sep"
+        10i64 => "Oct"
+        11i64 => "Nov"
+        _ => "Dec"
+    }
+}
+
+pub fn format_date_ns(ts_ns: i64) -> str {
+    format_date_ns_with_offset(ts_ns, 0i64)
+}
+
+/// Fallback Finder-style date + time string ("Today at 2:51 PM", "Yesterday at 9:15 AM", "Dec 28, 2026 at 2:51 PM").
+pub fn format_finder_date_ns(ts_ns: i64, now_ns: i64) -> str {
+    format_finder_date_ns_with_offset(ts_ns, now_ns, 0i64, 0i64)
+}
+
+pub fn clip_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    if max_bytes <= 3u64 {
+        let end = s.floor_char_boundary(max_bytes)
+        let part: view str = s[..end]
+        return part.to_owned()
+    }
+    let end = s.floor_char_boundary(max_bytes - 3u64)
+    let part: view str = s[..end]
+    "${part}..."
+}
+
+/// Extracts H1..H3 headings from Markdown source while skipping fenced code blocks.
+pub fn extract_markdown_headings(src: str) -> Vec<MarkdownHeading> {
+    let out: Vec<MarkdownHeading> = []
+    let lines = src.split("\n")
+    let in_fence = false
+    for li in 0u64..lines.len() {
+        let trimmed = lines[li].trim()
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence {
+            continue
+        }
+        let level: u8 = 0u8
+        while level < 6u8 && level.to_u64() < trimmed.len() && trimmed.byte(level.to_u64()) == '#' {
+            level += 1u8
+        }
+        if level >= 1u8 && level <= 3u8 && level.to_u64() < trimmed.len() && trimmed.byte(level.to_u64()) == ' ' {
+            let rest: view str = trimmed[level.to_u64() + 1u64..]
+            let title = rest.trim()
+            if !title.is_empty() {
+                out.push(MarkdownHeading {
+                    level,
+                    title,
+                    line_idx: li,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Toggles `- [ ]` <-> `- [x]` on a specific 0-based line index of Markdown text.
+pub fn toggle_markdown_task_at(src: str, target_line: u64) -> str {
+    let lines = src.split("\n")
+    if target_line >= lines.len() {
+        return src.clone()
+    }
+    let ln = lines[target_line]
+    let updated = if ln.contains("- [ ] ") {
+        ln.replace("- [ ] ", "- [x] ")
+    } else if ln.contains("- [x] ") {
+        ln.replace("- [x] ", "- [ ] ")
+    } else if ln.contains("- [X] ") {
+        ln.replace("- [X] ", "- [ ] ")
+    } else if ln.contains("* [ ] ") {
+        ln.replace("* [ ] ", "* [x] ")
+    } else if ln.contains("* [x] ") {
+        ln.replace("* [x] ", "* [ ] ")
+    } else {
+        ln.clone()
+    }
+    lines[target_line] = updated
+    std.text.join(lines, "\n")
+}
+
+/// Extracts hostname/domain from a URL string ("https://calmdesign.example.com/foo" -> "calmdesign.example.com").
+pub fn url_domain(url: str) -> str {
+    let trimmed = url.trim()
+    let rest: view str = if (try trimmed.find("://")) is .Ok(pos) {
+        trimmed[pos + 3u64..]
+    } else {
+        trimmed[..]
+    }
+    let end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' || b == ':' {
+            end = i
+            break
+        }
+    }
+    let dom: view str = rest[..end]
+    if dom.starts_with("www.") && dom.len() > 4u64 {
+        let stripped: view str = dom[4u64..]
+        stripped.to_owned()
+    } else {
+        dom.to_owned()
+    }
+}

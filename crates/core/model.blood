@@ -1,0 +1,817 @@
+namespace cp.core
+
+/// Semantic kind classification for files and folders in CrimsonPath.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum FileCategory {
+    Folder
+    Application
+    Image
+    Video
+    Audio
+    Pdf
+    Markdown
+    Document
+    Spreadsheet
+    Presentation
+    Code
+    Archive
+    Installer
+    Other
+}
+
+pub fn FileCategory.label(c: FileCategory) -> str {
+    match c {
+        .Folder => "Folder"
+        .Application => "Application"
+        .Image => "Image"
+        .Video => "Video"
+        .Audio => "Audio"
+        .Pdf => "PDF"
+        .Markdown => "Markdown"
+        .Document => "Document"
+        .Spreadsheet => "Spreadsheet"
+        .Presentation => "Presentation"
+        .Code => "Code"
+        .Archive => "Archive"
+        .Installer => "Installer"
+        .Other => "Other"
+    }
+}
+
+pub fn FileCategory.plural_label(c: FileCategory) -> str {
+    match c {
+        .Folder => "Folders"
+        .Application => "Applications"
+        .Image => "Images"
+        .Video => "Videos"
+        .Audio => "Music"
+        .Pdf => "PDFs"
+        .Markdown => "Markdown"
+        .Document => "Documents"
+        .Spreadsheet => "Spreadsheets"
+        .Presentation => "Presentations"
+        .Code => "Code"
+        .Archive => "Archives"
+        .Installer => "Installers"
+        .Other => "Other"
+    }
+}
+
+pub fn FileCategory.badge(c: FileCategory, ext: str) -> str {
+    let low = ascii_lower(ext)
+    if !low.is_empty() && low.len() <= 4u64 {
+        return ascii_upper(low)
+    }
+    match c {
+        .Folder => "DIR"
+        .Application => "APP"
+        .Image => "IMG"
+        .Video => "VID"
+        .Audio => "AUD"
+        .Pdf => "PDF"
+        .Markdown => "MD"
+        .Document => "DOC"
+        .Spreadsheet => "XLS"
+        .Presentation => "KEY"
+        .Code => "SRC"
+        .Archive => "ZIP"
+        .Installer => "DMG"
+        .Other => "FILE"
+    }
+}
+
+pub fn FileCategory.color_hex(c: FileCategory) -> str {
+    match c {
+        .Folder => "#7C6DF2"
+        .Application => "#38BDF8"
+        .Image => "#38BDF8"
+        .Video => "#F472B6"
+        .Audio => "#A78BFA"
+        .Pdf => "#F87171"
+        .Markdown => "#8B7CF6"
+        .Document => "#60A5FA"
+        .Spreadsheet => "#34D399"
+        .Presentation => "#FBBF24"
+        .Code => "#2DD4BF"
+        .Archive => "#FB923C"
+        .Installer => "#94A3B8"
+        .Other => "#9CA3AF"
+    }
+}
+
+/// Group bucket used for CrimsonPath "Group by Kind" view (collapses Documents/Markdown/Sheets/Slides/Code cleanly).
+pub fn FileCategory.tidy_group_name(c: FileCategory) -> str {
+    match c {
+        .Folder => "Folders"
+        .Application => "Applications"
+        .Video => "Videos"
+        .Image => "Images"
+        .Pdf => "PDFs"
+        .Markdown | .Document | .Spreadsheet | .Presentation | .Code => "Documents"
+        .Audio => "Music"
+        .Archive => "Archives"
+        .Installer => "Installers"
+        .Other => "Other"
+    }
+}
+
+/// Ordered list of loose-file categories configurable in Tidy Downloads.
+pub fn FileCategory.tidy_categories() -> Vec<FileCategory> {
+    [
+        .Document,
+        .Spreadsheet,
+        .Presentation,
+        .Markdown,
+        .Code,
+        .Pdf,
+        .Image,
+        .Video,
+        .Audio,
+        .Archive,
+        .Installer,
+        .Other,
+    ]
+}
+
+/// Legacy default subfolder inside Downloads for untouched rules.
+pub fn FileCategory.default_tidy_subfolder(c: FileCategory) -> str {
+    FileCategory.tidy_group_name(c)
+}
+
+/// Dedicated per-type subfolder name when splitting the Documents lump.
+pub fn FileCategory.own_tidy_subfolder(c: FileCategory) -> str {
+    FileCategory.plural_label(c)
+}
+
+/// Destination mode for a file type in Tidy Downloads.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TidyDestKind {
+    DefaultSubfolder
+    CustomSubfolder
+    CustomFolder
+    LeaveInDownloads
+}
+
+/// Persisted per-file-type Tidy Downloads rule.
+@derive(Eq, Show, std.Json)
+pub struct TidyTypeRule {
+    pub category: FileCategory = .Other
+    pub kind: TidyDestKind = .DefaultSubfolder
+    pub target: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SortKey {
+    Name
+    Kind
+    DateModified
+    DateAdded
+    Size
+    DateCreated
+    DateLastOpened
+    Version
+    Comments
+    Tags
+    CloudStatus
+}
+
+pub fn SortKey.label(s: SortKey) -> str {
+    match s {
+        .Name => "Name"
+        .Kind => "Kind"
+        .DateModified => "Date Modified"
+        .DateAdded => "Date Added"
+        .Size => "Size"
+        .DateCreated => "Date Created"
+        .DateLastOpened => "Date Last Opened"
+        .Version => "Version"
+        .Comments => "Comments"
+        .Tags => "Tags"
+        .CloudStatus => "iCloud Status"
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ViewMode {
+    Grid
+    List
+    GroupByKind
+    GroupByDate
+}
+
+pub fn ViewMode.label(m: ViewMode) -> str {
+    match m {
+        .Grid => "Icons"
+        .List => "List"
+        .GroupByKind => "Kind"
+        .GroupByDate => "Date"
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum IconScale {
+    Small
+    Medium
+    Large
+}
+
+pub fn IconScale.card_w(s: IconScale) -> f32 {
+    match s {
+        .Small => 136.0
+        .Medium => 168.0
+        .Large => 208.0
+    }
+}
+
+pub fn IconScale.card_h(s: IconScale) -> f32 {
+    match s {
+        .Small => 118.0
+        .Medium => 144.0
+        .Large => 176.0
+    }
+}
+
+pub fn IconScale.step_up(s: IconScale) -> IconScale {
+    match s {
+        .Small => .Medium
+        .Medium => .Large
+        .Large => .Large
+    }
+}
+
+pub fn IconScale.step_down(s: IconScale) -> IconScale {
+    match s {
+        .Small => .Small
+        .Medium => .Small
+        .Large => .Medium
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LayoutKind {
+    OnePane
+    SideBySide
+    Stacked
+    ThreeColumns
+    OneBigTwoSmall
+    FourPanes
+}
+
+pub fn LayoutKind.label(k: LayoutKind) -> str {
+    match k {
+        .OnePane => "One Pane"
+        .SideBySide => "Side by Side"
+        .Stacked => "Stacked"
+        .ThreeColumns => "Three Columns"
+        .OneBigTwoSmall => "One Big, Two Small"
+        .FourPanes => "Four"
+    }
+}
+
+pub fn LayoutKind.pane_count(k: LayoutKind) -> u64 {
+    match k {
+        .OnePane => 1u64
+        .SideBySide | .Stacked => 2u64
+        .ThreeColumns | .OneBigTwoSmall => 3u64
+        .FourPanes => 4u64
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MarkdownMode {
+    Preview
+    Edit
+    Split
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BookmarkViewMode {
+    Cards
+    Headlines
+    List
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PackageTool {
+    Homebrew
+    Npm
+    Pip
+    Cargo
+    Go
+}
+
+pub fn PackageTool.label(t: PackageTool) -> str {
+    match t {
+        .Homebrew => "Homebrew"
+        .Npm => "npm"
+        .Pip => "pip"
+        .Cargo => "Cargo"
+        .Go => "Go"
+    }
+}
+
+pub fn PackageTool.short_code(t: PackageTool) -> str {
+    match t {
+        .Homebrew => "Br"
+        .Npm => "np"
+        .Pip => "py"
+        .Cargo => "rs"
+        .Go => "go"
+    }
+}
+
+pub fn PackageTool.badge_hex(t: PackageTool) -> str {
+    match t {
+        .Homebrew => "#F59E0B"
+        .Npm => "#EF4444"
+        .Pip => "#3B82F6"
+        .Cargo => "#FB923C"
+        .Go => "#06B6D4"
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PackageFilter {
+    All
+    Apps
+    YouInstalled
+    CameWithOthers
+    Caches
+    Duplicates
+    NotRunLately
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CleanSafety {
+    SafeToClear
+    YourCall
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CleanCategory {
+    DeveloperCaches
+    Duplicates
+    Installers
+    OldFiles
+    MailAttachments
+    AppLeftovers
+    UnusedApps
+    Recordings
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum AgentKind {
+    ClaudeCode
+    Codex
+    Cursor
+    Grok
+    Other
+    Augment
+    OpenCode
+}
+
+/// `Cursor` and `Grok` are one product, Grok Build (formerly Cursor). Both variants stay so
+/// old saved data still decodes; new scans only produce `Grok`.
+pub fn AgentKind.label(a: AgentKind) -> str {
+    match a {
+        .ClaudeCode => "Claude Code"
+        .Codex => "Codex"
+        .Cursor | .Grok => "Grok Build"
+        .Augment => "Augment"
+        .OpenCode => "OpenCode"
+        .Other => "Agent"
+    }
+}
+
+pub fn AgentKind.badge_hex(a: AgentKind) -> str {
+    match a {
+        .ClaudeCode => "#E07A48"
+        .Codex => "#E4E4E7"
+        .Cursor | .Grok => "#8B7CF6"
+        .Augment => "#34D399"
+        .OpenCode => "#14B8A6"
+        .Other => "#9CA3AF"
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum UsagePeriod {
+    Today
+    Week
+    Month
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WorkspaceTab {
+    Overview
+    Folders
+    Images
+    Documents
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SearchHitKind {
+    Workspace
+    Folder
+    Image
+    Video
+    Audio
+    Document
+    Bookmark
+}
+
+/// Core filesystem item metadata.
+@derive(Eq, Show, std.Json)
+pub struct FsEntry {
+    pub name: str = ""
+    pub display_name: str = ""
+    pub path: str = ""
+    pub is_dir: bool = false
+    pub is_app: bool = false
+    pub is_package: bool = false
+    pub is_symlink: bool = false
+    pub is_hidden: bool = false
+    pub category: FileCategory = .Other
+    pub ext: str = ""
+    pub kind_desc: str = ""
+    pub size_bytes: u64 = 0u64
+    pub size_known: bool = false
+    pub size_str: str = ""
+    pub item_count: Option<u64> = .None
+    pub modified_ns: i64 = 0i64
+    pub modified_str: str = ""
+    pub created_ns: i64 = 0i64
+    pub added_ns: i64 = 0i64
+    pub tags: Vec<str> = []
+    pub in_progress: bool = false
+    pub dimensions: str = ""
+    pub git_status: str = ""
+    pub depth: u64 = 0u64
+    pub sort_rank: u64 = 0u64
+}
+
+pub fn FsEntry.shown_name(e: FsEntry) -> str {
+    if !e.display_name.is_empty() {
+        e.display_name.clone()
+    } else {
+        e.name.clone()
+    }
+}
+
+pub fn FsEntry.is_expandable_dir(e: FsEntry) -> bool {
+    e.is_dir && !e.is_app && !e.is_package
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GitRepoInfo {
+    pub root: str = ""
+    pub branch: str = ""
+    pub dirty_count: u64 = 0u64
+    pub changed_count: u64 = 0u64
+    pub new_count: u64 = 0u64
+    pub deleted_count: u64 = 0u64
+    pub status_pending: bool = false
+    pub ahead: u64 = 0u64
+    pub behind: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct KindGroupSummary {
+    pub group_name: str = ""
+    pub category: FileCategory = .Other
+    pub count: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TidyMove {
+    pub src: str = ""
+    pub dst: str = ""
+    pub file_name: str = ""
+    pub kind_dir: str = ""
+    pub dest_display: str = ""
+    pub category: FileCategory = .Other
+    pub size_bytes: u64 = 0u64
+    pub included: bool = true
+    pub skipped_by_rule: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TidyMoveFailure {
+    pub src: str = ""
+    pub dst: str = ""
+    pub file_name: str = ""
+    pub reason: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TidyApplyResult {
+    pub record: UndoRecord = UndoRecord {}
+    pub moved_count: u64 = 0u64
+    pub skipped_count: u64 = 0u64
+    pub failures: Vec<TidyMoveFailure> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TidySuggestion {
+    pub title: str = ""
+    pub detail: str = ""
+    pub action_label: str = ""
+    pub bytes: u64 = 0u64
+    pub paths: Vec<str> = []
+    pub kept_paths: Vec<str> = []
+    pub kind: CleanCategory = .OldFiles
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TidyPlan {
+    pub target_dir: str = ""
+    pub total_bytes: u64 = 0u64
+    pub folder_count: u64 = 0u64
+    pub loose_count: u64 = 0u64
+    pub moves: Vec<TidyMove> = []
+    pub by_kind: Vec<KindGroupSummary> = []
+    pub suggestions: Vec<TidySuggestion> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub enum UndoFileOp {
+    Move { from: str, to: str }
+    CopyCreated { created: str }
+    CopyItem { src: str, created: str }
+    CreateDir { dir: str }
+    Rename { from: str, to: str }
+    Trash { original: str, trashed: str }
+    WriteText { path: str, prev_bytes: Vec<u8> }
+    CreateAlias { target: str, alias_path: str }
+    SetTags { path: str, prev_tags: Vec<str>, next_tags: Vec<str> }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UndoRecord {
+    pub id: u64 = 0u64
+    pub label: str = ""
+    pub ops: Vec<UndoFileOp> = []
+    pub created_ns: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SearchHit {
+    pub kind: SearchHitKind = .Document
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub path_or_url: str = ""
+    pub match_line: str = ""
+    pub match_start: u64 = 0u64
+    pub match_len: u64 = 0u64
+    pub date_str: str = ""
+    pub size_bytes: u64 = 0u64
+    pub score: i64 = 0i64
+    pub item_count: Option<u64> = .None
+    pub meta_badge: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WorkspaceItem {
+    pub path: str = ""
+    pub label: str = ""
+    pub is_dir: bool = false
+    pub category: FileCategory = .Other
+    pub size_bytes: u64 = 0u64
+    pub item_count: u64 = 0u64
+    pub modified_ns: i64 = 0i64
+    pub location_label: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WorkspaceDef {
+    pub id: u64 = 0u64
+    pub name: str = ""
+    pub description: str = ""
+    pub color_hex: str = "#7C6DF2"
+    pub items: Vec<WorkspaceItem> = []
+    pub updated_ns: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BookmarkEntry {
+    pub id: u64 = 0u64
+    pub title: str = ""
+    pub url: str = ""
+    pub domain: str = ""
+    pub collection: str = "General"
+    pub category: str = "Articles"
+    pub tags: Vec<str> = []
+    pub favorite: bool = false
+    pub summary: str = ""
+    pub accent_hex: str = "#8B7CF6"
+    pub added_ns: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedLayout {
+    pub id: u64 = 0u64
+    pub name: str = ""
+    pub summary: str = ""
+    pub arrangement: LayoutKind = .SideBySide
+    pub pane_paths: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AppearanceMode {
+    System
+    Light
+    Dark
+}
+
+/// Per-file-type "Open with" rule stored in CrimsonPath's own settings.
+/// Never alters macOS system-wide default apps.
+@derive(Eq, Show, std.Json)
+pub struct OpenWithRule {
+    pub file_type: str = ""
+    pub target: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ColumnWidthEntry {
+    pub col: str = ""
+    pub width: f32 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TagDef {
+    pub name: str = ""
+    /// Finder label color index: 0=None (hollow ring), 1=Gray, 2=Green, 3=Purple, 4=Blue, 5=Yellow, 6=Red, 7=Orange
+    pub color: u8 = 0u8
+    pub show_in_sidebar: bool = true
+    pub favorite: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AppSettings {
+    pub dark_theme: bool = true
+    pub appearance_mode: AppearanceMode = .System
+    pub show_hidden: bool = false
+    pub start_in_last_folder: bool = true
+    pub last_folder: str = ""
+    pub downloads_dir: str = ""
+    pub terminal_app: str = "Terminal"
+    pub editor_app: str = ""
+    pub icon_scale: IconScale = .Medium
+    pub default_view: ViewMode = .Grid
+    pub default_sort_key: SortKey = .Name
+    pub favorites: Vec<str> = []
+    pub sidebar_width: f32 = 228.0
+    pub text_scale: f32 = 1.0
+    pub sidebar_hidden: bool = false
+    pub collapsed_sections: Vec<str> = []
+    pub tidy_rules: Vec<TidyTypeRule> = []
+    pub open_with_rules: Vec<OpenWithRule> = []
+    pub hidden_sidebar_items: Vec<str> = []
+    pub hidden_sidebar_tags: Vec<str> = []
+    pub custom_tags: Vec<TagDef> = []
+    pub tags_seeded: bool = false
+    pub tint_folders_by_tag: bool = false
+    pub confirm_empty_trash: bool = true
+    pub show_path_bar: bool = true
+    pub show_status_bar: bool = true
+    pub show_extensions: bool = true
+    pub settings_win_frame: str = ""
+    pub visible_columns: Vec<str> = []
+    pub column_widths: Vec<ColumnWidthEntry> = []
+    pub recent_servers: Vec<str> = []
+    pub favorite_servers: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CleanCandidate {
+    pub id: u64 = 0u64
+    pub title: str = ""
+    pub reason: str = ""
+    pub category: CleanCategory = .DeveloperCaches
+    pub safety: CleanSafety = .SafeToClear
+    pub total_bytes: u64 = 0u64
+    pub paths: Vec<str> = []
+    pub kept_paths: Vec<str> = []
+    pub selected: bool = true
+    pub expanded: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiskBreakdown {
+    pub volume_name: str = "Macintosh HD"
+    pub total_bytes: u64 = 0u64
+    pub free_bytes: u64 = 0u64
+    pub used_bytes: u64 = 0u64
+    pub user_files_bytes: u64 = 0u64
+    pub apps_bytes: u64 = 0u64
+    pub system_bytes: u64 = 0u64
+    pub snapshots_bytes: u64 = 0u64
+    pub other_bytes: u64 = 0u64
+    pub reclaimable_bytes: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InstalledPkg {
+    pub name: str = ""
+    pub version: str = ""
+    pub description: str = ""
+    pub tool: PackageTool = .Homebrew
+    pub why_here: str = ""
+    pub is_app: bool = false
+    pub you_installed: bool = true
+    pub installed_str: str = ""
+    pub size_bytes: u64 = 0u64
+    pub install_path: str = ""
+    pub uninstall_cmd: str = ""
+    pub has_duplicate: bool = false
+    pub not_run_lately: bool = false
+    pub cache_bytes: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ToolSummary {
+    pub tool: PackageTool = .Homebrew
+    pub count: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AgentDayUsage {
+    pub label: str = ""
+    pub claude_tokens: u64 = 0u64
+    pub codex_tokens: u64 = 0u64
+    pub other_tokens: u64 = 0u64
+    pub total_tokens: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LocalhostServer {
+    pub port: u16 = 0u16
+    pub pid: u64 = 0u64
+    pub command: str = ""
+    pub project_name: str = ""
+    pub project_path: str = ""
+    pub running_str: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct McpServerInfo {
+    pub name: str = ""
+    pub agent: str = ""
+    pub command: str = ""
+    pub scope: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AgentSetupFile {
+    pub name: str = ""
+    pub path: str = ""
+    pub agent: str = ""
+    pub size_bytes: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AgentProject {
+    pub name: str = ""
+    pub path: str = ""
+    pub branch: str = ""
+    pub port: Option<u16> = .None
+    pub agents: Vec<AgentKind> = []
+    pub setup_files: Vec<AgentSetupFile> = []
+    pub mcp_servers: Vec<McpServerInfo> = []
+    pub tokens: u64 = 0u64
+    pub is_global: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AiAgentsSnapshot {
+    pub period: UsagePeriod = .Week
+    pub total_tokens: u64 = 0u64
+    pub estimated_cost_usd: u64 = 0u64
+    pub days: Vec<AgentDayUsage> = []
+    pub claude_tokens: u64 = 0u64
+    pub codex_tokens: u64 = 0u64
+    pub other_tokens: u64 = 0u64
+    pub servers: Vec<LocalhostServer> = []
+    pub projects: Vec<AgentProject> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MacSystemInfo {
+    pub model_name: str = "Mac"
+    pub chip: str = "Apple Silicon"
+    pub memory_str: str = "16 GB"
+    pub macos_version: str = "macOS"
+    pub hostname: str = "Mac"
+    pub uptime_str: str = ""
+    pub disk_total_bytes: u64 = 0u64
+    pub disk_free_bytes: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MarkdownHeading {
+    pub level: u8 = 1u8
+    pub title: str = ""
+    pub line_idx: u64 = 0u64
+}

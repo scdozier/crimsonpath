@@ -1,0 +1,478 @@
+namespace crimsonpath
+
+pub enum OpenWithMsg {
+    ShowContextPopup { paths: Vec<str>, x: f32, y: f32 }
+    LaunchApp { paths: Vec<str>, app_spec: str, kind: i32 }
+    CompressPaths(Vec<str>)
+}
+
+priv fn path_is_plain_dir_disk(path: str) -> bool needs { std.sys.Fs } {
+    let ext = cp.core.file_extension(cp.core.path_basename(path))
+    if cp.core.is_known_package_ext(ext) { return false }
+    let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(path)?) } catch { _ => .None }
+    match st_opt {
+        .Some(st) => st.kind == .Dir
+        .None => false
+    }
+}
+
+priv fn path_exists_lstat(path: str) -> bool needs { std.sys.Fs } {
+    let res = try std.sys.Fs.lstat(path)
+    res is .Ok(_)
+}
+
+/// Returns the target paths for a right-click action on `path` (the whole active selection if
+/// `path` is part of a multi-selection, otherwise just `[path]`).
+pub fn context_action_targets(s: AppState, path: str) -> Vec<str> {
+    let sel = active_pane_selected(s)
+    if sel.len() >= 2u64 && sel.contains(path) {
+        let out: Vec<str> = []
+        for p in sel { out.push(p.clone()) }
+        return out
+    }
+    [path.clone()]
+}
+
+/// Returns selected non-plain-folder paths in the active pane for the menu bar `File > Open With` submenu.
+pub fn openwith_file_menu_targets(s: AppState) -> Vec<str> {
+    if s.active_tab != .Folder { return [] }
+    let .Some(pane) = active_pane_view(s) else { return [] }
+    if pane.selected_paths.is_empty() { return [] }
+    let out: Vec<str> = []
+    for sp in pane.selected_paths {
+        let is_plain_dir = false
+        for ent in pane.entries {
+            if ent.path == sp {
+                is_plain_dir = cp.core.FsEntry.is_expandable_dir(ent)
+                break
+            }
+        }
+        if !is_plain_dir && !is_virtual_finder_path(sp) {
+            out.push(sp.clone())
+        }
+    }
+    out
+}
+
+/// Finder-style Compress menu label: `Compress “name”` for 1 item, `Compress N Items` for N >= 2.
+pub fn compress_menu_label(targets: Vec<str>) -> str {
+    if targets.len() >= 2u64 {
+        return "Compress ${targets.len()} Items"
+    }
+    if targets.len() == 1u64 {
+        let base = cp.core.path_basename(targets[0])
+        return "Compress “${base}”"
+    }
+    "Compress"
+}
+
+/// Computes the base archive stem (without `.zip`) matching macOS Finder:
+/// - Multiple items -> `"Archive"`
+/// - Single plain directory -> directory basename verbatim
+/// - Single file or package -> filename stem with last `.ext` stripped (keeping leading dot on dotfiles)
+pub fn compress_base_stem(targets: Vec<str>, single_is_plain_dir: bool) -> str {
+    if targets.len() != 1u64 {
+        return "Archive"
+    }
+    let base = cp.core.path_basename(targets[0])
+    if base.is_empty() {
+        return "Archive"
+    }
+    if single_is_plain_dir {
+        return base
+    }
+    let last_dot: Option<u64> = .None
+    for i in 0u64..base.len() {
+        if base.byte(i) == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    match last_dot {
+        .Some(idx) if idx > 0u64 => base[0u64..idx].clone()
+        _ => base
+    }
+}
+
+/// Returns a non-colliding `.zip` path inside `parent` (`stem.zip`, `stem 2.zip`, `stem 3.zip`, ...).
+pub fn compress_unique_zip_path(parent: str, stem: str) -> str needs { std.sys.Fs } {
+    let first = cp.core.join_path(parent, "${stem}.zip")
+    if !path_exists_lstat(first) {
+        return first
+    }
+    let n: u64 = 2u64
+    while n < 10000u64 {
+        let cand = cp.core.join_path(parent, "${stem} ${n}.zip")
+        if !path_exists_lstat(cand) {
+            return cand
+        }
+        n += 1u64
+    }
+    cp.core.join_path(parent, "${stem} ${n}.zip")
+}
+
+/// Returns whether the native "Open With" menu should include the built-in "CrimsonPath Editor"
+/// entry for `paths` (true when all selected files are Markdown, code, or plain text).
+pub fn openwith_offers_builtin_editor(paths: Vec<str>) -> bool {
+    if paths.is_empty() { return false }
+    for p in paths {
+        if !editor_is_supported_openwith_path(p) { return false }
+    }
+    true
+}
+
+/// Draws the context-menu Open With section:
+/// - Plain folders keep the two fixed "Open with <terminal>" and "Open with <editor>" rows.
+/// - Files and packages get a single "Open With" row that pops up the native macOS `NSMenu`.
+pub fn draw_context_openwith_rows(
+    s: AppState,
+    path: str,
+    is_dir: bool,
+    is_pkg: bool,
+    menu_x: f32,
+    menu_y: f32,
+    menu_w: f32,
+    mut v: ui.View<AppMsg>,
+) {
+    let th = s.theme
+    if is_dir && !is_pkg { return }
+    let targets = context_action_targets(s, path)
+    let popup_x = std.num.min(menu_x + menu_w - 6.0, std.num.max(8.0, s.win_w - 220.0))
+    let popup_y = std.num.clamp(menu_y + 72.0, 24.0, std.num.max(24.0, s.win_h - 40.0))
+    let style = v.style(ui.Style {
+        hover_bg: .Some(th.accent),
+        color: .Some(th.text),
+        hover_color: .Some(th.on_accent),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 3.0),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        text_align: .Some(.Left),
+    })
+    v.button_box(
+        "Open With",
+        "Open With ▸",
+        ui.Sizing.fill(),
+        ui.Sizing.fixed(24.0),
+        style,
+        .OpenWith(.ShowContextPopup { paths: targets, x: popup_x, y: popup_y }),
+    )
+}
+
+/// Draws the right-click `Compress “name”` / `Compress N Items` row.
+pub fn draw_context_compress_row(s: AppState, path: str, mut v: ui.View<AppMsg>) {
+    let targets = context_action_targets(s, path)
+    let lbl = compress_menu_label(targets)
+    browser_menu_row(mut v, s.theme, lbl, false, .OpenWith(.CompressPaths(targets)))
+}
+
+priv fn queue_compress_job(mut s: AppState, targets: Vec<str>) -> (i32, str) needs { std.sys.Fs } {
+    let valid: Vec<str> = []
+    for p in targets {
+        if !p.is_empty() && !is_virtual_finder_path(p) && path_exists_lstat(p) {
+            valid.push(p.clone())
+        }
+    }
+    if valid.is_empty() {
+        return (0, "")
+    }
+    let parent = cp.core.path_parent(valid[0])
+    let single_plain_dir = valid.len() == 1u64 && path_is_plain_dir_disk(valid[0])
+    let stem = compress_base_stem(valid, single_plain_dir)
+    let dest_zip = compress_unique_zip_path(parent, stem)
+    let job_id = s.preview.next_compress_job_id
+    s.preview.next_compress_job_id += 1
+    let undo_lbl = if valid.len() == 1u64 {
+        "Compress \"${cp.core.path_basename(valid[0])}\""
+    } else {
+        "Compress ${valid.len()} items"
+    }
+    s.preview.compress_jobs.insert(job_id, undo_lbl)
+    s.preview.pending_compress_starts.push((job_id, valid, dest_zip.clone()))
+    (job_id, dest_zip)
+}
+
+pub fn update_openwith_msg(mut s: AppState, move msg: OpenWithMsg) needs { std.sys.Fs, std.sys.Clock } {
+    match msg {
+        .ShowContextPopup { paths, x, y } => {
+            close_transient_menus(mut s)
+            if !paths.is_empty() {
+                s.preview.pending_openwith_popup = .Some((paths, x, y))
+            }
+        }
+        .LaunchApp { paths, app_spec, kind } => {
+            close_transient_menus(mut s)
+            if paths.is_empty() { return }
+            if kind == 0 && (app_spec == "crimsonpath://editor" || app_spec == "CrimsonPath Editor") {
+                let p = paths[0].clone()
+                let (cat, _) = cp.core.classify_file(cp.core.path_basename(p), false)
+                open_markdown_file(mut s, p)
+                if cat != .Markdown && s.md_open_path == .Some(p) {
+                    s.md_mode = .Edit
+                }
+                return
+            }
+            if s.preview.native_ready {
+                s.preview.pending_openwith_launch = .Some((paths, app_spec, kind))
+            } else if kind == 0 {
+                if app_spec.is_empty() {
+                    s.pending_open_external = .Some(paths[0].clone())
+                } else {
+                    s.pending_open_with = .Some((paths[0].clone(), app_spec))
+                }
+            }
+        }
+        .CompressPaths(paths) => {
+            close_transient_menus(mut s)
+            let (job_id, dest_zip) = queue_compress_job(mut s, paths)
+            if job_id > 0 {
+                push_toast(mut s, "Compressing to ${cp.core.path_basename(dest_zip)}…", false)
+            } else {
+                push_toast(mut s, "Nothing to compress", false)
+            }
+        }
+    }
+}
+
+/// Called on the UI thread when a background Compress job completes.
+/// Pushes an undoable `UndoRecord` onto the existing undo stack, refreshes panes, and selects the archive.
+pub fn handle_compress_done(mut s: AppState, job_id: i32, ok: bool, payload: str) needs { std.sys.Fs } {
+    let label = s.preview.compress_jobs.remove(job_id) ?? "Compress"
+    if !ok {
+        s.preview.last_compress_ok = false
+        s.preview.last_compress_err = payload.clone()
+        push_toast(mut s, "Compress failed: ${payload}", false)
+        return
+    }
+    s.preview.last_compress_ok = true
+    s.preview.last_compress_err = ""
+    s.preview.last_compress_zip = payload.clone()
+
+    let ops: Vec<cp.core.UndoFileOp> = [.CopyCreated { created: payload.clone() }]
+    push_undo(mut s, cp.core.UndoRecord {
+        id: 0u64,
+        label,
+        ops: move ops,
+        created_ns: s.now_ns,
+    })
+    capture_pending_undo_fingerprints(mut s)
+    refresh_all_panes(mut s)
+
+    if s.active_pane_idx < s.panes.len() {
+        let parent = cp.core.path_parent(payload)
+        if s.panes[s.active_pane_idx].path == parent {
+            s.panes[s.active_pane_idx].selected_paths = [payload.clone()]
+        }
+    }
+    push_toast(mut s, "Compressed to ${cp.core.path_basename(payload)}", true)
+}
+
+priv fn parse_json_paths_array(obj: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if obj.get_view("paths") is .Some(v) {
+        if v.is_array() {
+            for i in 0u64..v.len() {
+                if v.at_view(i) is .Some(item) {
+                    if item.as_str() is .Some(p) && !p.trim().is_empty() {
+                        out.push(p.trim())
+                    }
+                }
+            }
+        } else if v.as_str() is .Some(joined) {
+            for p in joined.split("\n") {
+                if !p.trim().is_empty() { out.push(p.trim()) }
+            }
+        }
+    }
+    out
+}
+
+/// Handles Preview, Open With, and Compress commands on the QA TCP server.
+pub fn handle_qa_preview_line(
+    mut s: AppState,
+    line: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, CpPreview } {
+    let parsed = try std.json.Value.parse(line.trim())
+    let .Ok(obj) = parsed else { return .None }
+    let cmd = cp.core.ascii_lower(json_get_str(obj, "cmd").trim())
+
+    if cmd == "preview_state" {
+        let buf = std.Vec.zeroed_u8(8192u64)
+        let n = CpPreview.ql_debug_state(mut buf.view_of_mut())
+        let native_json = if n > 0 {
+            std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        } else {
+            "{}"
+        }
+        let w = std.json.Writer.with_capacity(512u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("peek_open", s.peek_open)
+        w.field_str("peek_path", s.peek_path)
+        w.field_str("peek_mode", preview_mode_name(s.preview.peek_mode))
+        w.field_bool("peek_uses_ql", preview_uses_ql(s))
+        w.field_bool("ql_peek_active", s.preview.ql_peek_active)
+        w.field_bool("ql_inspector_active", s.preview.ql_inspector_active)
+        w.field_str("ql_inspector_path", s.preview.ql_inspector_path)
+        w.end_object()
+        let meta = w.finish()
+        let prefix = if meta.len() > 1u64 { meta[0u64..(meta.len() - 1u64)].clone() } else { "{" }
+        return .Some("${prefix},\"native\":${native_json}}")
+    }
+
+    if cmd == "open_with_model" {
+        let paths = parse_json_paths_array(obj)
+        if paths.is_empty() {
+            paths = openwith_file_menu_targets(s)
+        }
+        let joined = std.text.join(paths, "\n")
+        let pb = std.bytes.of_str(joined)
+        let buf = std.Vec.zeroed_u8(65536u64)
+        let n = CpPreview.openwith_model_json(pb.view_of(), mut buf.view_of_mut())
+        let body = if n > 0 {
+            std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        } else {
+            "{\"paths\":[],\"apps\":[]}"
+        }
+        return .Some("{\"ok\":true,\"model\":${body}}")
+    }
+
+    if cmd == "open_with_launch" {
+        let _ = CpPreview.set_qa_mode(1)
+        let paths = parse_json_paths_array(obj)
+        if paths.is_empty() {
+            paths = openwith_file_menu_targets(s)
+        }
+        let special = cp.core.ascii_lower(json_get_str(obj, "special").trim())
+        let kind: i32 = if special == "app_store" { 1 } else if special == "other" { 2 } else { 0 }
+        let app_spec = json_get_str(obj, "app_path").trim()
+        if app_spec.is_empty() {
+            app_spec = json_get_str(obj, "app").trim()
+        }
+        let pb = std.bytes.of_str(std.text.join(paths, "\n"))
+        let ab = std.bytes.of_str(app_spec)
+        let ok = CpPreview.openwith_launch(pb.view_of(), ab.view_of(), kind) != 0
+        let buf = std.Vec.zeroed_u8(16384u64)
+        let n = CpPreview.openwith_last_launch_json(mut buf.view_of_mut())
+        let body = if n > 0 {
+            std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        } else {
+            "{}"
+        }
+        return .Some("{\"ok\":${if ok { "true" } else { "false" }},\"launch\":${body}}")
+    }
+
+    if cmd == "open_with_last_launch" {
+        let buf = std.Vec.zeroed_u8(16384u64)
+        let n = CpPreview.openwith_last_launch_json(mut buf.view_of_mut())
+        let body = if n > 0 {
+            std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        } else {
+            "{}"
+        }
+        return .Some("{\"ok\":true,\"launch\":${body}}")
+    }
+
+    if cmd == "compress" {
+        let paths = parse_json_paths_array(obj)
+        if paths.is_empty() {
+            paths = active_pane_selected(s)
+        }
+        let (job_id, dest_zip) = queue_compress_job(mut s, paths)
+        let w = std.json.Writer.with_capacity(256u64)
+        w.begin_object()
+        w.field_bool("ok", job_id > 0)
+        w.field_i64("job_id", job_id.to_i64())
+        w.field_str("dest_path", dest_zip)
+        w.end_object()
+        return .Some(w.finish())
+    }
+
+    if cmd == "open_context_menu" {
+        let p = json_get_str(obj, "path").trim()
+        if p.is_empty() {
+            let sel = active_pane_selected(s)
+            if !sel.is_empty() { p = sel[0].clone() }
+        }
+        if p.is_empty() {
+            return .Some("{\"ok\":false,\"error\":\"no target path\"}")
+        }
+        s.ctx_menu_open = true
+        s.ctx_menu_path = .Some(p.clone())
+        s.ctx_menu_sidebar = false
+        s.ctx_menu_x = 460.0
+        s.ctx_menu_y = 180.0
+        return .Some("{\"ok\":true,\"path\":\"${p}\"}")
+    }
+
+    if cmd == "compress_status" {
+        let w = std.json.Writer.with_capacity(256u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("pending", s.preview.compress_jobs.len())
+        w.field_bool("last_ok", s.preview.last_compress_ok)
+        w.field_str("last_zip", s.preview.last_compress_zip)
+        w.field_str("last_error", s.preview.last_compress_err)
+        w.field_u64("undo_depth", s.undo_stack.len())
+        w.field_str("top_undo", top_undo_action_name(s))
+        w.end_object()
+        return .Some(w.finish())
+    }
+
+    .None
+}
+
+test "compress menu label and stem match Finder conventions" {
+    assert compress_menu_label(["/tmp/report.pdf"]) == "Compress “report.pdf”"
+    assert compress_menu_label(["/tmp/a.txt", "/tmp/b.txt"]) == "Compress 2 Items"
+    assert compress_menu_label(["/tmp/a", "/tmp/b", "/tmp/c"]) == "Compress 3 Items"
+
+    assert compress_base_stem(["/tmp/report.pdf"], false) == "report"
+    assert compress_base_stem(["/tmp/MyFolder"], true) == "MyFolder"
+    assert compress_base_stem(["/tmp/v1.2"], true) == "v1.2"
+    assert compress_base_stem(["/tmp/Notes.pages"], false) == "Notes"
+    assert compress_base_stem(["/tmp/.env"], false) == ".env"
+    assert compress_base_stem(["/tmp/README"], false) == "README"
+    assert compress_base_stem(["/tmp/a.txt", "/tmp/b.txt"], false) == "Archive"
+}
+
+test "compress_unique_zip_path never overwrites existing archives and handle_compress_done is undoable" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_compress")?
+        defer { tmp.close_quiet() }
+        let dir = tmp.path()
+
+        let z1 = compress_unique_zip_path(dir, "report")
+        assert cp.core.path_basename(z1) == "report.zip"
+        std.sys.write_text(z1, "fake zip 1")?
+
+        let z2 = compress_unique_zip_path(dir, "report")
+        assert cp.core.path_basename(z2) == "report 2.zip"
+        std.sys.write_text(z2, "fake zip 2")?
+
+        let z3 = compress_unique_zip_path(dir, "report")
+        assert cp.core.path_basename(z3) == "report 3.zip"
+
+        let a1 = compress_unique_zip_path(dir, "Archive")
+        assert cp.core.path_basename(a1) == "Archive.zip"
+        std.sys.write_text(a1, "fake archive")?
+        let a2 = compress_unique_zip_path(dir, "Archive")
+        assert cp.core.path_basename(a2) == "Archive 2.zip"
+
+        // Verify handle_compress_done integrates cleanly with the existing undo stack
+        let s = open_app_state("", dir, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(dir.clone()), mut cmds)
+        std.sys.write_text(z3, "created zip")?
+        s.preview.compress_jobs.insert(7, "Compress \"report.pdf\"")
+        handle_compress_done(mut s, 7, true, z3.clone())
+        assert s.undo_stack.len() == 1u64
+        assert top_undo_action_name(s) == "Compress"
+        assert std.sys.Fs.exists(z3)?
+
+        do_undo_safe(mut s)
+        assert !std.sys.Fs.exists(z3)?
+        assert s.undo_stack.is_empty()
+        // Original files untouched
+        assert std.sys.Fs.exists(z1)?
+        assert std.sys.Fs.exists(z2)?
+    }
+}

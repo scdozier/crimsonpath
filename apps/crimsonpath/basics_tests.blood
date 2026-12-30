@@ -1,0 +1,203 @@
+namespace crimsonpath
+
+priv fn basics_render_audit(s: AppState, check_audit: bool) {
+    let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    assert shell.quads > 0u64
+    assert shell.runs > 0u64
+    if check_audit {
+        assert run_layout_audit(s).is_empty()
+    }
+}
+
+test "default view persists and applies at launch, new panes, tabs, and windows without fighting pane changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_defview")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        let docs = cp.core.join_path(home, "Documents")
+        let desk = cp.core.join_path(home, "Desktop")
+        let dl = cp.core.join_path(home, "Downloads")
+        std.sys.Fs.make_dir_all(docs)?
+        std.sys.Fs.make_dir_all(desk)?
+        std.sys.Fs.make_dir_all(dl)?
+        let db = cp.core.join_path(root, "prof.db")
+
+        // Initial launch defaults to .Grid (Icons).
+        let s = open_app_state(db, home, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        assert s.settings.default_view == .Grid
+        assert s.panes[0u64].view_mode == .Grid
+
+        // Set Default view to List in Settings > General; existing pane is not forced to change.
+        update(mut s, .OpenSettings, mut cmds)
+        update(mut s, .SettingsTidy(.SetTab(.General)), mut cmds)
+        update(mut s, .SettingsTidy(.SetDefaultView(.List)), mut cmds)
+        assert s.settings.default_view == .List
+        assert s.panes[0u64].view_mode == .Grid
+
+        // Settings > General renders cleanly in Light, Dark, and compact sizes.
+        s.theme = Theme.light()
+        basics_render_audit(s, true)
+        s.theme = Theme.dark()
+        basics_render_audit(s, true)
+        s.win_w = 920.0
+        s.win_h = 600.0
+        basics_render_audit(s, true)
+        s.win_w = 1360.0
+        s.win_h = 860.0
+        update(mut s, .CloseSettings, mut cmds)
+
+        // Relaunch from persisted DB: initial pane starts in .List!
+        let s2 = open_app_state(db, home, 1_767_000_000_000_000_000i64, true)
+        assert s2.settings.default_view == .List
+        assert s2.panes[0u64].view_mode == .List
+
+        // Changing pane 0's view afterwards still works and is not overwritten.
+        update(mut s2, .SetPaneViewMode { pane: 0u64, mode: .GroupByKind }, mut cmds)
+        assert s2.panes[0u64].view_mode == .GroupByKind
+
+        // New pane (SideBySide) starts with default_view (.List); pane 0 stays .GroupByKind.
+        update(mut s2, .SetLayoutKind(.SideBySide), mut cmds)
+        assert s2.panes.len() == 2u64
+        assert s2.panes[0u64].view_mode == .GroupByKind
+        assert s2.panes[1u64].view_mode == .List
+
+        // New tab starts with default_view (.List).
+        update(mut s2, .Tab(.NewTab), mut cmds)
+        assert s2.panes[0u64].view_mode == .List
+
+        // Changing default_view to .GroupByDate applies to new windows without mutating current tab.
+        update(mut s2, .SettingsTidy(.SetDefaultView(.GroupByDate)), mut cmds)
+        assert s2.panes[0u64].view_mode == .List
+        update(mut s2, .Tab(.NewWindow), mut cmds)
+        assert s2.panes[0u64].view_mode == .GroupByDate
+    }
+}
+
+test "workspace Add arms folder picker with no selection and adds chosen path via message" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_ws_add")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        let picked_dir = cp.core.join_path(home, "Projects")
+        let picked_file = cp.core.join_path(picked_dir, "spec.md")
+        std.sys.Fs.make_dir_all(picked_dir)?
+        std.sys.write_text(picked_file, "# Spec\n")?
+        let db = cp.core.join_path(root, "prof.db")
+
+        let s = open_app_state(db, home, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Create an empty workspace with nothing selected.
+        s.panes[0u64].selected_paths = []
+        update(mut s, .OpenNewWorkspaceModal, mut cmds)
+        update(mut s, .SetWsModalName("Launch"), mut cmds)
+        update(mut s, .ConfirmNewWorkspace, mut cmds)
+        assert !s.workspaces.is_empty()
+        let ws_id = s.workspaces[s.workspaces.len() - 1u64].id
+
+        // With no selection, AddSelectedToWorkspace arms the folder picker instead of doing nothing.
+        assert s.basics.pending_choose_ws_id.is_none()
+        update(mut s, .AddSelectedToWorkspace(ws_id), mut cmds)
+        assert s.basics.pending_choose_ws_id == .Some(ws_id)
+
+        // Drive the message behind the picker directly (without opening NSOpenPanel in tests).
+        s.basics.pending_choose_ws_id = .None
+        update(mut s, .Basics(.AddPathToWorkspace { ws_id, path: picked_dir.clone() }), mut cmds)
+        let .Some(ws_after) = workspace_by_id(s, ws_id) else { assert false; return }
+        assert ws_after.items.len() == 1u64
+        assert ws_after.items[0u64].path == picked_dir
+        assert ws_after.items[0u64].is_dir
+
+        // Adding the same folder again is deduplicated.
+        update(mut s, .Basics(.AddPathToWorkspace { ws_id, path: picked_dir.clone() }), mut cmds)
+        let .Some(ws_dup) = workspace_by_id(s, ws_id) else { assert false; return }
+        assert ws_dup.items.len() == 1u64
+
+        // Persisted across reload.
+        let s2 = open_app_state(db, home, 1_767_000_000_000_000_000i64, true)
+        let .Some(ws_reloaded) = workspace_by_id(s2, ws_id) else { assert false; return }
+        assert ws_reloaded.items.len() == 1u64 && ws_reloaded.items[0u64].path == picked_dir
+
+        // With an active selection, AddSelectedToWorkspace pins directly without arming the picker.
+        s.panes[0u64].selected_paths = [picked_file.clone()]
+        update(mut s, .AddSelectedToWorkspace(ws_id), mut cmds)
+        assert s.basics.pending_choose_ws_id.is_none()
+        let .Some(ws_both) = workspace_by_id(s, ws_id) else { assert false; return }
+        assert ws_both.items.len() == 2u64
+        assert ws_both.items[1u64].path == picked_file && ws_both.items[1u64].size_bytes == 7u64
+    }
+}
+
+test "Free Up Space uses measured APFS numbers, honest Other bar, and unticked Mail Downloads" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_clean_view")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        let dl = cp.core.join_path(home, "Downloads")
+        let mail_dl = cp.core.join_path(home, "Library/Mail Downloads")
+        std.sys.Fs.make_dir_all(dl)?
+        std.sys.Fs.make_dir_all(mail_dl)?
+        std.sys.write_text("${mail_dl}/invoice.pdf", "sample-pdf")?
+        let db = cp.core.join_path(root, "prof.db")
+
+        let s = open_app_state(db, home, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SelectTab(.FreeUpSpace), mut cmds)
+        assert s.clean_scanned
+        assert s.disk_breakdown.snapshots_bytes == 0u64
+        assert s.disk_breakdown.total_bytes > 0u64
+
+        let saw_mail = false
+        for c in s.clean_candidates {
+            if c.category == .MailAttachments {
+                saw_mail = true
+                assert !c.selected
+            }
+        }
+        assert saw_mail
+
+        // Renders cleanly in Light and Dark modes.
+        s.theme = Theme.light()
+        basics_render_audit(s, true)
+        s.theme = Theme.dark()
+        basics_render_audit(s, true)
+    }
+}
+
+test "Peek preview and Inspector populate local timezone dates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_dates_view")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        std.sys.Fs.make_dir_all(home)?
+        let sample = cp.core.join_path(home, "note.txt")
+        std.sys.write_text(sample, "hello")?
+        let db = cp.core.join_path(root, "prof.db")
+
+        let now_ns = std.time.wall_ns()
+        let s = open_app_state(db, home, now_ns, true)
+        assert s.local_tz.valid
+        assert !s.panes[0u64].entries.is_empty()
+        let ent = s.panes[0u64].entries[0u64]
+        assert ent.modified_str == cp.core.format_finder_date_ns_local(ent.modified_ns, now_ns)
+
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SelectEntry { pane: 0u64, path: sample.clone(), multi: false, range: false }, mut cmds)
+        basics_render_audit(s, true)
+        update(mut s, .OpenPeek(sample), mut cmds)
+        assert s.peek_open
+        basics_render_audit(s, true)
+        s.theme = Theme.light()
+        basics_render_audit(s, true)
+    }
+}

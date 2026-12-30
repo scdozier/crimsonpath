@@ -1,0 +1,725 @@
+namespace cp.tools
+
+test "sw_vers handles whitespace, missing fields and unknown keys" {
+    assert parse_sw_vers_output("ProductName: macOS\n ProductVersion: 15.2\nBuildVersion: 24C101\nOther: ignored") == "macOS 15.2 (24C101)"
+    assert parse_sw_vers_output("ProductVersion: 14.0\nBuildVersion:  ") == "macOS 14.0"
+    assert parse_sw_vers_output("ProductName: Mac OS X\nBuildVersion: 123") == "Mac OS X"
+    assert parse_sw_vers_output("junk\nProductName: ") == "macOS"
+}
+
+test "uptime preserves duration and strips user and load suffixes" {
+    assert parse_uptime_output("12:40  up 21 days, 16:50, 6 users, load averages: 1.0") == "21 days, 16:50"
+    assert parse_uptime_output("12:40 up 3 mins, 1 user") == "3 mins"
+    assert parse_uptime_output("12:40 up 1:20, load average: 1.0") == "1:20"
+    assert parse_uptime_output(" up 5 mins  ") == "5 mins"
+    assert parse_uptime_output(" unknown ") == "unknown"
+    assert parse_uptime_output(" \n") == ""
+}
+
+test "df converts the first usable row to bytes" {
+    let (total, free) = parse_df_k_output("Filesystem 1024-blocks Used Available Capacity\n\nshort row\n/dev/bad x 0 0\n/dev/disk 100 75 25 75% /\n/dev/other 200 0 200 0% /other")
+    assert total == 102400u64 && free == 25600u64
+    let (full, none) = parse_df_k_output("header\n/dev/full 1 1 0")
+    assert full == 1024u64 && none == 0u64
+    let (missing, unavailable) = parse_df_k_output("header\n/dev/zero 0 0 0")
+    assert missing == 0u64 && unavailable == 0u64
+}
+
+test "Mac model and memory formatting cover recognized families and fallbacks" {
+    assert friendly_mac_model(" MacBookPro18,3\n") == "MacBook Pro (MacBookPro18,3)"
+    assert friendly_mac_model("Mac15,12") == "MacBook Air (Mac15,12)"
+    assert friendly_mac_model("Macmini9,1") == "Mac mini (Macmini9,1)"
+    assert friendly_mac_model("Mac14,13") == "Mac Studio (Mac14,13)"
+    assert friendly_mac_model("iMac21,1") == "iMac (iMac21,1)"
+    assert friendly_mac_model("Mac14,8") == "Mac Pro (Mac14,8)"
+    assert friendly_mac_model(" Mac99,1 ") == "Mac99,1"
+    assert friendly_mac_model(" ") == "Mac"
+    assert format_memsize_str(" 536870912\n") == "512 MB"
+    assert format_memsize_str("1073741824") == "1 GB"
+    assert format_memsize_str("1610612735") == "1 GB"
+    assert format_memsize_str("1610612736") == "2 GB"
+    assert format_memsize_str("0") == "16 GB"
+    assert format_memsize_str("invalid") == "16 GB"
+}
+
+test "Homebrew versions distinguish leaves, dependencies and cask apps" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_tools_brew")?
+        defer { tmp.close_quiet() }
+        let prefix = tmp.path()
+        std.sys.Fs.make_dir_all("${prefix}/Cellar/ripgrep/14")?
+        std.sys.write_text("${prefix}/Cellar/ripgrep/14/data", "abc")?
+        std.sys.Fs.make_dir_all("${prefix}/Caskroom/editor/2/Editor.app")?
+        let leaves = Set.new<str>()
+        leaves.insert("ripgrep")
+        let apps = Set.new<str>()
+        let budget = 100u64
+        let formulae = parse_brew_versions_lines("\n ripgrep 13 14 \nlibdep\n", false, leaves, apps, prefix, 0i64, mut budget)
+        assert formulae.len() == 2u64
+        assert formulae[0].name == "ripgrep" && formulae[0].version == "14"
+        assert formulae[0].tool == .Homebrew && formulae[0].you_installed && !formulae[0].is_app
+        assert formulae[0].install_path == "${prefix}/Cellar/ripgrep" && formulae[0].size_bytes == 3u64
+        assert formulae[1].version == "" && !formulae[1].you_installed
+        let casks = parse_brew_versions_lines("editor 2", true, leaves, apps, prefix, 0i64, mut budget)
+        assert casks.len() == 1u64 && casks[0].is_app && casks[0].you_installed
+        assert casks[0].uninstall_cmd == "brew uninstall --cask editor"
+        assert parse_brew_versions_lines(" \n", false, leaves, apps, prefix, 0i64, mut budget).is_empty()
+    }
+}
+
+test "npm JSON handles scoped packages, on-disk metadata and missing dependencies" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_tools_npm")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let path = "${root}/node_modules/@demo/tool"
+        let metadata = "{\"description\":\"  Example CLI  \"}"
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.write_text("${path}/package.json", metadata)?
+        let pkgs = parse_npm_global_json("{\"path\":\"${root}\",\"dependencies\":{\"@demo/tool\":{\"version\":\"1.2.3\"}}}", 0i64)
+        assert pkgs.len() == 1u64
+        assert pkgs[0].tool == .Npm && pkgs[0].name == "@demo/tool" && pkgs[0].version == "1.2.3"
+        assert pkgs[0].install_path == path && pkgs[0].description == "Example CLI"
+        assert pkgs[0].size_bytes == metadata.len()
+        let missing = parse_npm_global_json("{\"dependencies\":{\"tool\":{}}}", 0i64)
+        assert missing.len() == 1u64 && missing[0].version == "" && missing[0].install_path == ""
+        assert parse_npm_global_json("{", 0i64).is_empty()
+        assert parse_npm_global_json("{}", 0i64).is_empty()
+        assert parse_npm_global_json("{\"dependencies\":[]}", 0i64).is_empty()
+    }
+}
+
+test "pip JSON classifies bundled packages and skips missing names" {
+    let pkgs = parse_pip_list_json("[{\"name\":\"PIP\",\"version\":\"24\"},{\"name\":\"Requests\",\"version\":\"2.32\"},{\"name\":\"bare\"},{\"version\":\"1\"},{\"name\":\"\"}]")
+    assert pkgs.len() == 3u64
+    assert pkgs[0].tool == .Pip && pkgs[0].name == "PIP" && !pkgs[0].you_installed
+    assert pkgs[1].name == "Requests" && pkgs[1].version == "2.32" && pkgs[1].you_installed
+    assert pkgs[1].uninstall_cmd == "pip3 uninstall -y Requests"
+    assert pkgs[2].version == ""
+    assert parse_pip_list_json("{}").is_empty() && parse_pip_list_json("[").is_empty()
+}
+
+test "package filters combine semantic flags, tool and trimmed case-insensitive search" {
+    let pkgs = parse_pip_list_json("[{\"name\":\"pip\"},{\"name\":\"Requests\",\"version\":\"2.32\"}]")
+    pkgs[1].is_app = true
+    pkgs[1].has_duplicate = true
+    pkgs[1].cache_bytes = 1u64
+    pkgs[1].not_run_lately = true
+    let filters: Vec<cp.core.PackageFilter> = [.Apps, .YouInstalled, .Duplicates, .Caches, .NotRunLately]
+    for i in 0u64..filters.len() {
+        let matches = filter_packages(pkgs, filters[i], .Some(.Pip), " ReQuEsTs ")
+        assert matches.len() == 1u64 && matches[0].name == "Requests"
+        assert filter_packages(pkgs, filters[i], .None, "").len() == 1u64
+    }
+    let bundled = filter_packages(pkgs, .CameWithOthers, .None, "toolchain")
+    assert bundled.len() == 1u64 && bundled[0].name == "pip"
+    assert filter_packages(pkgs, .All, .None, "  ").len() == 2u64
+    assert filter_packages(pkgs, .All, .None, "Python package").len() == 2u64
+    assert filter_packages(pkgs, .All, .None, "2.32").len() == 1u64
+    assert filter_packages(pkgs, .All, .Some(.Npm), "requests").is_empty()
+    assert filter_packages(pkgs, .All, .None, "not found").is_empty()
+}
+
+test "package export groups all tools and formats optional versions" {
+    let base = parse_pip_list_json("[{\"name\":\"tool\",\"version\":\"2\"}]")
+    let pkgs: Vec<cp.core.InstalledPkg> = []
+    let tools: Vec<cp.core.PackageTool> = [.Homebrew, .Npm, .Pip, .Cargo, .Go]
+    for i in 0u64..tools.len() {
+        let pkg = base[0].clone()
+        pkg.tool = tools[i]
+        pkgs.push(pkg.clone())
+        if tools[i] != .Go {
+            pkg.name = "bare"
+            pkg.version = ""
+            if tools[i] == .Homebrew {
+                pkg.uninstall_cmd = "brew uninstall --cask bare"
+            }
+            pkgs.push(pkg)
+        }
+    }
+    let export = format_packages_export(pkgs)
+    assert export.trim() == "# CrimsonPath Installed Packages Manifest\n\n# === Brewfile ===\nbrew \"tool\"\ncask \"bare\"\n\n# === npm global ===\nnpm install -g tool@2\nnpm install -g bare\n\n# === pip3 ===\npip3 install tool==2\npip3 install bare\n\n# === Cargo ===\ncargo install tool --version 2\ncargo install bare\n\n# === Go ===\n# go binary: tool"
+    assert format_packages_export([]).trim() == "# CrimsonPath Installed Packages Manifest"
+}
+
+test "agent scan reads Claude and Codex usage, project MCP and setup fixtures" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_tools_agents")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let project = "${home}/project"
+        let claude = "${home}/.claude/projects/fixture"
+        let codex = "${home}/.codex/sessions/fixture"
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.Fs.make_dir_all(claude)?
+        std.sys.Fs.make_dir_all(codex)?
+        std.sys.write_text("${claude}/session.jsonl", "not JSON\n{broken\n{\"cwd\":\"${project}\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":2}}}\n{\"tokens\":0}\n{\"timestamp\":\"2000-01-01T00:00:00Z\",\"tokens\":999}\n")?
+        std.sys.write_text("${codex}/session.jsonl", "{\"payload\":{\"cwd\":\"${project}\",\"info\":{\"last_token_usage\":{\"total_tokens\":23,\"input_tokens\":99},\"total_token_usage\":{\"total_tokens\":500}}}}\n")?
+        std.sys.write_text("${project}/.mcp.json", "{\"mcpServers\":{\"local\":{\"command\":\"fixture\",\"args\":[\"a\",3,\"\",\"b\",\"c\",\"ignored\"]},\"invalid\":false}}")?
+        std.sys.write_text("${home}/.codex/config.toml", "[mcp_servers.remote]\nurl = \"https://example.invalid/mcp\"\n")?
+        let instructions = "# Project rules\n"
+        std.sys.write_text("${project}/CLAUDE.md", instructions)?
+        std.sys.write_text("${home}/.claude/CLAUDE.md", "# Global rules\n")?
+
+        let snapshot = scan_ai_agents(home, [], [project.clone(), project.clone()], .Week, 0i64)
+        assert snapshot.days.len() == 7u64 && snapshot.days[6].label == "Today"
+        assert snapshot.claude_tokens == 17u64 && snapshot.codex_tokens == 23u64
+        assert snapshot.total_tokens == 40u64 && snapshot.other_tokens == 0u64
+        assert snapshot.projects.len() >= 2u64
+        let global = snapshot.projects[0]
+        assert global.is_global && global.path == home && global.tokens == 40u64
+        assert global.agents.len() == 2u64 && global.agents[0] == .ClaudeCode && global.agents[1] == .Codex
+        assert global.setup_files.len() == 2u64 && global.setup_files[0].name == "~/.claude/CLAUDE.md"
+        assert global.setup_files[1].path == "${home}/.codex/config.toml"
+        assert global.mcp_servers.len() == 1u64 && global.mcp_servers[0].name == "remote"
+        assert global.mcp_servers[0].agent == "Codex" && global.mcp_servers[0].scope == "Global"
+        assert global.mcp_servers[0].command == "https://example.invalid"
+        let card = snapshot.projects[1]
+        assert !card.is_global && card.path == project && card.name == "project" && card.tokens == 40u64
+        assert card.agents.len() == 2u64 && card.agents[0] == .ClaudeCode && card.agents[1] == .Codex
+        assert card.setup_files.len() == 2u64 && card.setup_files[0].name == "CLAUDE.md"
+        assert card.setup_files[0].path == "${project}/CLAUDE.md" && card.setup_files[0].size_bytes == instructions.len()
+        assert card.setup_files[1].name == ".mcp.json"
+        assert card.mcp_servers.len() == 1u64 && card.mcp_servers[0].name == "local"
+        assert card.mcp_servers[0].command == "fixture" && card.mcp_servers[0].scope == "Project"
+    }
+}
+
+test "agent scan reads Augment sessions, rules and MCP names without secrets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_tools_augment")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let project = "${home}/aug_project"
+        let augment = "${home}/.augment"
+        std.sys.Fs.make_dir_all("${project}/.augment/rules")?
+        std.sys.Fs.make_dir_all("${augment}/rules")?
+        std.sys.Fs.make_dir_all("${augment}/sessions")?
+        std.sys.Fs.make_dir_all("${augment}/sessions-v2/--fixture--")?
+        std.sys.write_text("${augment}/settings.json", "{\"mcpServers\":{\"local\":{\"command\":\"/opt/bin/aug-tool\",\"args\":[\"--api-key\",\"SECRET\"],\"env\":{\"TOKEN\":\"SECRET\"}},\"remote\":{\"url\":\"https://me:SECRET@host.invalid/SECRET/mcp?key=SECRET\",\"headers\":{\"Authorization\":\"SECRET\"}}}}")?
+        std.sys.write_text("${augment}/rules/global.md", "# rule\n")?
+        std.sys.write_text("${augment}/sessions-v2/--fixture--/a.jsonl", "{\"type\":\"session\",\"cwd\":\"${project}\"}\n{\"type\":\"message\",\"message\":{\"content\":\"no counts\"}}\n{broken \"usage\":{\n{\"type\":\"message\",\"message\":{\"usage\":{\"input\":1,\"output\":2,\"totalTokens\":30}}}\n{\"type\":\"message\",\"timestamp\":\"2000-01-01T00:00:00Z\",\"message\":{\"usage\":{\"totalTokens\":999}}}\n")?
+        std.sys.write_text("${augment}/sessions/b.json", "{\"chatHistory\":[{\"exchange\":{\"request_nodes\":[{\"ide_state_node\":{\"workspace_folders\":[{\"folder_root\":\"${project}\"}]}}],\"response_nodes\":[{\"token_usage\":null},{\"token_usage\":{\"input_tokens\":4,\"output_tokens\":3,\"cache_read_input_tokens\":2,\"cache_creation_input_tokens\":1,\"max_context_tokens\":9000}}]}}]}")?
+        std.sys.write_text("${project}/AGENTS.md", "# shared\n")?
+        std.sys.write_text("${project}/.augment-guidelines", "guide\n")?
+        std.sys.write_text("${project}/.augment/rules/r.md", "# rule\n")?
+        std.sys.write_text("${project}/.augment/settings.local.json", "{\"mcpServers\":{\"proj\":{\"command\":\"npx -y thing --token=SECRET\"}}}")?
+
+        let snapshot = scan_ai_agents(home, [], [], .Week, 0i64)
+        assert snapshot.total_tokens == 40u64 && snapshot.other_tokens == 40u64
+        let global = snapshot.projects[0]
+        assert global.agents.len() == 1u64 && global.agents[0] == .Augment
+        assert global.setup_files.len() == 2u64 && global.setup_files[1].name == "~/.augment/rules/global.md"
+        assert global.mcp_servers.len() == 2u64 && global.mcp_servers[0].agent == "Augment"
+        assert global.mcp_servers[0].name == "local" && global.mcp_servers[0].command == "aug-tool"
+        assert global.mcp_servers[1].name == "remote" && global.mcp_servers[1].command == "https://host.invalid"
+        let found = false
+        for card in snapshot.projects {
+            if card.path != project {
+                continue
+            }
+            found = true
+            assert card.tokens == 40u64 && card.agents.len() == 1u64 && card.agents[0] == .Augment
+            assert card.setup_files.len() == 4u64 && card.setup_files[0].agent == "Augment"
+            assert card.mcp_servers.len() == 1u64 && card.mcp_servers[0].name == "proj" && card.mcp_servers[0].command == "npx"
+        }
+        assert found
+    }
+}
+
+test "agent scan finds Grok Build projects from either data folder and invents no tokens" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_tools_grok")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let old_style = "${home}/Grok_Demo/.trees/app-one"
+        let new_style = "${home}/two.v2"
+        std.sys.Fs.make_dir_all("${old_style}/.cursor/rules")?
+        std.sys.Fs.make_dir_all("${old_style}/.grok/rules")?
+        std.sys.Fs.make_dir_all(new_style)?
+        let cursor_history = "${home}/.cursor/projects/${encode_project_name(old_style)}/agent-transcripts/x"
+        let grok_history = "${home}/.grok/agent-host-daemon/projects/${encode_project_name(new_style)}/agent-transcripts/y"
+        std.sys.Fs.make_dir_all(cursor_history)?
+        std.sys.Fs.make_dir_all(grok_history)?
+        std.sys.Fs.make_dir_all("${home}/.cursor/projects/no-such-project-anywhere")?
+        std.sys.write_text("${cursor_history}/x.jsonl", "{\"role\":\"user\",\"message\":{\"content\":[]}}\n")?
+        std.sys.write_text("${grok_history}/y.jsonl", "{\"type\":\"turn_ended\",\"status\":\"ok\"}\n")?
+        std.sys.write_text("${home}/.cursor/mcp.json", "{\"mcpServers\":{\"global\":{\"command\":\"tool\"}}}")?
+        std.sys.write_text("${old_style}/.cursorrules", "r\n")?
+        std.sys.write_text("${old_style}/.cursor/rules/a.mdc", "r\n")?
+        std.sys.write_text("${old_style}/.grok/rules/b.md", "r\n")?
+        std.sys.write_text("${old_style}/.cursor/mcp.json", "{\"mcpServers\":{\"one\":{\"url\":\"https://one.invalid/x\"}}}")?
+        std.sys.write_text("${old_style}/.grok/config.toml", "[mcp_servers.two]\ncommand = \"two\"\n")?
+
+        let snapshot = scan_ai_agents(home, [], [], .Week, 0i64)
+        assert snapshot.total_tokens == 0u64
+        let global = snapshot.projects[0]
+        assert global.agents.len() == 1u64 && global.agents[0] == .Grok && global.agents[0].label() == "Grok Build"
+        assert global.mcp_servers.len() == 1u64 && global.mcp_servers[0].agent == "Grok Build"
+        let found = 0u64
+        for card in snapshot.projects {
+            if card.path != old_style && card.path != new_style {
+                continue
+            }
+            found += 1u64
+            assert card.agents.len() == 1u64 && card.agents[0] == .Grok && card.tokens == 0u64
+            if card.path == old_style {
+                assert card.setup_files.len() == 5u64 && card.mcp_servers.len() == 2u64
+                assert card.mcp_servers[0].name == "one" && card.mcp_servers[1].name == "two"
+            }
+        }
+        assert found == 2u64
+    }
+}
+
+test "MCP endpoints never show arguments, paths, query strings or userinfo" {
+    assert safe_mcp_endpoint("/usr/local/bin/node") == "node"
+    assert safe_mcp_endpoint("npx mcp-remote https://host.invalid/SECRET") == "npx"
+    assert safe_mcp_endpoint("tool --token=SECRET https://host.invalid") == "tool"
+    assert safe_mcp_endpoint("API_KEY=SECRET npx thing") == ""
+    assert safe_mcp_endpoint("https://u:SECRET@host.invalid:8443?k=SECRET#f") == "https://host.invalid:8443"
+    assert safe_mcp_endpoint("") == ""
+}
+
+test "agent folder reads are bounded by age, count and size" {
+    let day_ns = 86_400_000_000_000i64
+    let files: Vec<SessionFile> = [
+        SessionFile { path: "new", modified_ns: 100i64 * day_ns, len: 6u64 },
+        SessionFile { path: "too_big", modified_ns: 100i64 * day_ns, len: 11u64 },
+        SessionFile { path: "over_budget", modified_ns: 99i64 * day_ns, len: 5u64 },
+        SessionFile { path: "fits", modified_ns: 99i64 * day_ns, len: 4u64 },
+        SessionFile { path: "stale", modified_ns: 10i64 * day_ns, len: 1u64 },
+    ]
+    let picked = pick_recent(files, 94i64, 10u64, 10u64)
+    assert picked.len() == 2u64 && picked[0].path == "new" && picked[1].path == "fits"
+    let many: Vec<SessionFile> = []
+    for _ in 0u64..50u64 {
+        many.push(SessionFile { path: "f", modified_ns: 0i64, len: 1u64 })
+    }
+    assert pick_recent(many, 94i64, 10u64, 100u64).len() == 40u64
+}
+
+test "lsof parsers handle IPv6, duplicate listeners, bad rows and PID boundaries" {
+    let servers = parse_lsof_listen_output("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nshort\nnode 42 me 1u IPv4 0x0 0t0 TCP 127.0.0.1:3000 (LISTEN)\nnode 42 me 2u IPv6 0x0 0t0 TCP [::1]:3000 (LISTEN)\nnode 42 me 3u IPv6 0x0 0t0 TCP [::1]:65535 (LISTEN)\nother 43 me 1u IPv4 0x0 0t0 TCP *:3000\nbad 0 me 1u IPv4 0x0 0t0 TCP *:80 (LISTEN)\nbad 44 me 1u IPv4 0x0 0t0 TCP *:65536 (LISTEN)\nbad 44 me 1u IPv4 0x0 0t0 TCP *:http (LISTEN)\n")
+    assert servers.len() == 3u64
+    assert servers[0].pid == 42u64 && servers[0].port == 3000u16 && servers[0].command == "node"
+    assert servers[0].running_str == "PID 42"
+    assert servers[1].pid == 42u64 && servers[1].port == 65535u16
+    assert servers[2].pid == 43u64 && servers[2].port == 3000u16
+    assert parse_lsof_listen_output("").is_empty()
+    let cwds = parse_lsof_cwd_output("n/orphan\np42\nfcwd\nn/path with spaces\npbad\nn/ignored\np43\nn/another\np44\nn\n")
+    assert (cwds.lookup(42u64) ?? "") == "/path with spaces"
+    assert (cwds.lookup(43u64) ?? "") == "/another"
+    assert cwds.lookup(44u64).is_none() && cwds.lookup(0u64).is_none()
+}
+
+test "live tools scans tolerate an empty home and optional host commands" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_tools_smoke")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let info = collect_mac_system_info(home)
+        assert !info.model_name.is_empty() && !info.chip.is_empty() && !info.memory_str.is_empty()
+        assert !info.macos_version.is_empty() && !info.hostname.is_empty()
+        assert info.disk_free_bytes <= info.disk_total_bytes
+        let (summaries, packages) = scan_installed_packages(home)
+        assert summaries.len() == 5u64
+        assert summaries[0].tool == .Homebrew && summaries[1].tool == .Npm && summaries[2].tool == .Pip
+        assert summaries[3].tool == .Cargo && summaries[4].tool == .Go
+        let count = 0u64
+        for i in 0u64..summaries.len() {
+            count += summaries[i].count
+        }
+        assert count == packages.len()
+        let snapshot = scan_ai_agents(home, [], [], .Today, 0i64)
+        assert snapshot.total_tokens == 0u64 && snapshot.days.len() == 7u64
+        assert !snapshot.projects.is_empty() && snapshot.projects[0].is_global && snapshot.projects[0].path == home
+        assert snapshot.projects[0].setup_files.is_empty() && snapshot.projects[0].agents.is_empty()
+    }
+}
+
+test "ai dashboard sums 7d and 30d Augment camelCase and spaced usage tokens accurately" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-ai-augment")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let repo = "${home}/demo_repo"
+        let v2_dir = "${home}/.augment/sessions-v2/--demo-repo--"
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(v2_dir)?
+        std.sys.write_text("${home}/.augment/settings.json", "{\"mcpServers\":{\"aug_mcp\":{\"command\":\"/usr/local/bin/aug-mcp --secret=NO\"}}}")?
+        std.sys.write_text("${repo}/AGENTS.md", "# rules\n")?
+
+        let now_ns = std.time.wall_ns()
+        let today = day_from_ns(now_ns)
+        let d_today = date_str_from_day(today)
+        let d_3d = date_str_from_day(today - 3i64)
+        let d_15d = date_str_from_day(today - 15i64)
+        let d_45d = date_str_from_day(today - 45i64)
+
+        let log_body = "{\"type\":\"session\",\"cwd\":\"${repo}\"}\n"
+        log_body.push("{\"type\":\"message\",\"timestamp\":\"${d_today}T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n")
+        log_body.push("{\"type\":\"message\",\"timestamp\":\"${d_today}T10:00:05Z\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":1000,\"output\":250,\"totalTokens\":1250}}}\n")
+        log_body.push("{\"type\":\"message\",\"timestamp\":\"${d_3d}T08:00:00Z\",\"message\":{\"role\":\"assistant\",\"usage\": {\"input\":400,\"output\":100,\"cacheRead\":200,\"cacheWrite\":300}}}\n")
+        log_body.push("{\"type\":\"message\",\"timestamp\":\"${d_15d}T12:00:00Z\",\"message\":{\"role\":\"assistant\",\"usage\":{\"totalTokens\":5000}}}\n")
+        log_body.push("{\"type\":\"message\",\"timestamp\":\"${d_45d}T12:00:00Z\",\"message\":{\"role\":\"assistant\",\"usage\":{\"totalTokens\":99999}}}\n")
+        std.sys.write_text("${v2_dir}/sess1.jsonl", log_body)?
+
+        let dash_week = scan_ai_dashboard(home, [], [], .Week, now_ns)
+        assert dash_week.agent_cards.len() == 1u64
+        let c = dash_week.agent_cards[0]
+        assert c.id == "augment" && c.name == "Augment" && c.has_token_logs
+        assert c.tokens_7d == 2250u64
+        assert c.tokens_30d == 7250u64
+        assert c.sessions_7d == 1u64 && c.sessions_30d == 1u64
+        assert c.messages_30d == 5u64 && c.prompts_30d == 1u64
+        assert c.daily_14d.len() == 14u64
+        assert c.daily_14d[13] == 1250u64 && c.daily_14d[10] == 1000u64
+        assert c.daily_30d.len() == 30u64
+        assert c.daily_30d[29] == 1250u64 && c.daily_30d[26] == 1000u64 && c.daily_30d[14] == 5000u64
+        assert c.setup_files.len() == 1u64 && c.mcp_servers.len() == 1u64 && c.mcp_servers[0].name == "aug_mcp"
+        assert dash_week.snapshot.other_tokens == 2250u64
+
+        let dash_month = scan_ai_dashboard(home, [], [], .Month, now_ns)
+        assert dash_month.snapshot.other_tokens == 7250u64
+        assert dash_month.snapshot.total_tokens == 7250u64
+    }
+}
+
+test "ai dashboard reports honest Cursor and Grok activity without fabricating tokens and suppresses empty dirs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-ai-honest")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let active_repo = "${home}/active_repo"
+        let empty_fav = "${home}/Desktop"
+        std.sys.Fs.make_dir_all(active_repo)?
+        std.sys.Fs.make_dir_all(empty_fav)?
+
+        let enc = encode_project_name(active_repo)
+        let cur_tr = "${home}/.cursor/projects/${enc}/agent-transcripts/cur-1"
+        let grok_tr = "${home}/.grok/agent-host-daemon/projects/${enc}/agent-transcripts/grok-1"
+        let grok_meta = "${home}/.grok/agent-host-daemon/sessions/grok-1"
+        let grok_meta2 = "${home}/.grok/agent-host-daemon/sessions/grok-2"
+        std.sys.Fs.make_dir_all(cur_tr)?
+        std.sys.Fs.make_dir_all(grok_tr)?
+        std.sys.Fs.make_dir_all(grok_meta)?
+        std.sys.Fs.make_dir_all(grok_meta2)?
+
+        let now_ns = std.time.wall_ns()
+        let now_ms = (now_ns / 1_000_000i64).to_u64()
+        std.sys.write_text("${cur_tr}/cur-1.jsonl", "{\"role\":\"user\",\"message\":{}}\n{\"role\":\"assistant\",\"message\":{}}\n{\"role\":\"user\",\"message\":{}}\n")?
+        std.sys.write_text("${home}/.cursor/mcp.json", "{\"mcpServers\":{\"cursor_docs\":{\"url\":\"https://docs.invalid/mcp\"}}}")?
+
+        std.sys.write_text("${grok_meta}/meta.json", "{\"sessionId\":\"grok-1\",\"updatedAtMs\":${now_ms},\"workspacePaths\":[\"${active_repo}\"]}")?
+        std.sys.write_text("${grok_meta2}/meta.json", "{\"sessionId\":\"grok-2\",\"updatedAtMs\":${now_ms},\"workspacePaths\":[\"${active_repo}\"]}")?
+        std.sys.write_text("${grok_tr}/grok-1.jsonl", "{\"role\":\"user\",\"message\":{}}\n{\"role\":\"assistant\",\"message\":{}}\n")?
+        std.sys.write_text("${home}/.grok/config.toml", "[mcp_servers.grok_srv]\ncommand = \"grok-tool\"\n")?
+
+        let dash = scan_ai_dashboard(home, [], [empty_fav.clone()], .Week, now_ns)
+        // Never fabricate tokens for Cursor or Grok
+        assert dash.snapshot.total_tokens == 0u64 && dash.snapshot.other_tokens == 0u64
+        // Only installed agents appear (Cursor + Grok; Augment/Claude/Codex/Gemini hidden)
+        assert dash.agent_cards.len() == 2u64
+        let saw_cursor = false
+        let saw_grok = false
+        for card in dash.agent_cards {
+            assert !card.has_token_logs && card.tokens_7d == 0u64 && card.tokens_30d == 0u64
+            assert card.last_active_ns > 0i64 && card.daily_14d.len() == 14u64 && card.daily_30d.len() == 30u64
+            if card.id == "cursor" {
+                saw_cursor = true
+                assert card.name == "Cursor" && card.sessions_7d == 1u64 && card.sessions_30d == 1u64
+                assert card.messages_30d == 3u64 && card.prompts_30d == 2u64
+                assert card.setup_files.len() == 1u64 && card.mcp_servers.len() == 1u64
+                assert card.mcp_servers[0].name == "cursor_docs"
+            } else if card.id == "grok" {
+                saw_grok = true
+                // grok-1 appears in both meta.json and transcript; must be deduplicated to 2 total sessions (grok-1 + grok-2)
+                assert card.name == "Grok" && card.sessions_7d == 2u64 && card.sessions_30d == 2u64
+                assert card.messages_30d == 2u64 && card.prompts_30d == 1u64
+                assert card.setup_files.len() == 1u64 && card.mcp_servers.len() == 1u64
+                assert card.mcp_servers[0].name == "grok_srv"
+            }
+        }
+        assert saw_cursor && saw_grok
+
+        // Empty zero-activity favorite directory (Desktop) must be suppressed; active_repo must appear
+        let saw_empty = false
+        let saw_active = false
+        for p in dash.snapshot.projects {
+            if p.path == empty_fav { saw_empty = true }
+            if p.path == active_repo { saw_active = true }
+        }
+        assert !saw_empty && saw_active
+    }
+}
+
+test "ai dashboard reads OpenCode SQLite WAL DB, JSONC configs, MCP servers, and per-project attribution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-ai-opencode")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let repo = "${home}/my_oc_repo"
+        let oc_data = "${home}/.local/share/opencode"
+        let oc_cfg = "${home}/.config/opencode"
+        std.sys.Fs.make_dir_all("${repo}/.opencode/agents")?
+        std.sys.Fs.make_dir_all(oc_data)?
+        std.sys.Fs.make_dir_all(oc_cfg)?
+
+        // Global JSONC config with comments, trailing commas, local array cmd, remote URL, and disabled server
+        let jsonc = "{\n"
+        jsonc.push("  // OpenCode global config\n")
+        jsonc.push("  \"$$schema\": \"https://opencode.ai/config.json\",\n")
+        jsonc.push("  \"mcp\": {\n")
+        jsonc.push("    \"timeout\": { \"startup\": 30000 },\n")
+        jsonc.push("    \"servers\": {\n")
+        jsonc.push("      \"playwright\": { \"type\": \"local\", \"command\": [\"bunx\", \"@playwright/mcp\", \"--secret=ABC\"] },\n")
+        jsonc.push("      \"context7\": { \"type\": \"remote\", \"url\": \"https://user:pass@mcp.context7.com/mcp?token=XYZ\" },\n")
+        jsonc.push("      \"disabled_srv\": { \"type\": \"local\", \"command\": [\"echo\"], \"disabled\": true },\n")
+        jsonc.push("    },\n")
+        jsonc.push("  },\n")
+        jsonc.push("}\n")
+        std.sys.write_text("${oc_cfg}/opencode.jsonc", jsonc)?
+        std.sys.write_text("${oc_cfg}/AGENTS.md", "# Global OpenCode rules\n")?
+        std.sys.write_text("${repo}/AGENTS.md", "# Shared rules\n")?
+        std.sys.write_text("${repo}/.opencode/agents/reviewer.md", "Review carefully\n")?
+        std.sys.write_text("${repo}/opencode.json", "{\"mcp\":{\"servers\":{\"proj_mcp\":{\"type\":\"local\",\"command\":[\"/usr/local/bin/oc-tool\",\"--flag\"]}}}}")?
+
+        let now_ns = std.time.wall_ns()
+        let now_ms = now_ns / 1_000_000i64
+        let day_ms = 86_400_000i64
+        let ms_today = now_ms
+        let ms_3d = now_ms - 3i64 * day_ms
+        let ms_15d = now_ms - 15i64 * day_ms
+        let ms_45d = now_ms - 45i64 * day_ms
+
+        let db_path = "${oc_data}/opencode.db"
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer { bsqlite.Database.close(move db) }
+            let _ = db.exec("PRAGMA journal_mode = WAL")?
+            let _ = db.exec("CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL)")?
+            let _ = db.exec("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, directory TEXT NOT NULL, title TEXT, version TEXT NOT NULL, cost REAL NOT NULL DEFAULT 0, tokens_input INTEGER NOT NULL DEFAULT 0, tokens_output INTEGER NOT NULL DEFAULT 0, tokens_reasoning INTEGER NOT NULL DEFAULT 0, tokens_cache_read INTEGER NOT NULL DEFAULT 0, tokens_cache_write INTEGER NOT NULL DEFAULT 0, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_archived INTEGER)")?
+            let _ = db.exec("CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL)")?
+
+            let _ = db.exec_params("INSERT INTO project (id, worktree) VALUES (?, ?)", [bsqlite.OwnedVal.text("p1"), bsqlite.OwnedVal.text(repo.clone())])?
+            let _ = db.exec_params("INSERT INTO session_v2 (id, project_id, directory, title, version, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?, ?)", [
+                bsqlite.OwnedVal.text("ses_1"), bsqlite.OwnedVal.text("p1"), bsqlite.OwnedVal.text(repo.clone()),
+                bsqlite.OwnedVal.text("Feature"), bsqlite.OwnedVal.text("2.0"), .Int(ms_15d), .Int(ms_today),
+            ])?
+            let _ = db.exec_params("INSERT INTO session_v2 (id, project_id, directory, title, version, tokens_input, tokens_output, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+                bsqlite.OwnedVal.text("ses_old"), bsqlite.OwnedVal.text("p1"), bsqlite.OwnedVal.text(repo.clone()),
+                bsqlite.OwnedVal.text("Old"), bsqlite.OwnedVal.text("2.0"), .Int(50000i64), .Int(1000i64), .Int(ms_45d), .Int(ms_45d),
+            ])?
+
+            let m_user = "{\"role\":\"user\",\"content\":\"help\"}"
+            let m_today = "{\"role\":\"assistant\",\"tokens\":{\"input\":1000,\"output\":200,\"reasoning\":100,\"cache\":{\"read\":300,\"write\":400}}}"
+            let m_3d = "{\"role\":\"assistant\",\"tokens\":{\"input\":500,\"output\":250,\"reasoning\":50,\"cache\":{\"read\":100,\"write\":100}}}"
+            let m_15d = "{\"role\":\"assistant\",\"tokens\":{\"input\":4000,\"output\":1000}}"
+            let _ = db.exec_params("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)", [bsqlite.OwnedVal.text("m1"), bsqlite.OwnedVal.text("ses_1"), bsqlite.OwnedVal.text("user"), .Int(1i64), .Int(ms_today), .Int(ms_today), bsqlite.OwnedVal.text(m_user)])?
+            let _ = db.exec_params("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)", [bsqlite.OwnedVal.text("m2"), bsqlite.OwnedVal.text("ses_1"), bsqlite.OwnedVal.text("assistant"), .Int(2i64), .Int(ms_today), .Int(ms_today), bsqlite.OwnedVal.text(m_today)])?
+            let _ = db.exec_params("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)", [bsqlite.OwnedVal.text("m3"), bsqlite.OwnedVal.text("ses_1"), bsqlite.OwnedVal.text("assistant"), .Int(3i64), .Int(ms_3d), .Int(ms_3d), bsqlite.OwnedVal.text(m_3d)])?
+            let _ = db.exec_params("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)", [bsqlite.OwnedVal.text("m4"), bsqlite.OwnedVal.text("ses_1"), bsqlite.OwnedVal.text("assistant"), .Int(4i64), .Int(ms_15d), .Int(ms_15d), bsqlite.OwnedVal.text(m_15d)])?
+        }
+
+        let dash_w = scan_ai_dashboard(home, [], [repo.clone()], .Week, now_ns)
+        assert dash_w.agent_cards.len() == 1u64
+        let c = dash_w.agent_cards[0]
+        assert c.id == "opencode" && c.name == "OpenCode" && c.has_token_logs
+        assert c.total_sessions == 2u64 && c.sessions_7d == 1u64 && c.sessions_30d == 1u64
+        assert c.tokens_7d == 3000u64 && c.tokens_30d == 8000u64
+        assert c.messages_7d == 3u64 && c.messages_30d == 4u64 && c.prompts_30d == 1u64
+        assert c.daily_14d.len() == 14u64 && c.daily_14d[13] == 2000u64 && c.daily_14d[10] == 1000u64
+        assert c.daily_30d.len() == 30u64 && c.daily_30d[29] == 2000u64 && c.daily_30d[26] == 1000u64 && c.daily_30d[14] == 5000u64
+        assert c.setup_files.len() == 2u64
+        // disabled_srv must be omitted; secrets/paths/userinfo stripped from endpoints
+        assert c.mcp_servers.len() == 2u64
+        assert c.mcp_servers[0].name == "playwright" && c.mcp_servers[0].command == "bunx"
+        assert c.mcp_servers[1].name == "context7" && c.mcp_servers[1].command == "https://mcp.context7.com"
+        assert dash_w.snapshot.other_tokens == 3000u64
+
+        let dash_m = scan_ai_dashboard(home, [], [repo.clone()], .Month, now_ns)
+        assert dash_m.snapshot.other_tokens == 8000u64 && dash_m.snapshot.total_tokens == 8000u64
+        let saw_repo = false
+        for p in dash_m.snapshot.projects {
+            if p.path == repo {
+                saw_repo = true
+                assert p.tokens == 8000u64
+                assert p.agents.len() == 1u64 && p.agents[0] == .OpenCode
+                assert p.setup_files.len() == 3u64
+                assert p.mcp_servers.len() == 1u64 && p.mcp_servers[0].name == "proj_mcp" && p.mcp_servers[0].command == "oc-tool"
+            }
+        }
+        assert saw_repo
+    }
+}
+
+test "ai dashboard falls back to OpenCode legacy storage JSON and v1 mcp config" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-ai-oc-json")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let repo = "${home}/legacy_repo"
+        let sdir = "${home}/.local/share/opencode/storage/session/proj1"
+        let mdir = "${home}/.local/share/opencode/storage/message/ses_json"
+        let ocfg = "${home}/.config/opencode"
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(sdir)?
+        std.sys.Fs.make_dir_all(mdir)?
+        std.sys.Fs.make_dir_all(ocfg)?
+
+        let now_ns = std.time.wall_ns()
+        let now_ms = (now_ns / 1_000_000i64).to_u64()
+        std.sys.write_text("${ocfg}/opencode.json", "{\"mcp\":{\"local_v1\":{\"type\":\"local\",\"command\":[\"node\",\"srv.js\"]},\"off_v1\":{\"type\":\"local\",\"command\":\"off\",\"enabled\":false}}}")?
+        std.sys.write_text("${sdir}/ses_json.json", "{\"id\":\"ses_json\",\"directory\":\"${repo}\",\"time\":{\"created\":${now_ms},\"updated\":${now_ms}}}")?
+        std.sys.write_text("${mdir}/msg1.json", "{\"id\":\"msg1\",\"role\":\"user\",\"time\":{\"created\":${now_ms}}}")?
+        std.sys.write_text("${mdir}/msg2.json", "{\"id\":\"msg2\",\"role\":\"assistant\",\"time\":{\"created\":${now_ms}},\"tokens\":{\"input\":1200,\"output\":300,\"cache\":{\"read\":500}}}")?
+
+        let dash = scan_ai_dashboard(home, [], [], .Week, now_ns)
+        assert dash.agent_cards.len() == 1u64
+        let c = dash.agent_cards[0]
+        assert c.id == "opencode" && c.sessions_7d == 1u64 && c.tokens_7d == 2000u64 && c.prompts_30d == 1u64 && c.messages_30d == 2u64
+        assert c.mcp_servers.len() == 1u64 && c.mcp_servers[0].name == "local_v1" && c.mcp_servers[0].command == "node"
+    }
+}
+
+test "is_temp_ai_project_path rejects /tmp and /private/tmp trees without false positives" {
+    assert is_temp_ai_project_path("/tmp")
+    assert is_temp_ai_project_path("/tmp/")
+    assert is_temp_ai_project_path("/tmp///")
+    assert is_temp_ai_project_path("/tmp/foo")
+    assert is_temp_ai_project_path("/tmp/foo/bar/")
+    assert is_temp_ai_project_path("/tmp/./foo")
+    assert is_temp_ai_project_path("/tmp/foo/..")
+    assert is_temp_ai_project_path("/private/tmp")
+    assert is_temp_ai_project_path("/private/tmp/")
+    assert is_temp_ai_project_path("/private/tmp/foo")
+    assert is_temp_ai_project_path("/private/tmp/foo/bar/")
+    assert is_temp_ai_project_path("  /private/tmp/foo/  ")
+
+    assert !is_temp_ai_project_path("")
+    assert !is_temp_ai_project_path("   ")
+    assert !is_temp_ai_project_path("/")
+    assert !is_temp_ai_project_path("/tmp_keep")
+    assert !is_temp_ai_project_path("/tmp_backup")
+    assert !is_temp_ai_project_path("/tmp_backup/app")
+    assert !is_temp_ai_project_path("/private/tmp_backup")
+    assert !is_temp_ai_project_path("/private/tmp_keep/app")
+    assert !is_temp_ai_project_path("/Users/me/proj")
+    assert !is_temp_ai_project_path("/Users/me/tmp")
+    assert !is_temp_ai_project_path("tmp/foo")
+    assert !is_temp_ai_project_path("/tmp/..")
+}
+
+test "ai project discovery and server attribution exclude /tmp and /private/tmp while preserving standalone servers and global usage" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp5test-ai-tmp-filter")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let real_proj = "${home}/proj"
+        let codex_dir = "${home}/.codex/sessions/fixture"
+        let aug_dir = "${home}/.augment/sessions-v2/--tmp--"
+        std.sys.Fs.make_dir_all(real_proj)?
+        std.sys.Fs.make_dir_all(codex_dir)?
+        std.sys.Fs.make_dir_all(aug_dir)?
+        std.sys.write_text("${real_proj}/CLAUDE.md", "# Real project\n")?
+
+        let now_ns = std.time.wall_ns()
+        let d_today = date_str_from_day(day_from_ns(now_ns))
+
+        // Codex logs spanning /private/tmp, /tmp/foo, and real_proj
+        let codex_body = "{\"timestamp\":\"${d_today}T10:00:00Z\",\"payload\":{\"cwd\":\"/private/tmp\",\"info\":{\"last_token_usage\":{\"total_tokens\":100}}}}\n"
+        codex_body.push("{\"timestamp\":\"${d_today}T10:01:00Z\",\"payload\":{\"cwd\":\"/tmp/foo\",\"info\":{\"last_token_usage\":{\"total_tokens\":200}}}}\n")
+        codex_body.push("{\"timestamp\":\"${d_today}T10:02:00Z\",\"payload\":{\"cwd\":\"${real_proj}\",\"info\":{\"last_token_usage\":{\"total_tokens\":300}}}}\n")
+        std.sys.write_text("${codex_dir}/s1.jsonl", codex_body)?
+
+        // Augment log whose CWD is under /private/tmp/foo
+        let aug_body = "{\"type\":\"session\",\"cwd\":\"/private/tmp/foo\"}\n"
+        aug_body.push("{\"type\":\"message\",\"timestamp\":\"${d_today}T10:05:00Z\",\"message\":{\"role\":\"assistant\",\"usage\":{\"totalTokens\":400}}}\n")
+        std.sys.write_text("${aug_dir}/a1.jsonl", aug_body)?
+
+        let ws = cp.core.WorkspaceDef {
+            id: 1u64,
+            name: "Mixed",
+            items: [
+                cp.core.WorkspaceItem { path: "/tmp", label: "tmp", is_dir: true },
+                cp.core.WorkspaceItem { path: "/private/tmp", label: "private-tmp", is_dir: true },
+                cp.core.WorkspaceItem { path: "/tmp/foo", label: "tmp-foo", is_dir: true },
+                cp.core.WorkspaceItem { path: "/private/tmp/foo", label: "ptmp-foo", is_dir: true },
+                cp.core.WorkspaceItem { path: real_proj.clone(), label: "proj", is_dir: true },
+            ],
+        }
+        let favs: Vec<str> = ["/tmp", "/private/tmp", "/tmp/foo", "/private/tmp/foo", real_proj.clone()]
+        let dash = scan_ai_dashboard(home, [ws.clone()], favs, .Week, now_ns)
+
+        // Global usage totals ('Your Mac' + snapshot totals) MUST preserve tokens from /tmp and /private/tmp sessions.
+        assert dash.snapshot.codex_tokens == 600u64
+        assert dash.snapshot.other_tokens == 400u64
+        assert dash.snapshot.total_tokens == 1000u64
+        assert !dash.snapshot.projects.is_empty()
+        assert dash.snapshot.projects[0].is_global && dash.snapshot.projects[0].name == "Your Mac"
+        assert dash.snapshot.projects[0].tokens == 1000u64
+
+        // Real project appears; no temporary /tmp or /private/tmp project card or activity entry appears.
+        let saw_real = false
+        for p in dash.snapshot.projects {
+            if p.is_global { continue }
+            assert !is_temp_ai_project_path(p.path)
+            if p.path == real_proj {
+                saw_real = true
+                assert p.tokens == 300u64
+            }
+        }
+        assert saw_real
+        for act in dash.project_activity {
+            assert !is_temp_ai_project_path(act.path)
+        }
+
+        // Candidate discovery and server project attribution exclude /tmp and /private/tmp while keeping standalone servers.
+        let servers: Vec<cp.core.LocalhostServer> = [
+            cp.core.LocalhostServer { port: 3001u16, pid: 101u64, command: "node", running_str: "PID 101" },
+            cp.core.LocalhostServer { port: 3002u16, pid: 102u64, command: "node", running_str: "PID 102" },
+            cp.core.LocalhostServer { port: 3003u16, pid: 103u64, command: "python", running_str: "PID 103" },
+            cp.core.LocalhostServer { port: 3004u16, pid: 104u64, command: "python", running_str: "PID 104" },
+            cp.core.LocalhostServer { port: 3005u16, pid: 105u64, command: "vite", running_str: "PID 105" },
+            cp.core.LocalhostServer { port: 3006u16, pid: 106u64, command: "bun", running_str: "PID 106" },
+            cp.core.LocalhostServer { port: 3007u16, pid: 107u64, command: "go", running_str: "PID 107" },
+        ]
+        let pid_cwds = Map.new<u64, str>()
+        pid_cwds.insert(101u64, "/tmp")
+        pid_cwds.insert(102u64, "/tmp/foo")
+        pid_cwds.insert(103u64, "/private/tmp")
+        pid_cwds.insert(104u64, "/private/tmp/foo")
+        pid_cwds.insert(105u64, real_proj.clone())
+        pid_cwds.insert(106u64, "/tmp_keep")
+        pid_cwds.insert(107u64, "/Users/me/proj")
+
+        let hints: Vec<ProjectHint> = [
+            ProjectHint { path: "/tmp", modified_ns: now_ns, agent: .Codex },
+            ProjectHint { path: "/tmp/foo", modified_ns: now_ns, agent: .Codex },
+            ProjectHint { path: "/private/tmp", modified_ns: now_ns, agent: .ClaudeCode },
+            ProjectHint { path: "/private/tmp/foo", modified_ns: now_ns, agent: .Augment },
+            ProjectHint { path: real_proj.clone(), modified_ns: now_ns, agent: .ClaudeCode },
+        ]
+        let proj_agents = Map.new<str, Vec<cp.core.AgentKind>>()
+        let candidates = collect_ai_candidate_paths(home, [ws], favs, servers, pid_cwds, mut hints, mut proj_agents)
+        assert candidates.len() == 1u64 && candidates[0] == real_proj
+        assert proj_agents.lookup("/tmp").is_none()
+        assert proj_agents.lookup("/tmp/foo").is_none()
+        assert proj_agents.lookup("/private/tmp").is_none()
+        assert proj_agents.lookup("/private/tmp/foo").is_none()
+        assert proj_agents.lookup(real_proj).is_some()
+
+        attribute_localhost_servers(mut servers, pid_cwds, candidates, home)
+        assert servers.len() == 7u64
+        // Temp-CWD servers remain standalone in `servers` with no project attribution.
+        assert servers[0].pid == 101u64 && servers[0].project_path == "" && servers[0].project_name == ""
+        assert servers[1].pid == 102u64 && servers[1].project_path == "" && servers[1].project_name == ""
+        assert servers[2].pid == 103u64 && servers[2].project_path == "" && servers[2].project_name == ""
+        assert servers[3].pid == 104u64 && servers[3].project_path == "" && servers[3].project_name == ""
+        // Real / non-temp projects are attributed normally.
+        assert servers[4].pid == 105u64 && servers[4].project_path == real_proj && servers[4].project_name == "proj"
+        assert servers[5].pid == 106u64 && servers[5].project_path == "/tmp_keep" && servers[5].project_name == "tmp_keep"
+        assert servers[6].pid == 107u64 && servers[6].project_path == "/Users/me/proj" && servers[6].project_name == "proj"
+    }
+}

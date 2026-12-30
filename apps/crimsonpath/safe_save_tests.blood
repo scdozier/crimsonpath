@@ -1,0 +1,174 @@
+namespace crimsonpath
+
+priv fn ss_refusal(path: str, expected: str, text: str) -> Option<SafeSaveError> needs { std.sys.Fs, CpSafeSave } {
+    try {
+        let _ = safe_save_existing(path, std.bytes.of_str(expected), text)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn ss_xattr_get(path: str, name: str) -> Option<str> needs { CpSafeSave } {
+    let pb = std.bytes.of_str(path)
+    let nb = std.bytes.of_str(name)
+    let buf = std.Vec.zeroed_u8(4096u64)
+    let got = CpSafeSave.get_xattr(pb.view_of(), nb.view_of(), mut buf.view_of_mut())
+    if got < 0 { return .None }
+    .Some(std.text.from_utf8_lossy(buf.view_of()[..got.to_u64()]))
+}
+
+priv fn ss_xattr_set(path: str, name: str, val: str) -> bool needs { CpSafeSave } {
+    let pb = std.bytes.of_str(path)
+    let nb = std.bytes.of_str(name)
+    let vb = std.bytes.of_str(val)
+    CpSafeSave.set_xattr(pb.view_of(), nb.view_of(), vb.view_of()) == 0
+}
+
+test "safe_save preserves Finder _kMDItemUserTags and custom xattrs across editor save" {
+    provide { std.sys.Host, CpTags, CpSafeSave } {
+        let dir = std.r#test.TempDir.with_prefix("cp2test-safesave-xattr")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "cp2test-tagged.md")
+        std.sys.write_text(path, "# Hello\nOriginal line\n")?
+
+        // Apply real macOS Finder tags (_kMDItemUserTags) and a custom xattr.
+        let pbytes = std.bytes.of_str(path)
+        let tbytes = std.bytes.of_str("Urgent\t6\nWork\t4\n")
+        assert CpTags.write_raw(pbytes.view_of(), tbytes.view_of()) > 0
+        assert ss_xattr_set(path, "com.scdozier.cp2test.meta", "keep-this-attr-v1")
+
+        // Open and save via CrimsonPath's live editor save + flush path (native_safesave_ready = true).
+        let db = std.path.join(dir.path(), "cp2test-state.db")
+        let s = open_app_state(db, dir.path(), 1000i64, true)
+        s.editor.native_safesave_ready = true
+        editor_open_file_unchecked(mut s, path)
+        editor_set_text_edited(mut s, "# Hello\nUpdated safely!\n")
+        let _ = editor_save_guarded(mut s)
+        assert editor_flush_pending_safe_save(mut s)
+        assert !s.md_dirty
+        assert std.sys.Fs.read_text(path)? == "# Hello\nUpdated safely!\n"
+
+        // Verify both Finder _kMDItemUserTags and custom xattr survived atomic rename!
+        let tag_buf = std.Vec.zeroed_u8(1024u64)
+        let tag_n = CpTags.read_raw(pbytes.view_of(), mut tag_buf.view_of_mut())
+        assert tag_n > 0
+        let tag_str = std.text.from_utf8_lossy(tag_buf.view_of()[..tag_n.to_u64()])
+        assert tag_str.contains("Urgent\t6")
+        assert tag_str.contains("Work\t4")
+        assert ss_xattr_get(path, "com.scdozier.cp2test.meta") == .Some("keep-this-attr-v1")
+
+        // Also verify Save As overwriting an existing tagged file preserves its xattrs and tags.
+        editor_set_text_edited(mut s, "# Hello\nOverwritten via Save As!\n")
+        let _ = editor_save_as_path(mut s, path)
+        assert editor_flush_pending_safe_save(mut s)
+        assert std.sys.Fs.read_text(path)? == "# Hello\nOverwritten via Save As!\n"
+        assert ss_xattr_get(path, "com.scdozier.cp2test.meta") == .Some("keep-this-attr-v1")
+        let tag_n2 = CpTags.read_raw(pbytes.view_of(), mut tag_buf.view_of_mut())
+        assert tag_n2 > 0
+        let tag_str2 = std.text.from_utf8_lossy(tag_buf.view_of()[..tag_n2.to_u64()])
+        assert tag_str2.contains("Urgent\t6")
+
+        // Confirm no leftover temporary files beside the target.
+        let entries = std.sys.Fs.list(dir.path())?
+        for e in entries {
+            assert !e.name.contains(".blood-tmp-")
+        }
+    }
+}
+
+test "safe_save detects external byte change even when mtime and file size stay identical" {
+    provide { std.sys.Host, CpSafeSave } {
+        let dir = std.r#test.TempDir.with_prefix("cp2test-safesave-conflict")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "cp2test-same-mtime.txt")
+        std.sys.write_text(path, "alpha-123")?
+        let orig_mtime = std.sys.Fs.stat(path)?.modified
+
+        let db = std.path.join(dir.path(), "cp2test-state.db")
+        let s = open_app_state(db, dir.path(), 1000i64, true)
+        s.editor.native_safesave_ready = true
+        editor_open_file_unchecked(mut s, path)
+        editor_set_text_edited(mut s, "my-local-edit")
+
+        // External writer modifies bytes to the exact SAME length AND restores the exact SAME mtime!
+        std.sys.write_text(path, "ALPHA-123")?
+        std.sys.Fs.set_times(path, .At(orig_mtime), .At(orig_mtime))?
+        assert std.sys.Fs.stat(path)?.modified == orig_mtime
+        assert std.sys.Fs.stat(path)?.len == 9u64
+
+        // Saving with force_overwrite == false MUST detect the byte change and raise DiskConflict!
+        let _ = editor_save_write_disk(mut s, path, false)
+        assert editor_flush_pending_safe_save(mut s)
+        assert match s.editor.prompt { .DiskConflict { .. } => true, _ => false }
+        assert std.sys.Fs.read_text(path)? == "ALPHA-123"
+
+        // Explicit overwrite succeeds and leaves zero temp files behind.
+        let _ = editor_save_write_disk(mut s, path, true)
+        assert editor_flush_pending_safe_save(mut s)
+        assert std.sys.Fs.read_text(path)? == "my-local-edit"
+        let entries = std.sys.Fs.list(dir.path())?
+        for e in entries {
+            assert !e.name.contains(".blood-tmp-")
+        }
+    }
+}
+
+test "safe_save refuses symlinks and directories without modifying targets" {
+    provide { std.sys.Host, CpSafeSave } {
+        let dir = std.r#test.TempDir.with_prefix("cp2test-safesave-symlink")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let real_file = std.path.join(dir.path(), "cp2test-real.txt")
+        let link_path = std.path.join(dir.path(), "cp2test-link.txt")
+        let sub_dir = std.path.join(dir.path(), "cp2test-subdir")
+        std.sys.write_text(real_file, "protected")?
+        std.sys.Fs.symlink(real_file, link_path)?
+        std.sys.Fs.create_dir(sub_dir)?
+
+        assert ss_refusal(link_path, "protected", "hijacked") == .Some(SafeSaveError.NotRegular)
+        assert ss_refusal(sub_dir, "", "hijacked") == .Some(SafeSaveError.NotRegular)
+
+        let or_create_link: Option<SafeSaveError> = try {
+            let _ = safe_save_or_create(link_path, std.bytes.of_str("hijacked"))?
+            .None
+        } catch { e => .Some(e) }
+        assert or_create_link == .Some(SafeSaveError.NotRegular)
+
+        assert std.sys.Fs.read_text(real_file)? == "protected"
+        assert std.sys.Fs.lstat(link_path)?.kind is .Symlink
+    }
+}
+
+test "safe_save cleans up staged temporary file on publish conflict or read-only refusal" {
+    provide { std.sys.Host, CpSafeSave } {
+        let dir = std.r#test.TempDir.with_prefix("cp2test-safesave-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "cp2test-staged.txt")
+        std.sys.write_text(path, "v1")?
+
+        // Stage a replacement while disk still has "v1", then mutate disk to "v2" before publish.
+        let staged = safe_save_stage(path, std.bytes.of_str("v1"), "mine")?
+        assert std.sys.Fs.list(dir.path())?.len() == 2u64
+        std.sys.write_text(path, "v2")?
+        let pub_err: Option<SafeSaveError> = try {
+            let _ = safe_save_publish(path, std.bytes.of_str("v1"), staged)?
+            .None
+        } catch { e => .Some(e) }
+        assert pub_err == .Some(SafeSaveError.Conflict)
+        assert std.sys.Fs.read_text(path)? == "v2"
+        // Temp file must be removed by errdefer.
+        assert std.sys.Fs.list(dir.path())?.len() == 1u64
+
+        // Now turn target read-only after staging: publish refuses with ReadOnly and removes temp file.
+        let staged2 = safe_save_stage(path, std.bytes.of_str("v2"), "mine2")?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 292u32)?
+        let ro_err: Option<SafeSaveError> = try {
+            let _ = safe_save_publish(path, std.bytes.of_str("v2"), staged2)?
+            .None
+        } catch { e => .Some(e) }
+        assert ro_err == .Some(SafeSaveError.ReadOnly)
+        assert std.sys.Fs.read_text(path)? == "v2"
+        assert std.sys.Fs.list(dir.path())?.len() == 1u64
+        std.sys.set_file_mode(fd, 384u32)?
+    }
+}

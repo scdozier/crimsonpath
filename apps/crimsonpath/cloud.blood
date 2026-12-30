@@ -1,0 +1,1756 @@
+namespace crimsonpath
+
+pub const CLOUD_MAX_GPU_IMAGES: u64 = 144u64
+pub const CLOUD_DIR_CACHE_MAX: u64 = 24u64
+pub const CLOUD_STATUS_MAP_MAX: u64 = 4096u64
+pub const INSPECTOR_MIN_W: f32 = 216.0
+pub const INSPECTOR_MAX_W: f32 = 420.0
+pub const INSPECTOR_DEFAULT_W: f32 = 248.0
+
+pub const CLOUD_WAKE_LIST: i32 = 1
+pub const CLOUD_WAKE_META: i32 = 2
+pub const CLOUD_WAKE_THUMB: i32 = 4
+pub const CLOUD_WAKE_ICON: i32 = 8
+pub const CLOUD_WAKE_INSPECTOR: i32 = 16
+pub const CLOUD_WAKE_MEMPRESSURE: i32 = 32
+pub const CLOUD_WAKE_LIVE_STATUS: i32 = 64
+pub const CLOUD_WAKE_EXPAND: i32 = 128
+pub const CLOUD_WAKE_COLMETA: i32 = 256
+
+extern service CpCloud {
+    fn init() -> i32 = "cp_cloud_init"
+    fn poll_wake() -> i32 = "cp_cloud_poll_wake"
+    fn is_dataless(path: [u8]) -> i32 = "cp_cloud_is_dataless"
+
+    fn list_start(gen: u64, dir: [u8], show_hidden: i32) -> i32 = "cp_cloud_list_start"
+    fn list_cancel(new_gen: u64) -> i32 = "cp_cloud_list_cancel"
+    fn list_poll(mut out_gen: u64, mut out_more: i32, mut out_buf: [u8]) -> i32 = "cp_cloud_list_poll"
+
+    fn meta_start(gen: u64, paths: [u8], is_cloud_dir: i32) -> i32 = "cp_cloud_meta_start"
+    fn meta_cancel(new_gen: u64) -> i32 = "cp_cloud_meta_cancel"
+    fn meta_poll(mut out_gen: u64, mut out_buf: [u8]) -> i32 = "cp_cloud_meta_poll"
+
+    fn watch_ubiquitous(dir: [u8]) -> i32 = "cp_cloud_watch_ubiquitous"
+    fn poll_live_status(mut out_buf: [u8]) -> i32 = "cp_cloud_poll_live_status"
+    fn aggregate_progress(mut out_active: u32, mut out_pct: u32) -> i32 = "cp_cloud_aggregate_progress"
+
+    fn thumb_cancel(new_gen: u64) -> i32 = "cp_cloud_thumb_cancel"
+    fn thumb_request(gen: u64, key: [u8], path: [u8], max_dim: u32) -> i32 = "cp_cloud_thumb_request"
+    fn thumb_poll(
+        mut out_gen: u64,
+        mut out_status: i32,
+        mut out_key: [u8],
+        mut out_key_len: u32,
+        mut out_rgba: [u8],
+        mut out_w: u32,
+        mut out_h: u32,
+    ) -> i32 = "cp_cloud_thumb_poll"
+
+    fn icon_cancel(new_gen: u64) -> i32 = "cp_cloud_icon_cancel"
+    fn icon_request(gen: u64, key: [u8], path: [u8], pixel_size: u32) -> i32 = "cp_cloud_icon_request"
+    fn icon_poll(
+        mut out_gen: u64,
+        mut out_status: i32,
+        mut out_key: [u8],
+        mut out_key_len: u32,
+        mut out_rgba: [u8],
+        mut out_w: u32,
+        mut out_h: u32,
+    ) -> i32 = "cp_cloud_icon_poll"
+
+    fn inspector_cancel(new_gen: u64) -> i32 = "cp_cloud_inspector_cancel"
+    fn inspector_request(gen: u64, path: [u8], max_dim: u32) -> i32 = "cp_cloud_inspector_request"
+    fn inspector_poll(
+        mut out_gen: u64,
+        mut out_status: i32,
+        mut out_rgba: [u8],
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_orig_w: u32,
+        mut out_orig_h: u32,
+        mut out_pdf_pages: u64,
+        mut out_text: [u8],
+        mut out_text_len: u32,
+    ) -> i32 = "cp_cloud_inspector_poll"
+
+    fn progress_ring(
+        percent: u32,
+        pixel_size: u32,
+        dark: i32,
+        accent_rgb: u32,
+        mut out_rgba: [u8],
+        mut out_w: u32,
+        mut out_h: u32,
+    ) -> i32 = "cp_cloud_progress_ring"
+
+    fn download_item(path: [u8], mut out_err: [u8]) -> i32 = "cp_cloud_download_item"
+    fn evict_item(path: [u8], mut out_err: [u8]) -> i32 = "cp_cloud_evict_item"
+    fn copy_link(path: [u8], mut out_url: [u8]) -> i32 = "cp_cloud_copy_link"
+    fn share_item(path: [u8], x: f32, y: f32) -> i32 = "cp_cloud_share_item"
+
+    fn expand_start(gen: u64, dir: [u8], show_hidden: i32) -> i32 = "cp_cloud_expand_start"
+    fn expand_cancel(new_gen: u64) -> i32 = "cp_cloud_expand_cancel"
+    fn expand_poll(mut out_gen: u64, mut out_more: i32, mut out_buf: [u8]) -> i32 = "cp_cloud_expand_poll"
+
+    fn colmeta_start(gen: u64, mask: u32, paths: [u8]) -> i32 = "cp_cloud_colmeta_start"
+    fn colmeta_cancel(new_gen: u64) -> i32 = "cp_cloud_colmeta_cancel"
+    fn colmeta_poll(mut out_gen: u64, mut out_buf: [u8]) -> i32 = "cp_cloud_colmeta_poll"
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CloudStatus {
+    None
+    CloudOnly
+    Downloaded
+    Downloading
+    Uploading
+    WaitingToUpload
+    KeepDownloaded
+    SyncError
+    InsufficientStorage
+    Ineligible
+    Unavailable
+}
+
+pub fn cloud_status_from_code(code: i32) -> CloudStatus {
+    match code {
+        1 => .CloudOnly
+        2 => .Downloaded
+        3 => .Downloading
+        4 => .Uploading
+        5 => .WaitingToUpload
+        6 => .KeepDownloaded
+        7 => .SyncError
+        8 => .InsufficientStorage
+        9 => .Ineligible
+        10 => .Unavailable
+        _ => .None
+    }
+}
+
+pub fn cloud_status_from_name(raw: str) -> CloudStatus {
+    let low = cp.core.ascii_lower(raw.trim())
+    if low == "cloud_only" || low == "not_downloaded" { return .CloudOnly }
+    if low == "downloaded" || low == "current" { return .Downloaded }
+    if low == "downloading" { return .Downloading }
+    if low == "uploading" { return .Uploading }
+    if low == "waiting" || low == "waiting_to_upload" { return .WaitingToUpload }
+    if low == "keep_downloaded" || low == "pinned" { return .KeepDownloaded }
+    if low == "error" || low == "sync_error" { return .SyncError }
+    if low == "quota" || low == "insufficient_storage" { return .InsufficientStorage }
+    if low == "ineligible" || low == "excluded" { return .Ineligible }
+    if low == "unavailable" || low == "offline" { return .Unavailable }
+    .None
+}
+
+pub fn cloud_status_label(st: CloudStatus) -> str {
+    match st {
+        .None => ""
+        .CloudOnly => "In iCloud"
+        .Downloaded => "Downloaded"
+        .Downloading => "Downloading"
+        .Uploading => "Uploading"
+        .WaitingToUpload => "Waiting to Upload"
+        .KeepDownloaded => "Kept Downloaded"
+        .SyncError => "Sync Error"
+        .InsufficientStorage => "iCloud Full"
+        .Ineligible => "Ineligible"
+        .Unavailable => "Unavailable"
+    }
+}
+
+pub fn cloud_status_tooltip(cs: CloudItemState) -> str {
+    match cs.status {
+        .None => ""
+        .CloudOnly => "Stored in iCloud — click or right-click to download"
+        .Downloaded => "Downloaded locally on this Mac"
+        .Downloading => if cs.progress > 0u8 { "Downloading from iCloud (${cs.progress}%)" } else { "Downloading from iCloud…" }
+        .Uploading => if cs.progress > 0u8 { "Uploading to iCloud (${cs.progress}%)" } else { "Uploading to iCloud…" }
+        .WaitingToUpload => "Waiting to upload to iCloud"
+        .KeepDownloaded => "Kept downloaded on this Mac"
+        .SyncError => if !cs.error_msg.is_empty() { "iCloud sync error: ${cs.error_msg}" } else { "iCloud synchronization error" }
+        .InsufficientStorage => "Not enough iCloud storage to upload this item"
+        .Ineligible => "Ineligible for iCloud synchronization"
+        .Unavailable => "iCloud status temporarily unavailable"
+    }
+}
+
+@derive(Eq, Show)
+pub struct CloudItemState {
+    pub status: CloudStatus = .None
+    pub progress: u8 = 0u8
+    pub error_msg: str = ""
+    pub is_ubiquitous: bool = false
+    pub is_shared: bool = false
+    pub has_custom_icon: bool = false
+    pub is_mock: bool = false
+}
+
+pub struct DirCacheEntry {
+    pub path: str = ""
+    pub show_hidden: bool = false
+    pub entries: Vec<cp.core.FsEntry> = []
+    pub cached_ns: i64 = 0i64
+}
+
+pub struct CloudRuntime {
+    pub native_ready: bool = false
+    pub dir_cache: Vec<DirCacheEntry> = []
+    pub dir_cache_hits: u64 = 0u64
+    pub dir_cache_misses: u64 = 0u64
+    pub status_map: Map<str, CloudItemState> = Map.new()
+
+    pub list_gen: u64 = 0u64
+    pub list_inflight_gen: u64 = 0u64
+    pub list_pane_idx: u64 = 0u64
+    pub list_target_dir: str = ""
+    pub list_accum: Vec<cp.core.FsEntry> = []
+    pub pending_list_start: Option<(u64, str, bool)> = .None
+    pub list_start_ns: i64 = 0i64
+    pub last_list_ms: f32 = 0.0
+
+    pub meta_gen: u64 = 0u64
+    pub meta_inflight_gen: u64 = 0u64
+    pub meta_pane_idx: u64 = 0u64
+    pub meta_paths: Vec<str> = []
+    pub pending_meta_start: Option<u64> = .None
+
+    pub thumb_gen: u64 = 0u64
+    pub thumbs_requested: Set<str> = Set.new()
+    pub icon_gen: u64 = 0u64
+    pub icons_requested: Set<str> = Set.new()
+
+    pub inspector_gen: u64 = 0u64
+    pub inspector_loading: bool = false
+    pub inspector_cloud_only: bool = false
+    pub inspector_orig_dims: Option<(u32, u32)> = .None
+    pub inspector_preview_key: str = ""
+    pub inspector_w: f32 = INSPECTOR_DEFAULT_W
+    pub inspector_drag_active: bool = false
+    pub inspector_drag_start_x: f32 = 0.0
+    pub inspector_drag_start_w: f32 = INSPECTOR_DEFAULT_W
+    pub pending_inspector_req: Option<(u64, str)> = .None
+
+    pub show_cloud_column: bool = false
+    pub tooltip_text: str = ""
+    pub tooltip_x: f32 = 0.0
+    pub tooltip_y: f32 = 0.0
+    pub agg_active_transfers: u32 = 0u32
+    pub agg_progress_pct: u32 = 0u32
+    pub watched_cloud_dir: str = ""
+
+    pub pending_download_path: Option<str> = .None
+    pub pending_evict_path: Option<str> = .None
+    pub pending_copy_link_path: Option<str> = .None
+    pub pending_share: Option<(str, f32, f32)> = .None
+    pub mock_mode: bool = false
+}
+
+pub enum CloudMsg {
+    DownloadItem(str)
+    EvictItem(str)
+    CopyCloudLink(str)
+    ShareItem { path: str, x: f32, y: f32 }
+    ToggleCloudColumn
+    ShowTooltip { text: str, x: f32, y: f32 }
+    HideTooltip
+    DragInspector(ui.DragEvent)
+    RequestInspectorLoad(str)
+    SetMockStatus { path: str, status: CloudStatus, progress: u8, error_msg: str }
+}
+
+pub fn clamp_inspector_w(w: f32) -> f32 {
+    if !std.f32.is_finite(w) {
+        INSPECTOR_DEFAULT_W
+    } else if w < INSPECTOR_MIN_W {
+        INSPECTOR_MIN_W
+    } else if w > INSPECTOR_MAX_W {
+        INSPECTOR_MAX_W
+    } else {
+        w
+    }
+}
+
+pub fn cloud_inspector_width(s: AppState) -> f32 {
+    clamp_inspector_w(s.cloud.inspector_w)
+}
+
+pub fn is_cloud_location(path: str) -> bool {
+    path.contains("/Library/Mobile Documents/")
+        || path.ends_with("/Library/Mobile Documents")
+        || path.contains("/Library/CloudStorage/")
+        || path.ends_with("/Library/CloudStorage")
+        || path.contains("/Dropbox/")
+        || path.ends_with("/Dropbox")
+}
+
+pub fn cloud_state_for(s: AppState, path: str) -> CloudItemState {
+    s.cloud.status_map.lookup(path) ?? CloudItemState {}
+}
+
+pub fn cloud_is_item_cloud_only(s: AppState, path: str) -> bool {
+    let cs = cloud_state_for(s, path)
+    cs.status == .CloudOnly || cs.status == .Downloading
+}
+
+pub fn cloud_can_download(cs: CloudItemState) -> bool {
+    cs.is_ubiquitous && (cs.status == .CloudOnly || cs.status == .SyncError || cs.status == .Unavailable)
+}
+
+pub fn cloud_can_evict(cs: CloudItemState) -> bool {
+    cs.is_ubiquitous && cs.status == .Downloaded
+}
+
+pub fn cloud_can_copy_link(cs: CloudItemState) -> bool {
+    cs.is_ubiquitous
+        && cs.status != .WaitingToUpload
+        && cs.status != .Uploading
+        && cs.status != .Ineligible
+        && cs.status != .InsufficientStorage
+}
+
+// ---------- Bounded Directory Cache (LRU, max 24 directories) ----------
+
+pub fn cloud_dir_cache_lookup(mut s: AppState, path: str, show_hidden: bool) -> Option<Vec<cp.core.FsEntry>> {
+    let found_idx: Option<u64> = .None
+    for i in 0u64..s.cloud.dir_cache.len() {
+        if s.cloud.dir_cache[i].path == path && s.cloud.dir_cache[i].show_hidden == show_hidden {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    if found_idx is .Some(ix) {
+        let entry = s.cloud.dir_cache[ix].entries.clone()
+        // Move to end (most-recently used)
+        if ix + 1u64 < s.cloud.dir_cache.len() {
+            if (try s.cloud.dir_cache.remove(ix)) is .Ok(rec) {
+                s.cloud.dir_cache.push(move rec)
+            }
+        }
+        s.cloud.dir_cache_hits += 1u64
+        return .Some(entry)
+    }
+    s.cloud.dir_cache_misses += 1u64
+    .None
+}
+
+pub fn cloud_dir_cache_store(mut s: AppState, path: str, show_hidden: bool, entries: Vec<cp.core.FsEntry>) {
+    if path.is_empty() || is_virtual_finder_path(path) { return }
+    let i: u64 = 0u64
+    while i < s.cloud.dir_cache.len() {
+        if s.cloud.dir_cache[i].path == path {
+            let _ = try s.cloud.dir_cache.remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+    while s.cloud.dir_cache.len() >= CLOUD_DIR_CACHE_MAX {
+        let _ = try s.cloud.dir_cache.remove(0u64)
+    }
+    s.cloud.dir_cache.push(DirCacheEntry {
+        path: path.clone(),
+        show_hidden,
+        entries: entries.clone(),
+        cached_ns: s.now_ns,
+    })
+}
+
+pub fn cloud_dir_cache_invalidate(mut s: AppState, path: str) {
+    let i: u64 = 0u64
+    while i < s.cloud.dir_cache.len() {
+        if s.cloud.dir_cache[i].path == path {
+            let _ = try s.cloud.dir_cache.remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+pub fn cloud_dir_cache_clear(mut s: AppState) {
+    s.cloud.dir_cache.clear()
+}
+
+// ---------- Bounded GPU ImageId Cache (unified with `memory.blood` `MemoryCacheState`) ----------
+
+pub fn cloud_evict_gpu_images_to(
+    mut s: AppState,
+    mut sh: ui.Window,
+    target_max: u64,
+) needs { ui.WindowHost } {
+    if s.image_ids.len() <= target_max {
+        return
+    }
+    let prev_pressure = s.mem_cache.pressure_level
+    if target_max <= MEM_IMAGE_MAX_ENTRIES_CRIT {
+        s.mem_cache.pressure_level = 2
+    } else if target_max <= MEM_IMAGE_MAX_ENTRIES_WARN {
+        s.mem_cache.pressure_level = 1
+    }
+    let _ = mem_trim_image_cache(mut s, mut sh, true)
+    s.mem_cache.pressure_level = prev_pressure
+    // If still above target_max (e.g. emergency Metal slot recovery), release oldest remaining non-ring keys.
+    if s.image_ids.len() > target_max {
+        for key in s.image_ids.keys() {
+            if s.image_ids.len() <= target_max { break }
+            if !key.starts_with("ring:") && key != s.cloud.inspector_preview_key {
+                if s.image_ids.remove(key.clone()) is .Some(id) {
+                    if id != ui.ImageId.none() { sh.release_image(id) }
+                }
+                let _ = s.image_dims.remove(key.clone())
+                let _ = s.cloud.thumbs_requested.remove(key.clone())
+                let _ = s.cloud.icons_requested.remove(key.clone())
+                let _ = s.mem_cache.lru_order.remove(key.clone())
+                let _ = s.mem_cache.entry_bytes.remove(key)
+            }
+        }
+        mem_reconcile_image_cache(mut s)
+    }
+}
+
+pub fn cloud_upload_image_bounded(
+    mut s: AppState,
+    mut sh: ui.Window,
+    key: str,
+    rgba: [u8],
+    w: u32,
+    h: u32,
+) -> bool needs { ui.WindowHost } {
+    if w == 0u32 || h == 0u32 || rgba.len() < w.to_u64() * h.to_u64() * 4u64 {
+        return false
+    }
+    // Replace existing slot if re-uploading same key
+    if s.image_ids.remove(key.clone()) is .Some(old_id) {
+        if old_id != ui.ImageId.none() {
+            sh.release_image(old_id)
+        }
+    }
+    // Guarantee free slot well below Metal's MAX_IMAGES = 256 and within MemoryCacheState budget
+    if s.image_ids.len() >= MEM_IMAGE_MAX_ENTRIES_NORMAL {
+        let _ = mem_trim_image_cache(mut s, mut sh, false)
+    }
+    if s.image_ids.len() >= CLOUD_MAX_GPU_IMAGES {
+        cloud_evict_gpu_images_to(mut s, mut sh, CLOUD_MAX_GPU_IMAGES - 16u64)
+    }
+    let img_id = sh.upload_image(rgba, w.to_u64(), h.to_u64())
+    if img_id == ui.ImageId.none() {
+        // Emergency eviction if slots were held elsewhere, then retry once
+        cloud_evict_gpu_images_to(mut s, mut sh, 32u64)
+        let retry_id = sh.upload_image(rgba, w.to_u64(), h.to_u64())
+        if retry_id == ui.ImageId.none() {
+            // NEVER store ImageId.none() in s.image_ids!
+            return false
+        }
+        s.image_ids.insert(key.clone(), retry_id)
+        s.image_dims.insert(key.clone(), (w, h))
+        mem_record_image_upload(mut s, key, w, h)
+        return true
+    }
+    s.image_ids.insert(key.clone(), img_id)
+    s.image_dims.insert(key.clone(), (w, h))
+    mem_record_image_upload(mut s, key, w, h)
+    true
+}
+
+pub fn cloud_invalidate_path_icons(mut s: AppState, paths: Vec<str>) {
+    for p in paths {
+        let ik = "cicon:${p}"
+        let tk = "thumb:${p}"
+        let _ = s.image_failed.remove(ik.clone())
+        let _ = s.image_failed.remove(tk.clone())
+        let _ = s.cloud.icons_requested.remove(ik)
+        let _ = s.cloud.thumbs_requested.remove(tk)
+    }
+}
+
+pub fn cloud_invalidate_all_custom_icons(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    for key in s.image_ids.keys() {
+        if key.starts_with("cicon:") {
+            if s.image_ids.remove(key.clone()) is .Some(id) {
+                if id != ui.ImageId.none() { sh.release_image(id) }
+            }
+            let _ = s.image_dims.remove(key)
+        }
+    }
+    s.cloud.icons_requested.clear()
+}
+
+pub fn cloud_trim_status_map_if_needed(mut s: AppState) {
+    if s.cloud.status_map.len() <= CLOUD_STATUS_MAP_MAX {
+        return
+    }
+    let live: Set<str> = Set.new()
+    for p in s.panes {
+        for ent in p.entries {
+            live.insert(ent.path.clone())
+        }
+    }
+    let next: Map<str, CloudItemState> = Map.new()
+    for key in s.cloud.status_map.keys() {
+        if live.contains(key) {
+            if s.cloud.status_map.lookup(key) is .Some(val) {
+                next.insert(key.clone(), val)
+            }
+        }
+    }
+    s.cloud.status_map = next
+}
+
+// ---------- Request Scheduling (called from sync_pane / update, no CpCloud needed) ----------
+
+pub fn cloud_cancel_pane_jobs(mut s: AppState) {
+    s.cloud.list_gen += 1u64
+    s.cloud.meta_gen += 1u64
+    s.cloud.thumb_gen += 1u64
+    s.cloud.icon_gen += 1u64
+    s.cloud.list_inflight_gen = 0u64
+    s.cloud.meta_inflight_gen = 0u64
+    s.cloud.list_accum.clear()
+    s.cloud.thumbs_requested.clear()
+    s.cloud.icons_requested.clear()
+    s.cloud.tooltip_text = ""
+}
+
+pub fn cloud_schedule_async_list(mut s: AppState, pane_idx: u64, dir: str) {
+    s.cloud.list_gen += 1u64
+    s.cloud.meta_gen += 1u64
+    s.cloud.thumb_gen += 1u64
+    s.cloud.icon_gen += 1u64
+    s.cloud.list_inflight_gen = 0u64
+    s.cloud.meta_inflight_gen = 0u64
+    s.cloud.list_pane_idx = pane_idx
+    s.cloud.list_target_dir = dir.clone()
+    s.cloud.list_accum.clear()
+    s.cloud.thumbs_requested.clear()
+    s.cloud.icons_requested.clear()
+    s.cloud.pending_list_start = .Some((pane_idx, dir.clone(), s.settings.show_hidden))
+    s.cloud.pending_meta_start = .None
+}
+
+pub fn cloud_schedule_async_meta(mut s: AppState, pane_idx: u64) {
+    s.cloud.meta_gen += 1u64
+    s.cloud.thumb_gen += 1u64
+    s.cloud.icon_gen += 1u64
+    s.cloud.thumbs_requested.clear()
+    s.cloud.icons_requested.clear()
+    s.cloud.pending_meta_start = .Some(pane_idx)
+}
+
+pub fn cloud_schedule_inspector(mut s: AppState, path: str) {
+    s.cloud.inspector_gen += 1u64
+    s.inspector_path = path.clone()
+    s.inspector_text = ""
+    s.inspector_pdf_pages = 0u64
+    s.cloud.inspector_orig_dims = .None
+    s.cloud.inspector_preview_key = ""
+    if path.is_empty() {
+        s.cloud.inspector_loading = false
+        s.cloud.inspector_cloud_only = false
+        s.cloud.pending_inspector_req = .None
+        return
+    }
+    let cs = cloud_state_for(s, path)
+    if cs.status == .CloudOnly {
+        s.cloud.inspector_loading = false
+        s.cloud.inspector_cloud_only = true
+        s.cloud.pending_inspector_req = .None
+        return
+    }
+    s.cloud.inspector_cloud_only = false
+    s.cloud.inspector_loading = true
+    s.cloud.pending_inspector_req = .Some((s.cloud.inspector_gen, path.clone()))
+}
+
+// ---------- Cloud Message Handler ----------
+
+pub fn update_cloud_msg(
+    mut s: AppState,
+    move msg: CloudMsg,
+) needs { std.sys.Fs, std.sys.Clock } {
+    match move msg {
+        .DownloadItem(path) => {
+            close_transient_menus(mut s)
+            if s.cloud.mock_mode || (s.cloud.status_map.lookup(path) is .Some(cs) && cs.is_mock) {
+                let prev = cloud_state_for(s, path)
+                let next = CloudItemState {
+                    status: .Downloaded,
+                    progress: 100u8,
+                    error_msg: "",
+                    is_ubiquitous: true,
+                    is_shared: prev.is_shared,
+                    has_custom_icon: prev.has_custom_icon,
+                    is_mock: true,
+                }
+                s.cloud.status_map.insert(path.clone(), move next)
+                if s.inspector_path == path {
+                    s.cloud.inspector_cloud_only = false
+                    cloud_schedule_inspector(mut s, path.clone())
+                }
+                push_toast(mut s, "Downloaded '${cp.core.path_basename(path)}'", false)
+            } else {
+                s.cloud.pending_download_path = .Some(path.clone())
+                let prev = cloud_state_for(s, path)
+                s.cloud.status_map.insert(path.clone(), CloudItemState {
+                    status: .Downloading,
+                    progress: 10u8,
+                    error_msg: "",
+                    is_ubiquitous: true,
+                    is_shared: prev.is_shared,
+                    has_custom_icon: prev.has_custom_icon,
+                    is_mock: false,
+                })
+                push_toast(mut s, "Downloading '${cp.core.path_basename(path)}' from iCloud…", false)
+            }
+        }
+        .EvictItem(path) => {
+            close_transient_menus(mut s)
+            if s.cloud.mock_mode || (s.cloud.status_map.lookup(path) is .Some(cs) && cs.is_mock) {
+                let prev = cloud_state_for(s, path)
+                let next = CloudItemState {
+                    status: .CloudOnly,
+                    progress: 0u8,
+                    error_msg: "",
+                    is_ubiquitous: true,
+                    is_shared: prev.is_shared,
+                    has_custom_icon: prev.has_custom_icon,
+                    is_mock: true,
+                }
+                s.cloud.status_map.insert(path.clone(), move next)
+                if s.inspector_path == path {
+                    s.cloud.inspector_cloud_only = true
+                    s.cloud.inspector_preview_key = ""
+                    s.inspector_text = ""
+                }
+                push_toast(mut s, "Removed local download for '${cp.core.path_basename(path)}'", false)
+            } else {
+                s.cloud.pending_evict_path = .Some(path.clone())
+                push_toast(mut s, "Removing local download for '${cp.core.path_basename(path)}'…", false)
+            }
+        }
+        .CopyCloudLink(path) => {
+            close_transient_menus(mut s)
+            if s.cloud.mock_mode || (s.cloud.status_map.lookup(path) is .Some(cs) && cs.is_mock) {
+                let fake_url = "https://www.icloud.com/iclouddrive/standin/${cp.core.path_basename(path)}"
+                s.pending_clipboard_write = .Some(fake_url)
+                push_toast(mut s, "Copied iCloud link", false)
+            } else {
+                s.cloud.pending_copy_link_path = .Some(path)
+            }
+        }
+        .ShareItem { path, x, y } => {
+            close_transient_menus(mut s)
+            s.cloud.pending_share = .Some((path, x, y))
+        }
+        .ToggleCloudColumn => {
+            list_cols_toggle_column(mut s, .CloudStatus)
+            push_toast(mut s, if s.cloud.show_cloud_column { "Showing iCloud Status column" } else { "Hidden iCloud Status column" }, false)
+        }
+        .ShowTooltip { text, x, y } => {
+            s.cloud.tooltip_text = text
+            s.cloud.tooltip_x = x
+            s.cloud.tooltip_y = y
+        }
+        .HideTooltip => {
+            s.cloud.tooltip_text = ""
+        }
+        .DragInspector(ev) => {
+            match ev.kind {
+                .Start => {
+                    s.cloud.inspector_drag_active = true
+                    s.cloud.inspector_drag_start_x = ev.x
+                    s.cloud.inspector_drag_start_w = s.cloud.inspector_w
+                    s.pending_window_ops.push(.SetCursor { win: s.win_mgr.active_win, cursor: .ResizeEW })
+                }
+                .Move => {
+                    if s.cloud.inspector_drag_active {
+                        // Dragging left edge leftward increases inspector width
+                        let delta = s.cloud.inspector_drag_start_x - ev.x
+                        s.cloud.inspector_w = clamp_inspector_w(s.cloud.inspector_drag_start_w + delta)
+                    }
+                }
+                .End | .Cancel => {
+                    if s.cloud.inspector_drag_active {
+                        s.cloud.inspector_drag_active = false
+                        s.pending_window_ops.push(.SetCursor { win: s.win_mgr.active_win, cursor: .Default })
+                    }
+                }
+            }
+        }
+        .RequestInspectorLoad(path) => {
+            s.cloud.inspector_cloud_only = false
+            cloud_schedule_inspector(mut s, path)
+        }
+        .SetMockStatus { path, status, progress, error_msg } => {
+            s.cloud.status_map.insert(path.clone(), CloudItemState {
+                status,
+                progress,
+                error_msg,
+                is_ubiquitous: status != .None,
+                is_shared: false,
+                has_custom_icon: false,
+                is_mock: true,
+            })
+            if s.inspector_path == path {
+                s.cloud.inspector_cloud_only = status == .CloudOnly
+            }
+        }
+    }
+}
+
+// ---------- Native Runtime Flush (called from main.blood desktop runner) ----------
+
+priv fn cloud_parse_u64(raw: str) -> u64 {
+    let o: Option<u64> = try std.num.parse_u64(raw.trim())
+    o ?? 0u64
+}
+
+priv fn cloud_parse_i64(raw: str) -> i64 {
+    let o: Option<i64> = try std.num.parse_i64(raw.trim())
+    o ?? 0i64
+}
+
+pub fn cloud_parse_list_chunk_into(
+    dir: str,
+    raw: str,
+    is_cloud_dir: bool,
+    mut out_entries: Vec<cp.core.FsEntry>,
+    mut status_map: Map<str, CloudItemState>,
+) {
+    parse_list_chunk(dir, raw, is_cloud_dir, mut out_entries, mut status_map)
+}
+
+priv fn parse_list_chunk(
+    dir: str,
+    raw: str,
+    is_cloud_dir: bool,
+    mut out_entries: Vec<cp.core.FsEntry>,
+    mut status_map: Map<str, CloudItemState>,
+) {
+    let lines = raw.split("\n")
+    for ln in lines {
+        if ln.is_empty() { continue }
+        let cols = ln.split("\t")
+        if cols.len() < 5u64 { continue }
+        let flags: u64 = cloud_parse_u64(cols[0])
+        let size_bytes: u64 = cloud_parse_u64(cols[1])
+        let mtime_ns: i64 = cloud_parse_i64(cols[2])
+        let birth_ns: i64 = cloud_parse_i64(cols[3])
+        let added_ns: i64 = if cols.len() >= 6u64 { cloud_parse_i64(cols[4]) } else { 0i64 }
+        let name = if cols.len() >= 6u64 { cols[5].clone() } else { cols[4].clone() }
+        if name.is_empty() { continue }
+
+        let is_raw_dir = (flags & 1u64) != 0u64
+        let is_symlink = (flags & 2u64) != 0u64
+        let is_hidden = (flags & 4u64) != 0u64
+        let is_dataless = (flags & 8u64) != 0u64
+
+        let ext = cp.core.file_extension(name)
+        let is_app = is_raw_dir && ext == "app"
+        let is_package = is_raw_dir && cp.core.is_known_package_ext(ext)
+        let is_dir = is_raw_dir && !is_package
+        let full_path = cp.core.join_path(dir, name)
+        let (cat, kind_desc) = cp.core.classify_file(name, is_raw_dir)
+        let display_name = cp.core.display_name_for(name, is_app)
+        let in_progress = !is_raw_dir && cp.core.is_in_progress_download(name)
+
+        if is_dataless {
+            status_map.insert(full_path.clone(), CloudItemState {
+                status: .CloudOnly,
+                progress: 0u8,
+                error_msg: "",
+                is_ubiquitous: true,
+                is_shared: false,
+                has_custom_icon: false,
+                is_mock: false,
+            })
+        } else if is_cloud_dir && !status_map.contains_str(full_path) {
+            status_map.insert(full_path.clone(), CloudItemState {
+                status: .Downloaded,
+                progress: 0u8,
+                error_msg: "",
+                is_ubiquitous: true,
+                is_shared: false,
+                has_custom_icon: false,
+                is_mock: false,
+            })
+        }
+
+        out_entries.push(cp.core.FsEntry {
+            name,
+            display_name,
+            path: full_path,
+            is_dir,
+            is_app,
+            is_package,
+            is_symlink,
+            is_hidden,
+            category: cat,
+            ext,
+            kind_desc,
+            size_bytes,
+            size_known: !is_raw_dir,
+            size_str: "",
+            item_count: .None,
+            modified_ns: mtime_ns,
+            modified_str: "",
+            created_ns: birth_ns,
+            added_ns,
+            tags: [],
+            in_progress,
+            dimensions: "",
+            git_status: "",
+            depth: 0u64,
+            sort_rank: 0u64,
+        })
+    }
+}
+
+priv fn finalize_async_dir_list(mut s: AppState, pane_idx: u64, dir: str, move entries: Vec<cp.core.FsEntry>) needs { std.sys.Fs } {
+    if pane_idx >= s.panes.len() || s.panes[pane_idx].path != dir {
+        return
+    }
+    let sorted = cp.fs.sort_entries_by(move entries, s.panes[pane_idx].sort_key, s.panes[pane_idx].sort_asc)
+    let base_entries = sorted.clone()
+
+    // Re-attach expanded folders if in List view
+    let final_entries = sorted
+    if s.panes[pane_idx].view_mode == .List && !s.panes[pane_idx].expanded_dirs.is_empty() {
+        let visited: Set<str> = Set.new()
+        visited.insert(dir.clone())
+        final_entries = expand_rows(final_entries, s.panes[pane_idx].expanded_dirs, s.settings.show_hidden, s.panes[pane_idx].sort_key, s.panes[pane_idx].sort_asc, 0u64, mut visited)
+    }
+
+    // Preserve still-valid selections
+    let next_sel: Vec<str> = []
+    let next_anchor: Option<u64> = .None
+    for old_sel in s.panes[pane_idx].selected_paths {
+        for ei in 0u64..final_entries.len() {
+            if final_entries[ei].path == old_sel {
+                next_sel.push(old_sel.clone())
+                next_anchor = .Some(ei)
+                break
+            }
+        }
+    }
+
+    fill_entry_local_dates(mut final_entries, s.now_ns, s.local_tz)
+    s.panes[pane_idx].entries = final_entries
+    s.panes[pane_idx].selected_paths = next_sel
+    s.panes[pane_idx].last_clicked_idx = next_anchor
+    s.panes[pane_idx].macos_meta_done = true
+    cloud_dir_cache_store(mut s, dir, s.settings.show_hidden, base_entries)
+    cloud_trim_status_map_if_needed(mut s)
+    cloud_schedule_async_meta(mut s, pane_idx)
+}
+
+pub fn cloud_art_may_request(cs: CloudItemState) -> bool {
+    cs.status != .CloudOnly && cs.status != .Downloading
+}
+
+/// Shared visual thumbnail gate for images, PDFs, and videos (text/code keep crisp native file icons in List view).
+pub fn cloud_list_thumbnail_eligible(ent: cp.core.FsEntry, cs: CloudItemState) -> bool {
+    cloud_art_may_request(cs) && !ent.is_dir && !ent.is_app && !ent.is_package && !ent.is_symlink
+        && !cs.has_custom_icon && ent.size_bytes > 0u64 && ent.size_bytes <= 40u64 * 1024u64 * 1024u64
+        && match ent.category {
+            .Image | .Pdf | .Video => true
+            _ => false
+        }
+}
+
+/// Shared by list and grid. The native worker must also confirm local availability
+/// and recheck the file type/size from disk before handing a URL to a decoder.
+pub fn cloud_thumbnail_eligible(ent: cp.core.FsEntry, cs: CloudItemState) -> bool {
+    cloud_list_thumbnail_eligible(ent, cs) || (
+        cloud_art_may_request(cs) && !ent.is_dir && !ent.is_app && !ent.is_package && !ent.is_symlink
+            && !cs.has_custom_icon && ent.size_bytes > 0u64 && ent.size_bytes <= 40u64 * 1024u64 * 1024u64
+            && match ent.category {
+                .Document | .Markdown | .Spreadsheet | .Presentation | .Code => true
+                _ => false
+            }
+    )
+}
+
+priv fn queue_visible_async_thumbs_and_icons(mut s: AppState, pane_idx: u64, mut icon_budget: u64, mut thumb_budget: u64) needs { CpCloud } {
+    if pane_idx >= s.panes.len() { return }
+    let total = s.panes[pane_idx].entries.len()
+    if total == 0u64 { return }
+    let is_list = s.panes[pane_idx].view_mode == .List
+    let vis = browser_pane_visible_indices(s, pane_idx)
+    for ei in vis {
+        if icon_budget == 0u64 && thumb_budget == 0u64 { break }
+        if ei >= total { continue }
+        let ent = s.panes[pane_idx].entries[ei]
+        let cs = cloud_state_for(s, ent.path)
+        if !cloud_art_may_request(cs) || !ent.path.starts_with("/") { continue }
+
+        let tkey = "thumb:${ent.path}"
+        let allow_thumb = if is_list {
+            cloud_list_thumbnail_eligible(ent, cs)
+        } else {
+            cloud_thumbnail_eligible(ent, cs)
+        }
+        let has_drawn_thumb = allow_thumb && s.image_ids.contains_str(tkey)
+        if icon_budget > 0u64 && !has_drawn_thumb {
+            let ikey = "cicon:${ent.path}"
+            if !s.image_ids.contains_str(ikey) && !s.image_failed.contains_str(ikey) && !s.cloud.icons_requested.contains(ikey) {
+                let kb = std.bytes.of_str(ikey)
+                let pb = std.bytes.of_str(ent.path)
+                if CpCloud.icon_request(s.cloud.icon_gen, kb.view_of(), pb.view_of(), MEM_ICON_MAX_DIM) > 0 {
+                    s.cloud.icons_requested.insert(ikey)
+                    icon_budget -= 1u64
+                } else {
+                    icon_budget = 0u64
+                }
+            }
+        }
+
+        if thumb_budget > 0u64 && allow_thumb
+            && !s.image_ids.contains_str(tkey) && !s.image_failed.contains_str(tkey) && !s.cloud.thumbs_requested.contains(tkey)
+        {
+            let kb = std.bytes.of_str(tkey)
+            let pb = std.bytes.of_str(ent.path)
+            if CpCloud.thumb_request(s.cloud.thumb_gen, kb.view_of(), pb.view_of(), MEM_THUMB_MAX_DIM) > 0 {
+                s.cloud.thumbs_requested.insert(tkey)
+                thumb_budget -= 1u64
+            } else {
+                thumb_budget = 0u64
+            }
+        }
+    }
+}
+
+priv fn ensure_progress_ring_texture(
+    mut s: AppState,
+    mut sh: ui.Window,
+    percent: u8,
+) needs { ui.WindowHost, CpCloud } {
+    let bucket: u32 = ((percent.to_u32() + 5u32) / 10u32) * 10u32
+    let clamped = std.num.min(100u32, bucket)
+    let mode = if s.theme.dark { "d" } else { "l" }
+    let key = "ring:${mode}:${clamped}"
+    if s.image_ids.contains_str(key) { return }
+    let px: u32 = 32u32
+    let buf = std.Vec.zeroed_u8((px * px * 4u32).to_u64() + 64u64)
+    let rw: u32 = 0u32
+    let rh: u32 = 0u32
+    let accent_rgb: u32 = s.theme.accent_rgb
+    let rc = CpCloud.progress_ring(clamped, px, if s.theme.dark { 1 } else { 0 }, accent_rgb, mut buf.view_of_mut(), mut rw, mut rh)
+    if rc > 0 && rw > 0u32 && rh > 0u32 {
+        let _ = cloud_upload_image_bounded(mut s, mut sh, key, buf.view_of()[..rc.to_u64()], rw, rh)
+    }
+}
+
+pub fn flush_cloud_runtime(
+    mut s: AppState,
+    mut sh: ui.Window,
+) -> bool needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, CpCloud } {
+    let visual = false
+    let wake = CpCloud.poll_wake()
+
+    // 0. Respond to macOS memory pressure by trimming caches aggressively
+    if (wake & CLOUD_WAKE_MEMPRESSURE) != 0 {
+        s.cloud.thumbs_requested.clear()
+        s.cloud.icons_requested.clear()
+        cloud_evict_gpu_images_to(mut s, mut sh, 32u64)
+        while s.cloud.dir_cache.len() > 4u64 {
+            let _ = try s.cloud.dir_cache.remove(0u64)
+        }
+        cloud_trim_status_map_if_needed(mut s)
+        list_cols_on_memory_pressure(mut s, true)
+    }
+
+    // 1. Keep NSMetadataQuery scoped to active iCloud directory (or stopped outside iCloud)
+    let cur_dir = active_pane_path(s)
+    let want_watch = if is_cloud_location(cur_dir) { cur_dir.clone() } else { "" }
+    if want_watch != s.cloud.watched_cloud_dir {
+        s.cloud.watched_cloud_dir = want_watch.clone()
+        let wb = std.bytes.of_str(want_watch)
+        let _ = CpCloud.watch_ubiquitous(wb.view_of())
+    }
+
+    // 2. Start pending async directory listing (Phase 1)
+    if std.mem.take(mut s.cloud.pending_list_start) is .Some((pane_idx, dir, show_hidden)) {
+        s.cloud.list_inflight_gen = s.cloud.list_gen
+        s.cloud.list_pane_idx = pane_idx
+        s.cloud.list_target_dir = dir.clone()
+        s.cloud.list_accum.clear()
+        s.cloud.list_start_ns = std.time.wall_ns()
+        let db = std.bytes.of_str(dir)
+        let _ = CpCloud.list_start(s.cloud.list_gen, db.view_of(), if show_hidden { 1 } else { 0 })
+    }
+
+    // 3. Poll ready async directory listing chunks
+    if s.cloud.list_inflight_gen != 0u64 {
+        let lbuf = std.Vec.zeroed_u8(65536u64)
+        let loops: u64 = 0u64
+        while loops < 16u64 {
+            loops += 1u64
+            let out_gen: u64 = 0u64
+            let out_more: i32 = 0
+            let rc = CpCloud.list_poll(mut out_gen, mut out_more, mut lbuf.view_of_mut())
+            if rc == 0 { break }
+            if out_gen != s.cloud.list_inflight_gen { continue }
+            let target_dir = s.cloud.list_target_dir.clone()
+            let pane_idx = s.cloud.list_pane_idx
+            if rc > 0 {
+                let raw = std.text.from_utf8_lossy(lbuf.view_of()[..rc.to_u64()])
+                parse_list_chunk(target_dir.clone(), raw, is_cloud_location(target_dir), mut s.cloud.list_accum, mut s.cloud.status_map)
+            }
+            if rc < 0 || out_more == 0 {
+                let elapsed = std.time.wall_ns() - s.cloud.list_start_ns
+                if elapsed > 0i64 {
+                    s.cloud.last_list_ms = elapsed.to_f32() / 1_000_000.0
+                }
+                s.cloud.list_inflight_gen = 0u64
+                let done_entries = std.mem.take(mut s.cloud.list_accum)
+                finalize_async_dir_list(mut s, pane_idx, target_dir, move done_entries)
+                visual = true
+                break
+            }
+        }
+    }
+
+    // 4. Start pending Phase 2 async metadata + iCloud status enrichment
+    if std.mem.take(mut s.cloud.pending_meta_start) is .Some(pane_idx) {
+        if pane_idx < s.panes.len() && !s.panes[pane_idx].entries.is_empty() {
+            let cap = std.num.min(s.panes[pane_idx].entries.len(), 512u64)
+            let paths: Vec<str> = Vec.with_capacity(cap)
+            for i in 0u64..cap {
+                paths.push(s.panes[pane_idx].entries[i].path.clone())
+            }
+            s.cloud.meta_inflight_gen = s.cloud.meta_gen
+            s.cloud.meta_pane_idx = pane_idx
+            s.cloud.meta_paths = paths.clone()
+            let joined = std.text.join(paths, "\n")
+            let pb = std.bytes.of_str(joined)
+            let is_cd = if is_cloud_location(s.panes[pane_idx].path) { 1 } else { 0 }
+            let _ = CpCloud.meta_start(s.cloud.meta_gen, pb.view_of(), is_cd)
+        }
+    }
+
+    // 5. Poll Phase 2 async metadata + iCloud status batches (up to 4 batches per frame)
+    if s.cloud.meta_inflight_gen != 0u64 {
+        let mbuf = std.Vec.zeroed_u8(65536u64)
+        for _ in 0u64..4u64 {
+            let out_gen: u64 = 0u64
+            let rc = CpCloud.meta_poll(mut out_gen, mut mbuf.view_of_mut())
+            if rc <= 0 { break }
+            if out_gen != s.cloud.meta_inflight_gen { continue }
+            let pidx = s.cloud.meta_pane_idx
+            if pidx >= s.panes.len() { break }
+            let raw = std.text.from_utf8_lossy(mbuf.view_of()[..rc.to_u64()])
+            let lines = raw.split("\n")
+            for ln in lines {
+                if ln.is_empty() { continue }
+                let cols = ln.split("\t")
+                if cols.len() < 10u64 { continue }
+                let ei_opt: Option<u64> = try std.num.parse_u64(cols[0])
+                let .Some(ei) = ei_opt else { continue }
+                if ei >= s.cloud.meta_paths.len() { continue }
+                let target_path = s.cloud.meta_paths[ei]
+                // Find entry (usually at index ei, fallback scan if sorted/changed)
+                let match_ix: Option<u64> = if ei < s.panes[pidx].entries.len() && s.panes[pidx].entries[ei].path == target_path {
+                    .Some(ei)
+                } else {
+                    let found: Option<u64> = .None
+                    for k in 0u64..s.panes[pidx].entries.len() {
+                        if s.panes[pidx].entries[k].path == target_path { found = .Some(k); break }
+                    }
+                    found
+                }
+                let flags: u64 = cloud_parse_u64(cols[1])
+                let ccode: i32 = cloud_parse_i64(cols[2]).to_i32()
+                let cprog: u8 = std.num.min(100u64, cloud_parse_u64(cols[3])).to_u8()
+                let disp = cols[4].trim()
+                let kind = cols[5].trim()
+                let mod_s = cols[6].trim()
+                let size_s = cols[7].trim()
+                let tags_csv = cols[8].trim()
+                let cerr = cols[9].trim()
+                let created_ns: i64 = if cols.len() >= 11u64 { cloud_parse_i64(cols[10]) } else { 0i64 }
+                let added_ns: i64 = if cols.len() >= 12u64 { cloud_parse_i64(cols[11]) } else { 0i64 }
+
+                let is_app = (flags & 1u64) != 0u64
+                let is_pkg = (flags & 2u64) != 0u64
+                let is_dir = (flags & 4u64) != 0u64
+                let is_ubiq = (flags & 8u64) != 0u64
+                let is_shared = (flags & 16u64) != 0u64
+                let has_custom_icon = (flags & 32u64) != 0u64
+                let cstatus = cloud_status_from_code(ccode)
+
+                // Respect mock stand-in state if set for testing
+                let keep_mock = if s.cloud.status_map.lookup(target_path) is .Some(prev) { prev.is_mock } else { false }
+                if !keep_mock {
+                    s.cloud.status_map.insert(target_path.clone(), CloudItemState {
+                        status: cstatus,
+                        progress: cprog,
+                        error_msg: cerr,
+                        is_ubiquitous: is_ubiq,
+                        is_shared,
+                        has_custom_icon,
+                        is_mock: false,
+                    })
+                    if cstatus == .Downloading || cstatus == .Uploading {
+                        ensure_progress_ring_texture(mut s, mut sh, cprog)
+                    }
+                }
+                if target_path == s.inspector_path && cstatus == .CloudOnly && !keep_mock {
+                    s.cloud.inspector_cloud_only = true
+                    s.cloud.inspector_loading = false
+                }
+
+                if match_ix is .Some(mi) {
+                    if is_app {
+                        s.panes[pidx].entries[mi].is_app = true
+                        s.panes[pidx].entries[mi].is_package = true
+                        s.panes[pidx].entries[mi].is_dir = false
+                        s.panes[pidx].entries[mi].category = .Application
+                    } else if is_pkg {
+                        s.panes[pidx].entries[mi].is_package = true
+                        s.panes[pidx].entries[mi].is_dir = false
+                    } else if is_dir {
+                        s.panes[pidx].entries[mi].is_dir = true
+                    }
+                    if !disp.is_empty() { s.panes[pidx].entries[mi].display_name = disp }
+                    if !kind.is_empty() { s.panes[pidx].entries[mi].kind_desc = kind }
+                    if !mod_s.is_empty() { s.panes[pidx].entries[mi].modified_str = mod_s }
+                    if created_ns > 0i64 { s.panes[pidx].entries[mi].created_ns = created_ns }
+                    if added_ns > 0i64 { s.panes[pidx].entries[mi].added_ns = added_ns }
+                    if !size_s.is_empty() && !s.panes[pidx].entries[mi].is_dir && !s.panes[pidx].entries[mi].is_package {
+                        s.panes[pidx].entries[mi].size_str = size_s
+                        s.panes[pidx].entries[mi].size_known = true
+                    }
+                    if !tags_csv.is_empty() && s.panes[pidx].entries[mi].tags.is_empty() {
+                        let tvec: Vec<str> = []
+                        for part in tags_csv.split(",") {
+                            let clean = part.trim()
+                            if !clean.is_empty() { tvec.push(clean) }
+                        }
+                        if !tvec.is_empty() { s.panes[pidx].entries[mi].tags = tvec }
+                    }
+                }
+            }
+            if pidx < s.panes.len() {
+                cloud_dir_cache_store(mut s, s.panes[pidx].path.clone(), s.settings.show_hidden, s.panes[pidx].entries.clone())
+            }
+            visual = true
+        }
+    }
+
+    // 6. Poll live NSMetadataQuery incremental per-item cloud status updates (no full reload!)
+    let live_buf = std.Vec.zeroed_u8(16384u64)
+    let lrc = CpCloud.poll_live_status(mut live_buf.view_of_mut())
+    if lrc > 0 {
+        let raw = std.text.from_utf8_lossy(live_buf.view_of()[..lrc.to_u64()])
+        for ln in raw.split("\n") {
+            if ln.is_empty() { continue }
+            let cols = ln.split("\t")
+            if cols.len() < 4u64 { continue }
+            let st_code = cloud_parse_i64(cols[0]).to_i32()
+            let pct = std.num.min(100u64, cloud_parse_u64(cols[1])).to_u8()
+            let path = cols[2].trim()
+            let err_s = cols[3].trim()
+            if path.is_empty() { continue }
+            let prev = cloud_state_for(s, path)
+            if prev.is_mock { continue }
+            let st = cloud_status_from_code(st_code)
+            if !cloud_art_may_request(prev) && st != .CloudOnly && st != .Downloading {
+                cloud_invalidate_path_icons(mut s, [path.clone()])
+            }
+            s.cloud.status_map.insert(path.clone(), CloudItemState {
+                status: st,
+                progress: pct,
+                error_msg: err_s,
+                is_ubiquitous: true,
+                is_shared: prev.is_shared,
+                has_custom_icon: prev.has_custom_icon,
+                is_mock: false,
+            })
+            if st == .Downloading || st == .Uploading {
+                ensure_progress_ring_texture(mut s, mut sh, pct)
+            }
+            visual = true
+        }
+    }
+    let agg_a: u32 = 0u32
+    let agg_p: u32 = 0u32
+    let _ = CpCloud.aggregate_progress(mut agg_a, mut agg_p)
+    if agg_a != s.cloud.agg_active_transfers || agg_p != s.cloud.agg_progress_pct {
+        s.cloud.agg_active_transfers = agg_a
+        s.cloud.agg_progress_pct = agg_p
+        if agg_a > 0u32 {
+            ensure_progress_ring_texture(mut s, mut sh, std.num.min(100u32, agg_p).to_u8())
+        }
+        visual = true
+    }
+
+    // 7. Share a frame budget across panes, with the active pane first.
+    if s.active_tab == .Folder {
+        let icon_budget: u64 = 12u64
+        let thumb_budget: u64 = 12u64
+        let active = s.active_pane_idx
+        queue_visible_async_thumbs_and_icons(mut s, active, mut icon_budget, mut thumb_budget)
+        for pi in 0u64..s.panes.len() {
+            if pi != s.active_pane_idx {
+                queue_visible_async_thumbs_and_icons(mut s, pi, mut icon_budget, mut thumb_budget)
+            }
+        }
+    }
+
+    // 8. Poll ready async thumbnails (up to 16 per frame to avoid multi-frame Metal churn)
+    let kbuf = std.Vec.zeroed_u8(4096u64)
+    let tbuf = std.Vec.zeroed_u8(MEM_THUMB_MAX_DIM.to_u64() * MEM_THUMB_MAX_DIM.to_u64() * 4u64)
+    for _ in 0u64..16u64 {
+        let out_gen: u64 = 0u64
+        let out_st: i32 = 0
+        let klen: u32 = 0u32
+        let tw: u32 = 0u32
+        let th: u32 = 0u32
+        let rc = CpCloud.thumb_poll(mut out_gen, mut out_st, mut kbuf.view_of_mut(), mut klen, mut tbuf.view_of_mut(), mut tw, mut th)
+        if rc == 0 { break }
+        if out_gen != s.cloud.thumb_gen || klen == 0u32 { continue }
+        let key = std.text.from_utf8_lossy(kbuf.view_of()[..klen.to_u64()])
+        let _ = s.cloud.thumbs_requested.remove(key.clone())
+        if out_st == 1 && rc > 0 && tw > 0u32 && th > 0u32 {
+            if cloud_upload_image_bounded(mut s, mut sh, key, tbuf.view_of()[..rc.to_u64()], tw, th) {
+                visual = true
+            }
+        } else {
+            // Native non-local results are negative-cached until cloud status changes.
+            s.image_failed.insert(key, true)
+        }
+    }
+
+    // 9. Poll ready async file-specific custom icons (up to 16 per frame)
+    let ibuf = std.Vec.zeroed_u8(MEM_ICON_MAX_DIM.to_u64() * MEM_ICON_MAX_DIM.to_u64() * 4u64)
+    for _ in 0u64..16u64 {
+        let out_gen: u64 = 0u64
+        let out_st: i32 = 0
+        let klen: u32 = 0u32
+        let iw: u32 = 0u32
+        let ih: u32 = 0u32
+        let rc = CpCloud.icon_poll(mut out_gen, mut out_st, mut kbuf.view_of_mut(), mut klen, mut ibuf.view_of_mut(), mut iw, mut ih)
+        if rc == 0 { break }
+        if out_gen != s.cloud.icon_gen || klen == 0u32 { continue }
+        let key = std.text.from_utf8_lossy(kbuf.view_of()[..klen.to_u64()])
+        let _ = s.cloud.icons_requested.remove(key.clone())
+        if out_st == 1 && rc > 0 && iw > 0u32 && ih > 0u32 {
+            if cloud_upload_image_bounded(mut s, mut sh, key, ibuf.view_of()[..rc.to_u64()], iw, ih) {
+                visual = true
+            }
+        } else {
+            s.image_failed.insert(key, true)
+        }
+    }
+
+    // 10. Start & poll async cloud-safe Inspector preview
+    if std.mem.take(mut s.cloud.pending_inspector_req) is .Some((igen, ipath)) {
+        if igen == s.cloud.inspector_gen && ipath == s.inspector_path {
+            let pb = std.bytes.of_str(ipath)
+            let _ = CpCloud.inspector_request(igen, pb.view_of(), 320u32)
+        }
+    }
+    if s.cloud.inspector_loading {
+        let pbuf = std.Vec.zeroed_u8(384u64 * 384u64 * 4u64 + 1024u64)
+        let txt_buf = std.Vec.zeroed_u8(2048u64)
+        let out_gen: u64 = 0u64
+        let out_st: i32 = 0
+        let pw: u32 = 0u32
+        let ph: u32 = 0u32
+        let ow: u32 = 0u32
+        let oh: u32 = 0u32
+        let pages: u64 = 0u64
+        let tlen: u32 = 0u32
+        let rc = CpCloud.inspector_poll(
+            mut out_gen, mut out_st, mut pbuf.view_of_mut(), mut pw, mut ph,
+            mut ow, mut oh, mut pages, mut txt_buf.view_of_mut(), mut tlen,
+        )
+        if rc != 0 && out_gen == s.cloud.inspector_gen {
+            s.cloud.inspector_loading = false
+            s.inspector_pdf_pages = pages
+            if ow > 0u32 && oh > 0u32 {
+                s.cloud.inspector_orig_dims = .Some((ow, oh))
+            }
+            if out_st == 2 {
+                s.cloud.inspector_cloud_only = true
+                s.cloud.inspector_preview_key = ""
+                s.inspector_text = ""
+            } else if out_st == 1 && rc > 0 && pw > 0u32 && ph > 0u32 {
+                let pkey = "insp:${s.inspector_path}"
+                if cloud_upload_image_bounded(mut s, mut sh, pkey.clone(), pbuf.view_of()[..rc.to_u64()], pw, ph) {
+                    s.cloud.inspector_preview_key = pkey
+                }
+            } else if out_st == 3 && tlen > 0u32 {
+                s.inspector_text = std.text.from_utf8_lossy(txt_buf.view_of()[..tlen.to_u64()])
+            }
+            visual = true
+        }
+    }
+
+    // 11. Flush native iCloud user actions (only ever triggered by explicit user action!)
+    if std.mem.take(mut s.cloud.pending_download_path) is .Some(dp) {
+        let pb = std.bytes.of_str(dp)
+        let ebuf = std.Vec.zeroed_u8(512u64)
+        let rc = CpCloud.download_item(pb.view_of(), mut ebuf.view_of_mut())
+        if rc < 0 {
+            let emsg = std.text.from_utf8_lossy(ebuf.view_of()).trim()
+            push_toast(mut s, if emsg.is_empty() { "Could not start download" } else { "Download failed: ${emsg}" }, false)
+        }
+        visual = true
+    }
+    if std.mem.take(mut s.cloud.pending_evict_path) is .Some(ep) {
+        let pb = std.bytes.of_str(ep)
+        let ebuf = std.Vec.zeroed_u8(512u64)
+        let rc = CpCloud.evict_item(pb.view_of(), mut ebuf.view_of_mut())
+        if rc > 0 {
+            let prev = cloud_state_for(s, ep)
+            s.cloud.status_map.insert(ep.clone(), CloudItemState {
+                status: .CloudOnly,
+                progress: 0u8,
+                error_msg: "",
+                is_ubiquitous: true,
+                is_shared: prev.is_shared,
+                has_custom_icon: prev.has_custom_icon,
+                is_mock: false,
+            })
+            push_toast(mut s, "Removed local download", false)
+        } else {
+            let emsg = std.text.from_utf8_lossy(ebuf.view_of()).trim()
+            push_toast(mut s, if emsg.is_empty() { "Could not remove download" } else { "Remove failed: ${emsg}" }, false)
+        }
+        visual = true
+    }
+    if std.mem.take(mut s.cloud.pending_copy_link_path) is .Some(lp) {
+        let pb = std.bytes.of_str(lp)
+        let ubuf = std.Vec.zeroed_u8(2048u64)
+        let rc = CpCloud.copy_link(pb.view_of(), mut ubuf.view_of_mut())
+        if rc > 0 {
+            let url_s = std.text.from_utf8_lossy(ubuf.view_of()[..rc.to_u64()]).trim()
+            let _ = sh.clipboard_write(url_s)
+            push_toast(mut s, "Copied iCloud link", false)
+        } else {
+            push_toast(mut s, "iCloud link unavailable — share this item first", false)
+        }
+        visual = true
+    }
+    if std.mem.take(mut s.cloud.pending_share) is .Some((sp, sx, sy)) {
+        let pb = std.bytes.of_str(sp)
+        let _ = CpCloud.share_item(pb.view_of(), sx, sy)
+    }
+
+    if list_cols_flush_runtime(mut s, std.time.wall_ns()) {
+        visual = true
+    }
+
+    // Ensure progress rings exist for any active mock transfers in QA/stand-in mode
+    if s.active_pane_idx < s.panes.len() {
+        for ent in s.panes[s.active_pane_idx].entries {
+            let cs = cloud_state_for(s, ent.path)
+            if cs.status == .Downloading || cs.status == .Uploading {
+                ensure_progress_ring_texture(mut s, mut sh, cs.progress)
+            }
+        }
+    }
+
+    visual
+}
+
+// ---------- Unified Native Icon Rendering Pipeline (Local + iCloud + External + Network) ----------
+
+/// Resolves the instant UTType / folder spec string for Blood's native GPU icon atlas (`ui.IconKind.File`).
+/// Zero disk I/O, never downloads cloud files, always returns a valid native macOS icon spec.
+pub fn cloud_native_icon_spec(ent: cp.core.FsEntry) -> str {
+    if ent.is_dir && !ent.is_app && !ent.is_package {
+        return "folder"
+    }
+    if ent.is_app {
+        return "app"
+    }
+    let ext = cp.core.ascii_lower(ent.ext.trim())
+    if !ext.is_empty() && !ext.contains("/") && ext.len() <= 16u64 {
+        return ext
+    }
+    match ent.category {
+        .Folder => "folder"
+        .Application => "app"
+        .Image => "png"
+        .Video => "mp4"
+        .Audio => "mp3"
+        .Pdf => "pdf"
+        .Markdown => "md"
+        .Document => "txt"
+        .Spreadsheet => "csv"
+        .Presentation => "key"
+        .Code => "txt"
+        .Archive => "zip"
+        .Installer => "dmg"
+        .Other => "dat"
+    }
+}
+
+/// Draws a file/folder's icon or local thumbnail cleanly with ZERO blank frames and full color preservation on selection.
+pub fn cloud_draw_entry_art(s: AppState, ent: cp.core.FsEntry, w: f32, h: f32, compact: bool, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let cs = cloud_state_for(s, ent.path)
+    let thumb = "thumb:${ent.path}"
+    let cicon = "cicon:${ent.path}"
+    let thumb_opt = s.image_ids.lookup(thumb)
+    let thumb_eligible = if compact {
+        cloud_list_thumbnail_eligible(ent, cs)
+    } else {
+        cloud_thumbnail_eligible(ent, cs)
+    }
+    let has_valid_thumb = thumb_eligible
+        && thumb_opt is .Some(tid)
+        && tid != ui.ImageId.none()
+
+    if has_valid_thumb && thumb_opt is .Some(image) {
+        let style = v.style(ui.Style {
+            border: if compact { .None } else { .Some(th.hairline) },
+            border_w: if compact { 0.0 } else { 1.0 },
+            radius: if compact { 1.5 } else { 8.0 },
+            clip_children: true,
+        })
+        let (iw, ih) = s.image_dims.lookup(thumb) ?? (1u32, 1u32)
+        let scale = std.num.min(w / std.num.max(1u32, iw).to_f32(), h / std.num.max(1u32, ih).to_f32())
+        if compact {
+            v.row("thumb_slot", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), align: .Center, justify: .Center }) { mut v =>
+                v.image_styled("thumbnail", ui.Size { w: iw.to_f32() * scale, h: ih.to_f32() * scale }, image, style)
+            }
+        } else {
+            let frame = v.style(ui.Style { border: .Some(th.field_border), border_w: 1.0, radius: 8.0 })
+            v.row("thumb_card", ui.Box { style: frame, w: ui.Sizing.fixed(iw.to_f32() * scale + 2.0), h: ui.Sizing.fixed(ih.to_f32() * scale + 2.0), align: .Center, justify: .Center, pad: ui.Insets.all(1.0) }) { mut v =>
+                v.image_styled("thumbnail", ui.Size { w: iw.to_f32() * scale, h: ih.to_f32() * scale }, image, style)
+            }
+        }
+        return
+    }
+
+    // Preserve the optional tag tint on ordinary folders, but never override a
+    // custom Finder icon or the native artwork (and badge) on an alias/link.
+    let folder_tint: Option<ui.Color> = if cs.has_custom_icon || ent.is_symlink { .None } else { tags_folder_tint_color(s, ent) }
+    if folder_tint.is_none() && s.image_ids.lookup(cicon) is .Some(icon_img) && icon_img != ui.ImageId.none() {
+        let dim = std.num.min(w, h)
+        let style = v.style(ui.Style {})
+        if compact {
+            v.image_styled("native_icon", ui.Size { w: dim, h: dim }, icon_img, style)
+        } else {
+            v.row("custom_icon_slot", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), align: .Center, justify: .Center }) { mut v =>
+                v.image_styled("native_icon", ui.Size { w: dim, h: dim }, icon_img, style)
+            }
+        }
+        return
+    }
+
+    // Optional subtle folder tinting based on primary colored tag ("Tint folders based on tags").
+    if folder_tint is .Some(tint_col) {
+        let dim = std.num.min(w, h)
+        let sym_pt = if compact { dim * 0.88 } else { dim * 0.82 }
+        if compact {
+            v.system_symbol("tinted_folder", "folder.fill", dim, sym_pt, ui.FACE_MEDIUM, ui.IconTint.Color { color: tint_col })
+        } else {
+            v.row("tinted_folder_slot", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), align: .Center, justify: .Center }) { mut v =>
+                v.system_symbol("tinted_folder", "folder.fill", dim, sym_pt, ui.FACE_MEDIUM, ui.IconTint.Color { color: tint_col })
+            }
+        }
+        return
+    }
+
+    // Immediate native macOS folder / UTType document icon via Blood's GPU icon atlas.
+    // Preserves full native colors even on selected rows (`ui.IconTint.Native { alpha: 1.0 }`).
+    let spec = cloud_native_icon_spec(ent)
+    let dim = std.num.min(w, h)
+    if compact {
+        v.icon(
+            "file_icon",
+            spec,
+            ui.Size { w: dim, h: dim },
+            ui.IconSpec { kind: ui.IconKind.File, tint: ui.IconTint.Native { alpha: 1.0 } },
+        )
+    } else {
+        v.row("atlas_icon_slot", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), align: .Center, justify: .Center }) { mut v =>
+            v.icon(
+                "file_icon",
+                spec,
+                ui.Size { w: dim, h: dim },
+                ui.IconSpec { kind: ui.IconKind.File, tint: ui.IconTint.Native { alpha: 1.0 } },
+            )
+        }
+    }
+}
+
+// ---------- iCloud Status Indicators (Name column slot, optional column, sidebar progress, tooltips) ----------
+
+priv fn cloud_draw_progress_ring(s: AppState, percent: u8, size: f32, selected: bool, mut v: ui.View<AppMsg>) {
+    let bucket: u32 = std.num.min(100u32, ((percent.to_u32() + 5u32) / 10u32) * 10u32)
+    let mode = if s.theme.dark { "d" } else { "l" }
+    let key = "ring:${mode}:${bucket}"
+    if s.image_ids.lookup(key) is .Some(img) && img != ui.ImageId.none() {
+        let st = v.style(ui.Style {})
+        v.image_styled("ring", ui.Size { w: size, h: size }, img, st)
+    } else {
+        let ink = if selected { s.theme.on_accent } else { s.theme.accent }
+        v.system_symbol("ring_fb", "circle.dotted", size, size * 0.85, ui.FACE_MEDIUM, ui.IconTint.Color { color: ink })
+    }
+}
+
+/// Renders the consistent narrow iCloud status slot at the right of the Name column (before Date Modified),
+/// keeping cloud indicators cleanly separate from file tags.
+pub fn cloud_status_badge_width(s: AppState, pane: u64, ent: cp.core.FsEntry) -> f32 {
+    let cs = cloud_state_for(s, ent.path)
+    if cs.is_ubiquitous || cs.status != .None || (pane < s.panes.len() && is_cloud_location(s.panes[pane].path)) { 20.0 } else { 0.0 }
+}
+
+pub fn cloud_draw_status_badge(
+    s: AppState,
+    pane: u64,
+    ent: cp.core.FsEntry,
+    selected: bool,
+    mut v: ui.View<AppMsg>,
+) {
+    let slot_w = cloud_status_badge_width(s, pane, ent)
+    if slot_w == 0.0 { return }
+    let cs = cloud_state_for(s, ent.path)
+    let th = s.theme
+    let show_glyph = cs.status != .None && cs.status != .Downloaded
+    let tip = cloud_status_tooltip(cs)
+
+    v.row("cloud_slot", ui.Box { w: ui.Sizing.fixed(slot_w), h: ui.Sizing.fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+        if show_glyph {
+            match cs.status {
+                .CloudOnly => {
+                    let ink = if selected { ui.Color.with_alpha(th.on_accent, 0.92) } else { th.text_secondary }
+                    v.system_symbol("cloud_dl", "icloud.and.arrow.down", 15.0, 12.0, ui.FACE_REGULAR, ui.IconTint.Color { color: ink })
+                }
+                .Downloading | .Uploading => {
+                    cloud_draw_progress_ring(s, cs.progress, 13.0, selected, mut v)
+                }
+                .WaitingToUpload => {
+                    let ink = if selected { ui.Color.with_alpha(th.on_accent, 0.85) } else { th.text_muted }
+                    v.system_symbol("cloud_wait", "icloud.and.arrow.up", 15.0, 12.0, ui.FACE_REGULAR, ui.IconTint.Color { color: ink })
+                }
+                .KeepDownloaded => {
+                    let ink = if selected { ui.Color.with_alpha(th.on_accent, 0.88) } else { th.text_muted }
+                    v.system_symbol("cloud_keep", "arrow.down.circle.fill", 13.0, 11.0, ui.FACE_REGULAR, ui.IconTint.Color { color: ink })
+                }
+                .SyncError => {
+                    let ink = if selected { th.on_accent } else { th.danger }
+                    v.system_symbol("cloud_err", "exclamationmark.icloud", 15.0, 12.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: ink })
+                }
+                .InsufficientStorage => {
+                    let ink = if selected { th.on_accent } else { th.warning }
+                    v.system_symbol("cloud_full", "exclamationmark.icloud.fill", 15.0, 12.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: ink })
+                }
+                .Ineligible | .Unavailable => {
+                    let ink = if selected { ui.Color.with_alpha(th.on_accent, 0.80) } else { th.text_muted }
+                    v.system_symbol("cloud_off", "icloud.slash", 15.0, 12.0, ui.FACE_REGULAR, ui.IconTint.Color { color: ink })
+                }
+                _ => ()
+            }
+        }
+    }
+    if show_glyph {
+        let p = ent.path.clone()
+        let is_dl_clickable = cs.status == .CloudOnly
+        v.on_input { move ev =>
+            match ev.kind {
+                .Move => .Send(.Cloud(.ShowTooltip { text: tip.clone(), x: ev.rect.x, y: ev.rect.y + ev.rect.h + 4.0 })),
+                .Leave => .Send(.Cloud(.HideTooltip)),
+                .Down { button: .Left, .. } if is_dl_clickable => .Send(.Cloud(.DownloadItem(p.clone()))),
+                .Wheel { dy, .. } => .Send(.ScrollPane { pane, dy }),
+                _ => .Pass,
+            }
+        }
+    }
+}
+
+/// Renders the optional dedicated "iCloud Status" list column cell.
+pub fn cloud_draw_status_column_cell(s: AppState, ent: cp.core.FsEntry, selected: bool, pad: ui.Insets, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let cs = cloud_state_for(s, ent.path)
+    let ink = if selected { ui.Color.with_alpha(th.on_accent, 0.90) } else { th.text_secondary }
+    let label = if cs.status == .Downloading || cs.status == .Uploading {
+        "${cloud_status_label(cs.status)} ${cs.progress}%"
+    } else if cs.status == .None {
+        "--"
+    } else {
+        cloud_status_label(cs.status)
+    }
+    let st = v.style(ui.Style {
+        color: .Some(ink),
+        text_trim: .Cap,
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+    v.row("cloud_col", ui.Box { h: ui.Sizing.fixed(21.0), align: .Center, gap: 4.0, pad }) { mut v =>
+        v.text_box("value", label, ui.Sizing.fill(), ui.Sizing.hug(), st)
+    }
+}
+
+/// Aggregate transfer progress indicator shown beside "iCloud Drive" in the sidebar when transfers are active.
+pub fn cloud_draw_sidebar_progress(s: AppState, selected: bool, mut v: ui.View<AppMsg>) {
+    if s.cloud.agg_active_transfers == 0u32 {
+        return
+    }
+    let pct = std.num.min(100u32, s.cloud.agg_progress_pct).to_u8()
+    v.row("icloud_agg", ui.Box { w: ui.Sizing.hug(), h: ui.Sizing.fixed(18.0), align: .Center, gap: 4.0 }) { mut v =>
+        cloud_draw_progress_ring(s, pct, 13.0, selected, mut v)
+    }
+}
+
+/// Shared hover tooltip overlay for status badges and shortened list cells.
+pub fn draw_cloud_tooltip(s: AppState, mut v: ui.View<AppMsg>) {
+    if s.cloud.tooltip_text.is_empty() { return }
+    let th = s.theme
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    let tip_bg = if th.dark { ui.Color.from_rgb(0x2c2c34u32, 0.96) } else { ui.Color.from_rgb(0xfcfcfdu32, 0.97) }
+    let pill = v.style(ui.Style {
+        bg: .Some(tip_bg),
+        border: .Some(chrome_outer_contour(th)),
+        border_w: 1.0,
+        radius: 6.0,
+        shadow_blur: 10.0,
+        shadow_dy: 3.0,
+        shadow_alpha: if th.dark { 0.36 } else { 0.14 },
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+    let font = ui.Font.sized(11.0, ui.FACE_REGULAR)
+    let txt_st = v.style(ui.Style { color: .Some(th.text), font })
+    let max_w = std.num.max(40.0, s.win_w - 32.0)
+    let lines: Vec<str> = []
+    let width: f32 = 0.0
+    for line in s.cloud.tooltip_text.split("\n") {
+        let start = 0u64
+        while start < line.len() {
+            let end = line.len()
+            let measured = v.measure_text(line[start..end].clone(), font)
+            if measured > max_w {
+                end = line.floor_char_boundary(start + std.num.max(1u64, ((end - start).to_f32() * max_w / measured).to_u64()))
+                while end > start && v.measure_text(line[start..end].clone(), font) > max_w {
+                    end = line.floor_char_boundary(end - 1u64)
+                }
+                if end == start {
+                    end += 1u64
+                    while !line.is_char_boundary(end) { end += 1u64 }
+                }
+            }
+            let part = line[start..end].clone()
+            width = std.num.max(width, v.measure_text(part, font))
+            lines.push(move part)
+            start = end
+        }
+    }
+    let x = std.num.clamp(s.cloud.tooltip_x, 8.0, std.num.max(8.0, s.win_w - width - 24.0))
+    let y = std.num.clamp(s.cloud.tooltip_y, 8.0, std.num.max(8.0, s.win_h - 24.0 - lines.len().to_f32() * 14.0))
+    v.col("cloud_tooltip_layer", ui.Box { style: layer, h: ui.Sizing.fill(), pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.decorative()
+        v.col("tip_box", ui.Box { style: pill, w: ui.Sizing.hug(), h: ui.Sizing.hug() }) { mut v =>
+            for i in 0u64..lines.len() { v.text("tip_${i}", lines[i], txt_st) }
+        }
+    }
+}
+
+/// Counts how many extra rows `cloud_draw_context_menu_items` will emit for `path`.
+pub fn cloud_context_menu_row_count(s: AppState, path: str) -> (u64, u64) {
+    let cs = cloud_state_for(s, path)
+    let rows: u64 = 1u64 // Share… is always supported natively on macOS
+    if cloud_can_download(cs) { rows += 1u64 }
+    if cloud_can_evict(cs) { rows += 1u64 }
+    if cloud_can_copy_link(cs) { rows += 1u64 }
+    (rows, 1u64) // (rows, 1 separator gap)
+}
+
+/// Emits supported native iCloud & Share context menu actions for `path`.
+pub fn cloud_draw_context_menu_items(s: AppState, path: str, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let cs = cloud_state_for(s, path)
+    browser_menu_gap(mut v, th, "gap_cloud")
+    if cloud_can_download(cs) {
+        browser_menu_row(mut v, th, "Download Now", false, .Cloud(.DownloadItem(path.clone())))
+    }
+    if cloud_can_evict(cs) {
+        browser_menu_row(mut v, th, "Remove Download", false, .Cloud(.EvictItem(path.clone())))
+    }
+    browser_menu_row(mut v, th, "Share…", false, .Cloud(.ShareItem { path: path.clone(), x: s.ctx_menu_x, y: s.ctx_menu_y }))
+    if cloud_can_copy_link(cs) {
+        browser_menu_row(mut v, th, "Copy iCloud Link", false, .Cloud(.CopyCloudLink(path.clone())))
+    }
+}
+
+// ---------- Unit Tests for Bounded Caches, Icon Specs, Cloud Status & Stand-In Actions ----------
+
+test "cloud directory cache is bounded LRU and supports invalidation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_cache")?
+        defer { tmp.close_quiet() }
+        let s = open_app_state("", tmp.path(), 1_700_000_000_000_000_000i64, true)
+        for i in 0u64..32u64 {
+            let dir = "/fake/dir_${i}"
+            let ent = cp.core.FsEntry { name: "file_${i}.txt", path: "${dir}/file_${i}.txt" }
+            cloud_dir_cache_store(mut s, dir, false, [ent])
+        }
+        assert s.cloud.dir_cache.len() == CLOUD_DIR_CACHE_MAX
+        // Oldest entries (0..8) were evicted
+        assert cloud_dir_cache_lookup(mut s, "/fake/dir_0", false).is_none()
+        // Recent entry hits cache
+        let hit = cloud_dir_cache_lookup(mut s, "/fake/dir_31", false)
+        assert hit is .Some(ents) && ents.len() == 1u64
+        cloud_dir_cache_invalidate(mut s, "/fake/dir_31")
+        assert cloud_dir_cache_lookup(mut s, "/fake/dir_31", false).is_none()
+    }
+}
+
+test "cloud icon spec always returns valid non-empty native UTType or folder spec" {
+    let f = cp.core.FsEntry { name: "Tax", is_dir: true, category: .Folder }
+    assert cloud_native_icon_spec(f) == "folder"
+    let app = cp.core.FsEntry { name: "Safari.app", is_app: true, is_package: true, ext: "app", category: .Application }
+    assert cloud_native_icon_spec(app) == "app"
+    let pdf = cp.core.FsEntry { name: "Report.PDF", ext: "PDF", category: .Pdf }
+    assert cloud_native_icon_spec(pdf) == "pdf"
+    let heic = cp.core.FsEntry { name: "Photo.heic", ext: "heic", category: .Image }
+    assert cloud_native_icon_spec(heic) == "heic"
+    let noext = cp.core.FsEntry { name: "README", ext: "", category: .Other }
+    assert cloud_native_icon_spec(noext) == "dat"
+}
+
+test "cloud status actions and stand-in download/evict transitions work safely" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_cloud_mock")?
+        defer { tmp.close_quiet() }
+        let s = open_app_state("", tmp.path(), 1_700_000_000_000_000_000i64, true)
+        s.cloud.mock_mode = true
+        let cmds = ui.Cmds.new<AppMsg>()
+        let standin = cp.core.join_path(tmp.path(), "cp2test-cloud.pdf")
+        std.sys.write_text(standin, "standin")?
+
+        update(mut s, .Cloud(.SetMockStatus { path: standin.clone(), status: .CloudOnly, progress: 0u8, error_msg: "" }), mut cmds)
+        let st1 = cloud_state_for(s, standin)
+        assert st1.status == .CloudOnly && cloud_can_download(st1) && !cloud_can_evict(st1) && cloud_can_copy_link(st1)
+
+        // Selecting a cloud-only item marks inspector as cloud-only without reading contents
+        cloud_schedule_inspector(mut s, standin.clone())
+        assert s.cloud.inspector_cloud_only && !s.cloud.inspector_loading && s.cloud.pending_inspector_req.is_none()
+
+        // Stand-in Download Now transitions CloudOnly -> Downloaded
+        update(mut s, .Cloud(.DownloadItem(standin.clone())), mut cmds)
+        let st2 = cloud_state_for(s, standin)
+        assert st2.status == .Downloaded && !cloud_can_download(st2) && cloud_can_evict(st2)
+
+        // Stand-in Remove Download transitions Downloaded -> CloudOnly
+        update(mut s, .Cloud(.EvictItem(standin.clone())), mut cmds)
+        let st3 = cloud_state_for(s, standin)
+        assert st3.status == .CloudOnly && cloud_can_download(st3) && !cloud_can_evict(st3)
+
+        // Stand-in Copy iCloud Link writes clipboard
+        update(mut s, .Cloud(.CopyCloudLink(standin.clone())), mut cmds)
+        assert s.pending_clipboard_write is .Some(u) && u.contains("icloud.com")
+
+        // All 10 status labels & tooltips are non-empty
+        let all_states: Vec<CloudStatus> = [
+            .CloudOnly, .Downloaded, .Downloading, .Uploading, .WaitingToUpload,
+            .KeepDownloaded, .SyncError, .InsufficientStorage, .Ineligible, .Unavailable,
+        ]
+        for st in all_states {
+            assert !cloud_status_label(st).is_empty()
+            assert !cloud_status_tooltip(CloudItemState { status: st, progress: 42u8, error_msg: "disk full" }).is_empty()
+        }
+    }
+}

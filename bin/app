@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+BLOOD="${BLOOD:-blood}"
+BUILD_DIR="$ROOT/build"
+BIN_PATH="$BUILD_DIR/crimsonpath"
+APP_DIR="$BUILD_DIR/CrimsonPath.app"
+CONTENTS_DIR="$APP_DIR/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+PLIST_SRC="$ROOT/mac/Info.plist"
+
+mkdir -p "$BUILD_DIR"
+
+echo "Building CrimsonPath release binary..."
+"$BLOOD" build --release apps/crimsonpath -o "$BIN_PATH"
+
+echo "Assembling macOS app bundle at $APP_DIR..."
+rm -rf "$APP_DIR"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+cp "$BIN_PATH" "$MACOS_DIR/CrimsonPath"
+chmod +x "$MACOS_DIR/CrimsonPath"
+if command -v strip >/dev/null 2>&1; then
+    strip -x "$MACOS_DIR/CrimsonPath" 2>/dev/null || true
+fi
+
+if [ -f "$ROOT/assets/AppIcon.icns" ]; then
+    cp "$ROOT/assets/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
+fi
+
+cp "$ROOT/LICENSE" "$ROOT/THIRD-PARTY-NOTICES.md" "$RESOURCES_DIR/"
+cp -R "$ROOT/licenses" "$RESOURCES_DIR/licenses"
+
+if [ ! -f "$PLIST_SRC" ]; then
+    echo "error: missing $PLIST_SRC" >&2
+    exit 1
+fi
+cp "$PLIST_SRC" "$CONTENTS_DIR/Info.plist"
+if command -v plutil >/dev/null 2>&1; then
+    plutil -lint "$CONTENTS_DIR/Info.plist" >/dev/null
+fi
+
+if command -v codesign >/dev/null 2>&1; then
+    echo "Ad-hoc signing $APP_DIR..."
+    codesign --force --sign - --identifier com.scdozier.crimsonpath "$APP_DIR"
+    codesign --verify --deep --strict "$APP_DIR"
+fi
+
+BIN_SIZE="$(du -sh "$BIN_PATH" | awk '{print $1}')"
+APP_SIZE="$(du -sh "$APP_DIR" | awk '{print $1}')"
+echo "Done!"
+echo "  Binary: $BIN_PATH ($BIN_SIZE)"
+echo "  Bundle: $APP_DIR ($APP_SIZE)"

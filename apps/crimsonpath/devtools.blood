@@ -1,0 +1,1533 @@
+namespace crimsonpath
+
+// Developer features:
+// 1. Read-only Git status pill + popover (non-blocking background worker + bounded cache)
+// 2. Path bar command field with fixed 6-command list, dropdown rows, keyboard nav, and drop-to-jump
+// 2b. Open in Terminal (⌥⇧⌘T) & Open in Editor (⌥⇧⌘E) — menu bar, toolbar, folder & empty-space context menus
+// 3. Installed Terminal & Editor picker in Settings + background stale node_modules merge for Free Up Space
+
+pub const DEVTOOLS_EVT_NONE: i32 = 0
+pub const DEVTOOLS_EVT_OPEN_TERMINAL: i32 = 1
+pub const DEVTOOLS_EVT_OPEN_EDITOR: i32 = 2
+
+priv const GIT_CACHE_MAX_ENTRIES: u64 = 16u64
+priv const GIT_CACHE_TTL_NS: i64 = 5i64 * 1_000_000_000i64
+priv const PATH_BAR_MAX_ROWS: u64 = 8u64
+
+shareable extern service CpDevtoolsWake {
+    fn wake() -> i32 = "cp_devtools_wake"
+}
+
+extern service CpDevtools {
+    fn init() -> i32 = "cp_devtools_init"
+    fn poll_event(mut out_kind: i32, mut out_cg_wid: i32) -> i32 = "cp_devtools_poll_event"
+    fn ensure_menus() -> i32 = "cp_devtools_ensure_menus"
+    fn is_app_installed(app_name: [u8]) -> i32 = "cp_devtools_is_app_installed"
+    fn open_with_app(path: [u8], app_name: [u8]) -> i32 = "cp_devtools_open_with_app"
+}
+
+@derive(Eq, Show)
+pub struct DevLaunchRecord {
+    pub app: str = ""
+    pub path: str = ""
+    pub source: str = ""
+}
+
+@derive(Eq, Show)
+pub struct GitCacheEntry {
+    pub info: cp.core.GitRepoInfo = cp.core.GitRepoInfo {}
+    pub stamp: str = ""
+    pub updated_ns: i64 = 0i64
+}
+
+@derive(Eq, Show)
+pub enum PathBarItem {
+    Command { keyword: str, app_name: str, installed: bool, is_terminal: bool }
+    Folder { path: str, name: str, parent_hint: str }
+}
+
+pub enum DevtoolsBgReq {
+    GitStatus { gen: u64, pane_idx: u64, dir: str }
+    NodeModules { gen: u64, home: str, now_ns: i64, start_id: u64 }
+}
+
+pub enum DevtoolsBgRes {
+    GitStatus { gen: u64, pane_idx: u64, dir: str, stamp: str, info: Option<cp.core.GitRepoInfo> }
+    NodeModules { gen: u64, candidates: Vec<cp.core.CleanCandidate> }
+}
+
+pub struct DevtoolsState {
+    pub git_popover_open: bool = false
+    pub git_popover_pane: u64 = 0u64
+    pub git_cache: Map<str, GitCacheEntry> = Map.new()
+    pub git_pending_reqs: Vec<(u64, str)> = []
+    pub git_gen: u64 = 0u64
+
+    pub bg_worker_active: bool = false
+    pub wake_fd: Option<i32> = .None
+    pub nm_scan_pending: bool = false
+    pub nm_scan_inflight: bool = false
+    pub nm_scan_gen: u64 = 0u64
+
+
+    pub path_bar_items: Vec<PathBarItem> = []
+    pub path_bar_cursor: u64 = 0u64
+    pub path_bar_cursor_moved: bool = false
+
+    pub installed_terminals: Vec<str> = []
+    pub installed_editors: Vec<str> = []
+    pub apps_probed: bool = false
+    pub installed_override: Option<Vec<str>> = .None
+
+    pub pending_launch: Option<(str, str)> = .None
+    pub qa_launches: Vec<DevLaunchRecord> = []
+    pub qa_last_copied_branch: str = ""
+}
+
+pub enum DevtoolsMsg {
+    ToggleGitPopover { pane: u64 }
+    CloseGitPopover
+    CopyGitBranch { pane: u64 }
+    OpenGitInTerminal { pane: u64 }
+    OpenInTerminal(Option<str>)
+    OpenInEditor(Option<str>)
+    StepPathBarCursor(i8)
+    PickPathBarItem(u64)
+    RefreshInstalledApps
+}
+
+// ---------- Fixed command table & installed app detection ----------
+
+pub fn devtools_fixed_commands() -> Vec<(str, str, bool)> {
+    // (keyword, display app name, is_terminal)
+    [
+        ("code", "VS Code", false),
+        ("cursor", "Cursor", false),
+        ("xed", "Xcode", false),
+        ("zed", "Zed", false),
+        ("warp", "Warp", true),
+        ("terminal", "Terminal", true),
+    ]
+}
+
+pub fn devtools_known_terminals() -> Vec<str> {
+    ["Terminal", "iTerm", "Warp", "Ghostty"]
+}
+
+pub fn devtools_known_editors() -> Vec<str> {
+    [
+        "VS Code",
+        "Cursor",
+        "Zed",
+        "Xcode",
+        "Sublime Text",
+        "Nova",
+        "BBEdit",
+        "IntelliJ IDEA",
+        "PyCharm",
+        "WebStorm",
+        "GoLand",
+        "CLion",
+        "RustRover",
+        "Rider",
+        "PhpStorm",
+        "RubyMine",
+        "DataGrip",
+        "Fleet",
+    ]
+}
+
+priv fn app_bundle_candidates(app_name: str) -> Vec<str> {
+    if app_name == "VS Code" {
+        return ["Visual Studio Code.app", "Visual Studio Code - Insiders.app"]
+    }
+    if app_name == "iTerm" {
+        return ["iTerm.app", "iTerm2.app"]
+    }
+    if app_name == "IntelliJ IDEA" {
+        return ["IntelliJ IDEA.app", "IntelliJ IDEA Ultimate.app", "IntelliJ IDEA CE.app"]
+    }
+    if app_name == "PyCharm" {
+        return ["PyCharm.app", "PyCharm Professional.app", "PyCharm CE.app"]
+    }
+    ["${app_name}.app"]
+}
+
+pub fn devtools_check_app_installed_fs(home: str, app_name: str) -> bool needs { std.sys.Fs } {
+    let roots: Vec<str> = [
+        "/Applications",
+        cp.core.join_path(home, "Applications"),
+        cp.core.join_path(home, "Applications/JetBrains Toolbox"),
+        "/System/Applications/Utilities",
+        "/System/Applications",
+    ]
+    let bundles = app_bundle_candidates(app_name)
+    for root in roots {
+        if root.is_empty() { continue }
+        for bn in bundles {
+            let full = cp.core.join_path(root, bn)
+            if file_exists(full) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn devtools_ensure_apps_probed_fs(mut s: AppState) needs { std.sys.Fs } {
+    if s.devtools.apps_probed { return }
+    let terms: Vec<str> = []
+    let eds: Vec<str> = []
+    match s.devtools.installed_override {
+        .Some(list) => {
+            for t in devtools_known_terminals() {
+                if list.contains(t) { terms.push(t.clone()) }
+            }
+            for e in devtools_known_editors() {
+                if list.contains(e) { eds.push(e.clone()) }
+            }
+        }
+        .None => {
+            for t in devtools_known_terminals() {
+                if devtools_check_app_installed_fs(s.home_dir, t) {
+                    terms.push(t.clone())
+                }
+            }
+            for e in devtools_known_editors() {
+                if devtools_check_app_installed_fs(s.home_dir, e) {
+                    eds.push(e.clone())
+                }
+            }
+        }
+    }
+    s.devtools.installed_terminals = terms
+    s.devtools.installed_editors = eds
+    s.devtools.apps_probed = true
+}
+
+pub fn devtools_probe_apps_native(mut s: AppState) needs { std.sys.Fs, CpDevtools } {
+    if s.devtools.installed_override.is_some() {
+        devtools_ensure_apps_probed_fs(mut s)
+        return
+    }
+    if s.devtools.apps_probed { return }
+    let terms: Vec<str> = []
+    for t in devtools_known_terminals() {
+        let tb = std.bytes.of_str(t)
+        if CpDevtools.is_app_installed(tb.view_of()) != 0 || devtools_check_app_installed_fs(s.home_dir, t) {
+            terms.push(t.clone())
+        }
+    }
+    let eds: Vec<str> = []
+    for e in devtools_known_editors() {
+        let eb = std.bytes.of_str(e)
+        if CpDevtools.is_app_installed(eb.view_of()) != 0 || devtools_check_app_installed_fs(s.home_dir, e) {
+            eds.push(e.clone())
+        }
+    }
+    s.devtools.installed_terminals = terms
+    s.devtools.installed_editors = eds
+    s.devtools.apps_probed = true
+}
+
+pub fn devtools_is_app_installed(s: AppState, app_name: str) -> bool needs { std.sys.Fs } {
+    if app_name.starts_with("/") {
+        return file_exists(app_name)
+    }
+    if s.devtools.installed_override is .Some(list) {
+        return list.contains(app_name)
+    }
+    if s.devtools.apps_probed {
+        if s.devtools.installed_terminals.contains(app_name) || s.devtools.installed_editors.contains(app_name) {
+            return true
+        }
+    }
+    devtools_check_app_installed_fs(s.home_dir, app_name)
+}
+
+/// Resolves the active external editor app at runtime without filesystem I/O.
+/// When `settings.editor_app` is empty (or uninstalled once probed), picks the first
+/// installed editor in `devtools_known_editors()`, or `.None` to use CrimsonPath's built-in Editor.
+pub fn devtools_resolved_editor_app(s: AppState) -> Option<str> {
+    let cfg = s.settings.editor_app.trim()
+    if !cfg.is_empty() {
+        if cfg == "builtin" {
+            return .None
+        }
+        if cfg.starts_with("/") {
+            return .Some(cfg)
+        }
+        if !s.devtools.apps_probed || s.devtools.installed_editors.contains(cfg) {
+            return .Some(cfg)
+        }
+        if !s.devtools.installed_editors.is_empty() {
+            return .Some(s.devtools.installed_editors[0].clone())
+        }
+        return .None
+    }
+    if s.devtools.apps_probed && !s.devtools.installed_editors.is_empty() {
+        return .Some(s.devtools.installed_editors[0].clone())
+    }
+    .None
+}
+
+/// Strips directory paths and trailing `.app` suffix from a bundle path or app spec for display.
+pub fn devtools_app_display_name(app_spec: str) -> str {
+    let t = app_spec.trim()
+    if t.is_empty() || t == "/" { return "" }
+    if t == "builtin" { return "Editor" }
+    let base = cp.core.path_basename(t)
+    let clean = if base.is_empty() { t } else { base }
+    if clean.len() > 4u64 && cp.core.ascii_lower(clean).ends_with(".app") {
+        let stem: view str = clean[0u64..(clean.len() - 4u64)]
+        return stem.to_owned()
+    }
+    clean
+}
+
+/// Display name for menus and tooltips (never blank; falls back to built-in `"Editor"`).
+pub fn devtools_editor_label(s: AppState) -> str {
+    match devtools_resolved_editor_app(s) {
+        .Some(raw) => {
+            let disp = devtools_app_display_name(raw)
+            if disp.is_empty() { "Editor" } else { disp }
+        }
+        .None => "Editor",
+    }
+}
+
+/// Display name for Terminal menus and tooltips (strips `/Applications/...` and `.app`).
+pub fn devtools_terminal_label(s: AppState) -> str {
+    let disp = devtools_app_display_name(devtools_resolved_terminal_app(s))
+    if disp.is_empty() { "Terminal" } else { disp }
+}
+
+/// Resolves the active terminal app at runtime, falling back to the first installed terminal or `"Terminal"`.
+pub fn devtools_resolved_terminal_app(s: AppState) -> str {
+    let cfg = s.settings.terminal_app.trim()
+    if !cfg.is_empty() {
+        if cfg.starts_with("/") {
+            return cfg
+        }
+        if !s.devtools.apps_probed || s.devtools.installed_terminals.contains(cfg) {
+            return cfg
+        }
+    }
+    if s.devtools.apps_probed && !s.devtools.installed_terminals.is_empty() {
+        return s.devtools.installed_terminals[0].clone()
+    }
+    "Terminal"
+}
+
+/// Parses an exact fixed command from path bar text (`code`, `code .`, `cursor .`, `xed .`,
+/// `zed`, `warp`, `terminal`, with optional trailing ` .`). Never matches arbitrary text.
+pub fn parse_path_bar_command(raw: str) -> Option<(str, str, bool)> {
+    let trimmed = cp.core.ascii_lower(raw.trim())
+    if trimmed.is_empty() { return .None }
+    let key = trimmed.clone()
+    if key.ends_with(" .") {
+        let without_dot = key[..(key.len() - 1u64)].trim()
+        key = without_dot
+    }
+    for (kw, app_name, is_term) in devtools_fixed_commands() {
+        if key == kw {
+            return .Some((kw.clone(), app_name.clone(), is_term))
+        }
+    }
+    .None
+}
+
+priv fn expand_user_path(home: str, raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("~/") {
+        "${home}${t[1u64..]}"
+    } else if t == "~" {
+        home.clone()
+    } else {
+        t
+    }
+}
+
+/// Resolves an existing path (absolute, `~`-expanded, or relative to `pane_dir`).
+/// Existing paths ALWAYS win over a command of the same name.
+pub fn resolve_existing_path_bar_target(home: str, pane_dir: str, raw: str) -> Option<str> needs { std.sys.Fs } {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    if t.starts_with("/") || t.starts_with("~") {
+        let exp = expand_user_path(home, t)
+        if file_exists(exp) {
+            return .Some(exp)
+        }
+        return .None
+    }
+    if !pane_dir.is_empty() && !is_virtual_finder_path(pane_dir) {
+        let rel = cp.core.join_path(pane_dir, t)
+        if file_exists(rel) {
+            return .Some(rel)
+        }
+    }
+    .None
+}
+
+priv fn matching_subfolders_in(dir: str, prefix: str, show_hidden: bool, home: str) -> Vec<PathBarItem> needs { std.sys.Fs } {
+    let out: Vec<PathBarItem> = []
+    if dir.is_empty() || is_virtual_finder_path(dir) { return out }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return out
+    }
+    let low = cp.core.ascii_lower(prefix)
+    let explicit_dot = prefix.starts_with(".")
+    let parent_hint = cp.core.compact_path(dir, home)
+    let exact: Vec<PathBarItem> = []
+    let starts: Vec<PathBarItem> = []
+    for de in entries {
+        if de.kind != .Dir { continue }
+        if !show_hidden && !explicit_dot && (de.hidden || de.name.starts_with(".")) { continue }
+        let nlow = cp.core.ascii_lower(de.name)
+        if !low.is_empty() && !nlow.starts_with(low) { continue }
+        let full = cp.core.join_path(dir, de.name)
+        let item = PathBarItem.Folder {
+            path: full,
+            name: de.name.clone(),
+            parent_hint: parent_hint.clone(),
+        }
+        if !low.is_empty() && nlow == low {
+            exact.push(move item)
+        } else {
+            starts.push(move item)
+        }
+    }
+    for it in exact {
+        if out.len() < PATH_BAR_MAX_ROWS { out.push(it.clone()) }
+    }
+    for it in starts {
+        if out.len() < PATH_BAR_MAX_ROWS { out.push(it.clone()) }
+    }
+    out
+}
+
+pub fn devtools_rebuild_path_bar_items(mut s: AppState) needs { std.sys.Fs } {
+    devtools_ensure_apps_probed_fs(mut s)
+    if s.active_pane_idx >= s.panes.len() {
+        s.devtools.path_bar_items = []
+        s.devtools.path_bar_cursor = 0u64
+        return
+    }
+    let pane = s.panes[s.active_pane_idx]
+    let raw = pane.path_bar_input.trim()
+    let items: Vec<PathBarItem> = []
+
+    if raw.starts_with("/") || raw.starts_with("~") {
+        let exp = expand_user_path(s.home_dir, raw)
+        let comps = cp.fs.complete_path_prefix(exp, s.settings.show_hidden)
+        s.panes[s.active_pane_idx].path_completions = comps.clone()
+        let limit = std.num.min(comps.len(), PATH_BAR_MAX_ROWS)
+        for i in 0u64..limit {
+            let p = comps[i]
+            items.push(.Folder {
+                path: p.clone(),
+                name: cp.core.path_basename(p),
+                parent_hint: cp.core.compact_path(cp.core.path_parent(p), s.home_dir),
+            })
+        }
+    } else {
+        let low = cp.core.ascii_lower(raw)
+        let cmd_prefix = low.clone()
+        if cmd_prefix.ends_with(" .") {
+            cmd_prefix = cmd_prefix[..(cmd_prefix.len() - 1u64)].trim()
+        } else if cmd_prefix.ends_with(".") && cmd_prefix.len() > 1u64 {
+            cmd_prefix = cmd_prefix[..(cmd_prefix.len() - 1u64)].trim()
+        }
+
+        // Check subfolder matches in the current directory first when exact name matches (path wins over command!)
+        let folder_items = matching_subfolders_in(pane.path, raw, s.settings.show_hidden, s.home_dir)
+        let cmd_items: Vec<PathBarItem> = []
+
+        for (kw, app_name, is_term) in devtools_fixed_commands() {
+            let app_low = cp.core.ascii_lower(app_name)
+            let matches = raw.is_empty()
+                || kw.starts_with(cmd_prefix)
+                || app_low.starts_with(low)
+                || (low == "${kw} .")
+            if matches && devtools_is_app_installed(s, app_name) {
+                cmd_items.push(PathBarItem.Command {
+                    keyword: kw.clone(),
+                    app_name: app_name.clone(),
+                    installed: true,
+                    is_terminal: is_term,
+                })
+            }
+        }
+
+        // If an exact folder match exists in current dir, place it first so Return prefers the existing path.
+        let exact_folder_first = !raw.is_empty() && !folder_items.is_empty() && match folder_items[0] {
+            .Folder { name, .. } => cp.core.ascii_lower(name) == low
+            _ => false
+        }
+        if exact_folder_first {
+            for fi in folder_items {
+                if items.len() < PATH_BAR_MAX_ROWS { items.push(fi.clone()) }
+            }
+            for ci in cmd_items {
+                if items.len() < PATH_BAR_MAX_ROWS { items.push(ci.clone()) }
+            }
+        } else {
+            for ci in cmd_items {
+                if items.len() < PATH_BAR_MAX_ROWS { items.push(ci.clone()) }
+            }
+            for fi in folder_items {
+                if items.len() < PATH_BAR_MAX_ROWS { items.push(fi.clone()) }
+            }
+        }
+
+        // Keep legacy `path_completions` populated for any callers inspecting it
+        let comp_strs: Vec<str> = []
+        for it in items {
+            match it {
+                .Command { keyword, .. } => comp_strs.push("${keyword} .")
+                .Folder { path, .. } => comp_strs.push(path.clone())
+            }
+        }
+        s.panes[s.active_pane_idx].path_completions = comp_strs
+    }
+
+    s.devtools.path_bar_items = items
+    s.devtools.path_bar_cursor = 0u64
+    s.devtools.path_bar_cursor_moved = false
+    s.panes[s.active_pane_idx].path_comp_idx = 0u64
+}
+
+pub fn devtools_path_bar_input_id(s: AppState, idx: u64) -> ui.Id {
+    let browser_id = ui.Id.root()
+        .child("cp_root")
+        .child("shell_row")
+        .child("content_col")
+        .child("body_row")
+        .child("main_panel_${active_tab_uid(s)}")
+        .child("browser")
+    pane_container_id(browser_id, s.layout_kind, idx)
+        .child("top_bar")
+        .child("path_edit")
+        .child("field_wrap")
+        .child("path_input")
+}
+
+pub fn devtools_handle_open_path_bar(mut s: AppState, mut cmds: ui.Cmds<AppMsg>) needs { std.sys.Fs } {
+    if s.active_pane_idx >= s.panes.len() { return }
+    close_transient_menus(mut s)
+    s.panes[s.active_pane_idx].path_bar_editing = true
+    s.panes[s.active_pane_idx].path_bar_input = ""
+    devtools_rebuild_path_bar_items(mut s)
+    cmds.focus(devtools_path_bar_input_id(s, s.active_pane_idx))
+}
+
+pub fn devtools_handle_close_path_bar(mut s: AppState) {
+    if s.active_pane_idx < s.panes.len() {
+        s.panes[s.active_pane_idx].path_bar_editing = false
+        s.panes[s.active_pane_idx].path_completions = []
+    }
+    s.devtools.path_bar_items = []
+    s.devtools.path_bar_cursor = 0u64
+    s.devtools.path_bar_cursor_moved = false
+}
+
+pub fn devtools_handle_set_path_bar_input(mut s: AppState, raw: str) needs { std.sys.Fs } {
+    if s.active_pane_idx >= s.panes.len() { return }
+    s.panes[s.active_pane_idx].path_bar_input = raw.clone()
+    devtools_rebuild_path_bar_items(mut s)
+}
+
+pub fn devtools_handle_complete_path_bar(mut s: AppState) needs { std.sys.Fs } {
+    if s.active_pane_idx >= s.panes.len() { return }
+    if s.devtools.path_bar_items.is_empty() {
+        devtools_rebuild_path_bar_items(mut s)
+    }
+    if s.devtools.path_bar_items.is_empty() {
+        // Fallback: fill current folder path when no completions match
+        s.panes[s.active_pane_idx].path_bar_input = s.panes[s.active_pane_idx].path.clone()
+        devtools_rebuild_path_bar_items(mut s)
+        return
+    }
+    let ix = s.devtools.path_bar_cursor % s.devtools.path_bar_items.len()
+    let completed = match s.devtools.path_bar_items[ix] {
+        .Command { keyword, .. } => "${keyword} ."
+        .Folder { path, .. } => path.clone()
+    }
+    s.panes[s.active_pane_idx].path_bar_input = completed
+    devtools_rebuild_path_bar_items(mut s)
+}
+
+pub fn devtools_jump_to_dropped_path(mut s: AppState, pane_idx: u64, dropped_path: str) needs { std.sys.Fs } {
+    let target = dropped_path.trim()
+    if target.is_empty() || pane_idx >= s.panes.len() { return }
+    s.active_pane_idx = pane_idx
+    if dir_exists(target) && !is_package_path_fallback(target) {
+        navigate_pane_to(mut s, pane_idx, target)
+        devtools_handle_close_path_bar(mut s)
+        push_toast(mut s, "Jumped to ${cp.core.path_basename(target)}", false)
+        return
+    }
+    let parent = cp.core.path_parent(target)
+    if !parent.is_empty() && dir_exists(parent) {
+        navigate_pane_to(mut s, pane_idx, parent)
+        if pane_idx < s.panes.len() {
+            s.panes[pane_idx].selected_paths = [target.clone()]
+            browser_ensure_path_visible(mut s, pane_idx, target)
+        }
+        devtools_handle_close_path_bar(mut s)
+        push_toast(mut s, "Selected ${cp.core.path_basename(target)}", false)
+    } else {
+        push_toast(mut s, "Path not found: ${target}", false)
+    }
+}
+
+pub fn devtools_launch_folder_in_app(mut s: AppState, folder_path: str, app_name: str, source: str) needs { std.sys.Fs } {
+    devtools_ensure_apps_probed_fs(mut s)
+    let app = app_name.trim()
+    if app.is_empty() {
+        push_toast(mut s, "Choose an app in Settings first.", false)
+        return
+    }
+    if folder_path.is_empty() || is_virtual_finder_path(folder_path) || !dir_exists(folder_path) {
+        push_toast(mut s, "Open a folder first to open it in ${app}.", false)
+        return
+    }
+    if !devtools_is_app_installed(s, app) {
+        push_toast(mut s, "${app} is not installed on this Mac.", false)
+        return
+    }
+    let name = cp.core.path_basename(folder_path)
+    let folder_lbl = if name.is_empty() { folder_path.clone() } else { name }
+    if s.qa_audit_mode {
+        s.devtools.qa_launches.push(DevLaunchRecord {
+            app: app.clone(),
+            path: folder_path.clone(),
+            source: source.clone(),
+        })
+        push_toast(mut s, "Recorded ${app} launch for ${folder_lbl}", false)
+        return
+    }
+    s.devtools.pending_launch = .Some((folder_path.clone(), app.clone()))
+    push_toast(mut s, "Opening ${folder_lbl} in ${app}…", false)
+}
+
+pub fn devtools_execute_path_bar_item(mut s: AppState, item: PathBarItem) needs { std.sys.Fs } {
+    if s.active_pane_idx >= s.panes.len() { return }
+    let idx = s.active_pane_idx
+    match item {
+        .Command { app_name, .. } => {
+            let folder = s.panes[idx].path.clone()
+            devtools_handle_close_path_bar(mut s)
+            devtools_launch_folder_in_app(mut s, folder, app_name, "path_bar")
+        }
+        .Folder { path, .. } => {
+            devtools_jump_to_dropped_path(mut s, idx, path)
+        }
+    }
+}
+
+pub fn devtools_handle_submit_path_bar(mut s: AppState) needs { std.sys.Fs } {
+    if s.active_pane_idx >= s.panes.len() { return }
+    let idx = s.active_pane_idx
+    let raw = s.panes[idx].path_bar_input.trim()
+    let cur_dir = s.panes[idx].path.clone()
+
+    // 1. If the user explicitly moved selection with Up/Down, execute that chosen dropdown row.
+    if s.devtools.path_bar_cursor_moved && s.devtools.path_bar_cursor < s.devtools.path_bar_items.len() {
+        let chosen = s.devtools.path_bar_items[s.devtools.path_bar_cursor].clone()
+        devtools_execute_path_bar_item(mut s, chosen)
+        return
+    }
+
+    // 2. Existing path ALWAYS wins over a command with the same name.
+    if resolve_existing_path_bar_target(s.home_dir, cur_dir, raw) is .Some(existing) {
+        devtools_jump_to_dropped_path(mut s, idx, existing)
+        return
+    }
+
+    // 3. Exact fixed command (`code .`, `cursor .`, `xed .`, `zed`, `warp`, `terminal`). Never runs a shell.
+    if parse_path_bar_command(raw) is .Some((_, app_name, _)) {
+        devtools_handle_close_path_bar(mut s)
+        devtools_launch_folder_in_app(mut s, cur_dir, app_name, "path_bar")
+        return
+    }
+
+    // 4. Partial prefix with a single / highlighted dropdown completion: execute highlighted row.
+    if !raw.is_empty() && !s.devtools.path_bar_items.is_empty() {
+        let ix = std.num.min(s.devtools.path_bar_cursor, s.devtools.path_bar_items.len() - 1u64)
+        let chosen = s.devtools.path_bar_items[ix].clone()
+        devtools_execute_path_bar_item(mut s, chosen)
+        return
+    }
+
+    if raw.is_empty() {
+        devtools_handle_close_path_bar(mut s)
+        return
+    }
+    push_toast(mut s, "Folder not found: ${raw}", false)
+}
+
+// ---------- Target folder resolution for Open in Terminal / Open in Editor ----------
+
+pub fn devtools_target_folder(s: AppState, explicit: Option<str>) -> str needs { std.sys.Fs } {
+    if explicit is .Some(p) {
+        if !p.is_empty() && dir_exists(p) && !is_package_path_fallback(p) {
+            return p.clone()
+        }
+    }
+    if s.active_pane_idx >= s.panes.len() { return "" }
+    let pane = s.panes[s.active_pane_idx]
+    if pane.selected_paths.len() == 1u64 {
+        let sel = pane.selected_paths[0]
+        for ent in pane.entries {
+            if ent.path == sel {
+                if cp.core.FsEntry.is_expandable_dir(ent) {
+                    return sel.clone()
+                }
+                break
+            }
+        }
+        if dir_exists(sel) && !is_package_path_fallback(sel) {
+            return sel.clone()
+        }
+    }
+    pane.path.clone()
+}
+
+// ---------- Git caching & non-blocking refresh ----------
+
+priv fn git_cache_put(mut s: AppState, root: str, entry: GitCacheEntry) {
+    if s.devtools.git_cache.len() >= GIT_CACHE_MAX_ENTRIES && !s.devtools.git_cache.contains(root) {
+        let oldest_key = ""
+        let oldest_ns = std.i64.MAX
+        for k in s.devtools.git_cache.keys_view() {
+            if s.devtools.git_cache.lookup(k) is .Some(v) {
+                if v.updated_ns < oldest_ns {
+                    oldest_ns = v.updated_ns
+                    oldest_key = k.clone()
+                }
+            }
+        }
+        if !oldest_key.is_empty() {
+            let _ = s.devtools.git_cache.remove(oldest_key)
+        }
+    }
+    s.devtools.git_cache.insert(root.clone(), entry.clone())
+}
+
+/// Refreshes a pane's `git_info` without stalling the UI on large repositories.
+pub fn devtools_refresh_pane_git(mut s: AppState, idx: u64) needs { std.sys.Fs } {
+    if idx >= s.panes.len() { return }
+    let path = s.panes[idx].path.clone()
+    if is_virtual_finder_path(path) || is_cloud_location(path) {
+        s.panes[idx].git_info = .None
+        return
+    }
+    let fast_opt = cp.fs.detect_git_repo_fast(path)
+    let .Some(fast) = fast_opt else {
+        s.panes[idx].git_info = .None
+        return
+    }
+    let stamp = cp.fs.git_repo_stamp(path)
+    if s.devtools.git_cache.lookup(fast.root) is .Some(cached) {
+        let fresh = cached.stamp == stamp
+            && cached.info.branch == fast.branch
+            && (s.now_ns <= 0i64 || cached.updated_ns <= 0i64 || (s.now_ns - cached.updated_ns) < GIT_CACHE_TTL_NS)
+        if fresh {
+            s.panes[idx].git_info = .Some(cached.info.clone())
+            return
+        }
+        // Show previous cached counts immediately while background scan refreshes.
+        let provisional = cached.info.clone()
+        provisional.branch = fast.branch.clone()
+        provisional.status_pending = true
+        s.panes[idx].git_info = .Some(provisional)
+    } else {
+        s.panes[idx].git_info = .Some(fast.clone())
+    }
+
+    if s.devtools.bg_worker_active {
+        s.devtools.git_pending_reqs.push((idx, path))
+    } else {
+        // Headless / test mode without desktop runner: compute synchronously
+        if cp.fs.compute_git_repo_status(path) is .Some(full) {
+            git_cache_put(mut s, full.root.clone(), GitCacheEntry {
+                info: full.clone(),
+                stamp,
+                updated_ns: s.now_ns,
+            })
+            s.panes[idx].git_info = .Some(full)
+        }
+    }
+}
+
+pub fn devtools_schedule_node_modules_scan(mut s: AppState) {
+    if s.devtools.bg_worker_active {
+        s.devtools.nm_scan_pending = true
+    }
+}
+
+pub fn devtools_merge_stale_node_modules(mut s: AppState, stale: Vec<cp.core.CleanCandidate>) {
+    // Remove any previous stale node_modules candidates before merging fresh ones
+    let kept: Vec<cp.core.CleanCandidate> = []
+    let max_id = 0u64
+    for c in s.clean_candidates {
+        if !c.title.starts_with("node_modules — ") {
+            if c.id > max_id { max_id = c.id }
+            kept.push(c.clone())
+        }
+    }
+    let next_id = max_id + 1u64
+    for item in stale {
+        let c = item.clone()
+        c.id = next_id
+        c.selected = false // Always unticked by default
+        c.safety = .YourCall
+        next_id += 1u64
+        kept.push(move c)
+    }
+    kept.sort_by { a, b =>
+        if b.total_bytes > a.total_bytes { .Greater }
+        else if b.total_bytes < a.total_bytes { .Less }
+        else if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    }
+    let reclaim = 0u64
+    for c in kept { reclaim += c.total_bytes }
+    s.clean_candidates = kept
+    s.disk_breakdown.reclaimable_bytes = reclaim
+    s.devtools.nm_scan_inflight = false
+}
+
+pub fn devtools_close_transient(mut s: AppState) {
+    s.devtools.git_popover_open = false
+}
+
+pub fn devtools_trim_caches(mut s: AppState) {
+    s.devtools.git_cache.clear()
+}
+
+// ---------- Message handler ----------
+
+pub fn handle_devtools_msg(mut s: AppState, move dm: DevtoolsMsg, mut _cmds: ui.Cmds<AppMsg>) needs { std.sys.Fs } {
+    match move dm {
+        .ToggleGitPopover { pane } => {
+            if s.devtools.git_popover_open && s.devtools.git_popover_pane == pane {
+                s.devtools.git_popover_open = false
+            } else {
+                close_transient_menus(mut s)
+                s.devtools.git_popover_open = true
+                s.devtools.git_popover_pane = pane
+                if pane < s.panes.len() {
+                    let need_refresh = match s.panes[pane].git_info {
+                        .Some(g) => g.status_pending || s.devtools.bg_worker_active
+                        .None => true
+                    }
+                    if need_refresh {
+                        devtools_refresh_pane_git(mut s, pane)
+                    }
+                }
+            }
+        }
+        .CloseGitPopover => {
+            s.devtools.git_popover_open = false
+        }
+        .CopyGitBranch { pane } => {
+            s.devtools.git_popover_open = false
+            if pane < s.panes.len() && s.panes[pane].git_info is .Some(git) {
+                let branch = git.branch.clone()
+                s.devtools.qa_last_copied_branch = branch.clone()
+                if !s.qa_audit_mode {
+                    s.pending_clipboard_write = .Some(branch.clone())
+                }
+                push_toast(mut s, "Copied branch '${branch}'", false)
+            }
+        }
+        .OpenGitInTerminal { pane } => {
+            s.devtools.git_popover_open = false
+            if pane < s.panes.len() {
+                let dir = s.panes[pane].path.clone()
+                let target = if !dir.is_empty() && dir_exists(dir) {
+                    dir
+                } else if s.panes[pane].git_info is .Some(git) {
+                    git.root.clone()
+                } else {
+                    ""
+                }
+                devtools_launch_folder_in_app(mut s, target, s.settings.terminal_app, "git_popover")
+            }
+        }
+        .OpenInTerminal(explicit) => {
+            close_transient_menus(mut s)
+            devtools_ensure_apps_probed_fs(mut s)
+            let target = devtools_target_folder(s, explicit)
+            devtools_launch_folder_in_app(mut s, target, devtools_resolved_terminal_app(s), "open_in_terminal")
+        }
+        .OpenInEditor(explicit) => {
+            close_transient_menus(mut s)
+            devtools_ensure_apps_probed_fs(mut s)
+            if devtools_resolved_editor_app(s) is .Some(ed_app) {
+                let target = devtools_target_folder(s, explicit)
+                devtools_launch_folder_in_app(mut s, target, ed_app, "open_in_editor")
+            } else {
+                let md_target: Option<str> = .None
+                if explicit is .Some(p) && !p.is_empty() && !dir_exists(p) {
+                    md_target = .Some(p)
+                } else if active_pane_view(s) is .Some(pane) && pane.selected_paths.len() == 1u64 {
+                    let sel = pane.selected_paths[0]
+                    if !dir_exists(sel) && cp.core.classify_file(cp.core.path_basename(sel), false).0 == .Markdown {
+                        md_target = .Some(sel.clone())
+                    }
+                }
+                if md_target is .Some(mp) {
+                    open_markdown_file(mut s, mp)
+                } else {
+                    s.active_tab = .MarkdownDoc
+                }
+            }
+        }
+        .StepPathBarCursor(delta) => {
+            let n = s.devtools.path_bar_items.len()
+            if n == 0u64 { return }
+            let cur = s.devtools.path_bar_cursor % n
+            s.devtools.path_bar_cursor = if delta < 0i8 {
+                if cur == 0u64 { n - 1u64 } else { cur - 1u64 }
+            } else {
+                (cur + 1u64) % n
+            }
+            s.devtools.path_bar_cursor_moved = true
+            if s.active_pane_idx < s.panes.len() {
+                s.panes[s.active_pane_idx].path_comp_idx = s.devtools.path_bar_cursor
+            }
+        }
+        .PickPathBarItem(ix) => {
+            if ix < s.devtools.path_bar_items.len() {
+                let item = s.devtools.path_bar_items[ix].clone()
+                devtools_execute_path_bar_item(mut s, item)
+            }
+        }
+        .RefreshInstalledApps => {
+            s.devtools.apps_probed = false
+            devtools_ensure_apps_probed_fs(mut s)
+        }
+    }
+}
+
+// ---------- Background workers & desktop runtime hooks ----------
+
+pub fn devtools_bg_worker(
+    req_ch: std.sync.Channel<DevtoolsBgReq>,
+    res_sink: std.sync.Sink<DevtoolsBgRes>,
+) needs { std.sys.Fs, CpDevtoolsWake } {
+    loop {
+        let req = req_ch.recv() catch { std.sync.ChannelClosed => break }
+        match move req {
+            .GitStatus { gen, pane_idx, dir } => {
+                let stamp = cp.fs.git_repo_stamp(dir)
+                let info = cp.fs.compute_git_repo_status(dir)
+                let _ = res_sink.send(.GitStatus { gen, pane_idx, dir, stamp, info })
+                let _ = CpDevtoolsWake.wake()
+            }
+            .NodeModules { gen, home, now_ns, start_id } => {
+                let cands = cp.fs.scan_stale_node_modules(home, now_ns, start_id)
+                let _ = res_sink.send(.NodeModules { gen, candidates: cands })
+                let _ = CpDevtoolsWake.wake()
+            }
+        }
+    }
+}
+
+pub fn devtools_drain_runtime(
+    mut state: AppState,
+    mut r: ui.app.Runner<WinId, AppMsg>,
+    git_req: std.sync.Sink<DevtoolsBgReq>,
+    nm_req: std.sync.Sink<DevtoolsBgReq>,
+    res_ch: std.sync.Channel<DevtoolsBgRes>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, CpDevtools } {
+    let changed = false
+
+    // 1. Drain native menu bar events (⌥⇧⌘T / ⌥⇧⌘E) & wake pipe
+    let ev_kind: i32 = 0
+    let ev_wid: i32 = 0
+    while CpDevtools.poll_event(mut ev_kind, mut ev_wid) != 0 {
+        let target_wid = find_window_by_cg_wid(state, ev_wid) ?? state.win_mgr.focused_win
+        if find_window_idx(state, target_wid).is_some() {
+            activate_window_into_state(mut state, target_wid)
+        }
+        let cmds = ui.Cmds.new<AppMsg>()
+        if ev_kind == DEVTOOLS_EVT_OPEN_TERMINAL {
+            update(mut state, .Devtools(.OpenInTerminal(.None)), mut cmds)
+            r.invalidate(target_wid)
+            changed = true
+        } else if ev_kind == DEVTOOLS_EVT_OPEN_EDITOR {
+            update(mut state, .Devtools(.OpenInEditor(.None)), mut cmds)
+            r.invalidate(target_wid)
+            changed = true
+        }
+    }
+
+    // 2. Probe installed apps once natively so menus, tooltips, Settings, and path bar reflect real installed apps
+    if !state.devtools.apps_probed && (
+        state.settings_open
+        || state.ctx_menu_open
+        || state.import_state.folder_menu_open
+        || state.settings.editor_app.is_empty()
+        || (state.active_pane_idx < state.panes.len() && state.panes[state.active_pane_idx].path_bar_editing)
+    ) {
+        devtools_probe_apps_native(mut state)
+    }
+
+    // 3. Flush pending native app launch (never in QA mode)
+    if std.mem.take(mut state.devtools.pending_launch) is .Some((folder, app)) {
+        if !state.qa_audit_mode {
+            let pb = std.bytes.of_str(folder)
+            let ab = std.bytes.of_str(app)
+            let rc = CpDevtools.open_with_app(pb.view_of(), ab.view_of())
+            if rc == -3 {
+                push_toast(mut state, "${app} is not installed on this Mac.", false)
+                changed = true
+            }
+        }
+    }
+
+    // 4. Submit queued async git status requests
+    let pending_git = std.mem.take(mut state.devtools.git_pending_reqs)
+    for (pane_idx, dir) in pending_git {
+        state.devtools.git_gen += 1u64
+        let gen = state.devtools.git_gen
+        let _ = git_req.try_send(.GitStatus { gen, pane_idx, dir: dir.clone() })
+    }
+
+    // 5. Submit queued async stale node_modules scan
+    if state.devtools.nm_scan_pending && !state.devtools.nm_scan_inflight {
+        state.devtools.nm_scan_pending = false
+        state.devtools.nm_scan_inflight = true
+        state.devtools.nm_scan_gen += 1u64
+        let gen = state.devtools.nm_scan_gen
+        let start_id = state.clean_candidates.len() + 100u64
+        let _ = nm_req.try_send(.NodeModules {
+            gen,
+            home: state.home_dir.clone(),
+            now_ns: state.now_ns,
+            start_id,
+        })
+    }
+
+    // 6. Drain completed background worker results
+    loop {
+        match res_ch.try_recv() {
+            .Ok(res) => {
+                match move res {
+                    .GitStatus { pane_idx, dir, stamp, info, .. } => {
+                        if info is .Some(gi) {
+                            git_cache_put(mut state, gi.root.clone(), GitCacheEntry {
+                                info: gi.clone(),
+                                stamp,
+                                updated_ns: state.now_ns,
+                            })
+                            for pi in 0u64..state.panes.len() {
+                                if state.panes[pi].path == dir || (pi == pane_idx && state.panes[pi].git_info is .Some(cur) && cur.root == gi.root) {
+                                    state.panes[pi].git_info = .Some(gi.clone())
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                    .NodeModules { gen, candidates } => {
+                        if gen == state.devtools.nm_scan_gen {
+                            devtools_merge_stale_node_modules(mut state, candidates)
+                            changed = true
+                        }
+                    }
+                }
+            }
+            .Err(_) => break
+        }
+    }
+
+    changed
+}
+
+// ---------- Keyboard bindings ----------
+
+pub fn devtools_bind_keys(_s: AppState, mut v: ui.View<AppMsg>) {
+    let opt_shift_cmd = ui.Mods { cmd: true, shift: true, opt: true }
+    v.key(.Char { ch: 't' }, opt_shift_cmd, .Devtools(.OpenInTerminal(.None)))
+    v.key(.Char { ch: 'T' }, opt_shift_cmd, .Devtools(.OpenInTerminal(.None)))
+    v.key(.Char { ch: 'e' }, opt_shift_cmd, .Devtools(.OpenInEditor(.None)))
+    v.key(.Char { ch: 'E' }, opt_shift_cmd, .Devtools(.OpenInEditor(.None)))
+}
+
+pub fn devtools_bind_path_bar_keys(mut v: ui.View<AppMsg>) {
+    let none = ui.Mods {}
+    v.key(.Tab, none, .CompletePathBar)
+    v.key(.Up, none, .Devtools(.StepPathBarCursor(-1i8)))
+    v.key(.Down, none, .Devtools(.StepPathBarCursor(1i8)))
+    v.key(.Enter, none, .SubmitPathBar)
+    v.key(.Escape, none, .ClosePathBarEdit)
+}
+
+// ---------- UI: Git pill & popover ----------
+
+pub fn devtools_draw_git_pill(s: AppState, pane: PaneState, idx: u64, mut v: ui.View<AppMsg>) {
+    let .Some(git) = pane.git_info else { return }
+    let th = s.theme
+    let open = s.devtools.git_popover_open && s.devtools.git_popover_pane == idx
+    let bg = if open { th.accent } else { th.accent_soft }
+    let hov = if open { th.accent } else { th.card_hover }
+    let ink = if open { th.on_accent } else { th.accent_bright }
+    let change_word = if git.dirty_count == 1u64 { "change" } else { "changes" }
+    let label_txt = if git.status_pending && git.dirty_count == 0u64 {
+        "${cp.core.clip_str(git.branch, 16u64)} · …"
+    } else {
+        "${cp.core.clip_str(git.branch, 16u64)} · ${git.dirty_count} ${change_word}"
+    }
+    let a11y_label = "Git branch ${git.branch}, ${git.dirty_count} uncommitted ${change_word}"
+    let pill_st = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(hov), pressed_bg: .Some(th.accent.with_alpha(0.30)),
+        border: .Some(th.accent.with_alpha(0.26)), border_w: 0.75, corners: .Capsule,
+    })
+    let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
+
+    v.stack("git", ui.Box { style: pill_st, w: ui.Sizing.hug(), h: ui.Sizing.fixed(20.0) }) { mut v =>
+        v.row("git_visual", ui.Box { w: ui.Sizing.hug(), h: ui.Sizing.fill(), align: .Center, gap: 4.0, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+            v.decorative()
+            icon_view_weighted(mut v, "branch_icon", .GitBranch, 13.0, 11.0, ui.FACE_MEDIUM, ink)
+            chrome_text_cap(mut v, "branch", label_txt, ui.Sizing.hug(), ink, 11.0, ui.FACE_MEDIUM)
+        }
+        v.button_box("git_btn", a11y_label, ui.Sizing.fill(), ui.Sizing.fill(), hit_st, .Devtools(.ToggleGitPopover { pane: idx }))
+    }
+}
+
+priv fn git_count_chip(mut v: ui.View<AppMsg>, key: str, count: u64, label: str, ink: ui.Color, bg: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(bg), corners: .Squircle, radius: 7.0 })
+    v.row(key, ui.Box { style: st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(28.0), align: .Center, justify: .Center, gap: 5.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        chrome_text_cap(mut v, "num", "${count}", ui.Sizing.hug(), ink, 12.5, ui.FACE_SEMIBOLD)
+        chrome_text_cap(mut v, "lbl", label, ui.Sizing.hug(), ink, 11.5, ui.FACE_REGULAR)
+    }
+}
+
+priv fn devtools_draw_git_popover(s: AppState, mut v: ui.View<AppMsg>) {
+    if !s.devtools.git_popover_open { return }
+    let pane_idx = s.devtools.git_popover_pane
+    if pane_idx >= s.panes.len() { return }
+    let .Some(git) = s.panes[pane_idx].git_info else { return }
+    let th = s.theme
+
+    let proj_name = cp.core.path_basename(git.root)
+    let project = if proj_name.is_empty() { git.root.clone() } else { proj_name }
+    let change_word = if git.dirty_count == 1u64 { "change" } else { "changes" }
+    let summary_txt = if git.status_pending && git.dirty_count == 0u64 {
+        "Checking uncommitted changes…"
+    } else {
+        "${git.dirty_count} uncommitted ${change_word}"
+    }
+
+    let scrim_a = if th.dark { 0.14 } else { 0.05 }
+    let veil = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x080810u32, scrim_a)) })
+    let panel_bg = if th.dark { ui.Color.from_rgb(0x222228u32, 0.97) } else { ui.Color.from_rgb(0xfcfcfdu32, 0.98) }
+    let panel = v.style(ui.Style {
+        bg: .Some(panel_bg),
+        border: .Some(chrome_outer_contour(th)),
+        border_w: 1.0,
+        corners: .Squircle,
+        radius: 14.0,
+        shadow_blur: 26.0,
+        shadow_dy: 8.0,
+        shadow_alpha: if th.dark { 0.44 } else { 0.18 },
+    })
+    let note_bg = v.style(ui.Style {
+        bg: .Some(th.card_alt_bg),
+        border: .Some(chrome_soft_divider(th)),
+        border_w: 0.75,
+        radius: 8.0,
+    })
+    let pop_w = std.num.min(340.0, std.num.max(240.0, s.win_w - 32.0))
+    let bottom_pad = STATUS_BAR_H + PATH_BAR_H + 10.0
+
+    v.stack("git_popover_layer", ui.Box { style: veil, h: ui.Sizing.fill() }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Devtools(.CloseGitPopover))
+        v.rect("backdrop", ui.Box { h: ui.Sizing.fill() })
+        v.on_click(.Devtools(.CloseGitPopover))
+        v.col("placement", ui.Box {
+            h: ui.Sizing.fill(),
+            align: .End,
+            justify: .End,
+            pad: ui.Insets { left: 16.0, right: 16.0, top: 16.0, bottom: bottom_pad, specified: true },
+        }) { mut v =>
+            v.col("git_popover", ui.Box { style: panel, w: ui.Sizing.fixed(pop_w), gap: 10.0, pad: ui.Insets.all(14.0) }) { mut v =>
+                v.row("header", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.col("title_col", ui.Box { w: ui.Sizing.fill(), gap: 3.0 }) { mut v =>
+                        chrome_text_cap(mut v, "project_name", project, ui.Sizing.fill(), th.text, 14.5, ui.FACE_SEMIBOLD)
+                        v.row("branch_row", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 5.0 }) { mut v =>
+                            icon_view_weighted(mut v, "branch_ico", .GitBranch, 13.0, 11.5, ui.FACE_MEDIUM, th.accent_bright)
+                            chrome_text_cap(mut v, "branch_name", git.branch.clone(), ui.Sizing.hug(), th.accent_bright, 12.0, ui.FACE_MEDIUM)
+                        }
+                    }
+                    let close_st = v.style(ui.Style { hover_bg: .Some(th.card_hover), corners: .Circle, color: .Some(th.text_muted), pad: ui.Insets.xy(6.0, 2.0), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+                    v.button_styled("close_git_popover", "×", close_st, .Devtools(.CloseGitPopover))
+                }
+                chrome_rule(mut v, th)
+                chrome_text(mut v, "summary", summary_txt, ui.Sizing.fill(), th.text, 13.0, ui.FACE_MEDIUM)
+                v.grid("counts_grid", ui.Box { gap: 6.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+                    git_count_chip(mut v, "changed", git.changed_count, "changed", th.warning, th.warning_soft)
+                    git_count_chip(mut v, "new", git.new_count, "new", th.green, th.green_soft)
+                    git_count_chip(mut v, "deleted", git.deleted_count, "deleted", th.danger, th.danger.with_alpha(if th.dark { 0.16 } else { 0.10 }))
+                }
+                v.col("readonly_note", ui.Box { style: note_bg, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                    chrome_text(
+                        mut v,
+                        "note_text",
+                        "Read from this project on this Mac. CrimsonPath never fetches, pulls, or changes anything.",
+                        ui.Sizing.fill(),
+                        th.text_secondary,
+                        11.5,
+                        ui.FACE_REGULAR,
+                    )
+                }
+                v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    let primary_st = v.style(ui.Style {
+                        bg: .Some(th.primary_fill),
+                        hover_bg: .Some(th.accent_bright),
+                        color: .Some(th.on_accent),
+                        corners: .Squircle,
+                        radius: 8.0,
+                        pad: ui.Insets.xy(10.0, 6.0),
+                        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+                        text_align: .Some(.Center),
+                    })
+                    let sec_st = v.style(ui.Style {
+                        bg: .Some(th.card_alt_bg),
+                        hover_bg: .Some(th.card_hover),
+                        border: .Some(chrome_soft_divider(th)),
+                        border_w: 0.75,
+                        color: .Some(th.text),
+                        corners: .Squircle,
+                        radius: 8.0,
+                        pad: ui.Insets.xy(10.0, 6.0),
+                        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+                        text_align: .Some(.Center),
+                    })
+                    v.button_box("open_terminal", "Open in ${devtools_terminal_label(s)}", ui.Sizing.fill(), ui.Sizing.fixed(30.0), primary_st, .Devtools(.OpenGitInTerminal { pane: pane_idx }))
+                    v.button_box("copy_branch", "Copy Branch Name", ui.Sizing.fill(), ui.Sizing.fixed(30.0), sec_st, .Devtools(.CopyGitBranch { pane: pane_idx }))
+                }
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Key { key: .Escape, .. } => .Send(.Devtools(.CloseGitPopover)),
+                    .Down { button: .Left, .. } => .Take,
+                    _ => .Pass,
+                }
+            }
+        }
+    }
+}
+
+// ---------- UI: Path bar command field + dropdown + footer ----------
+
+pub fn devtools_draw_path_bar_edit(s: AppState, pane: PaneState, focused: bool, _width: f32, mut v: ui.View<AppMsg>) {
+    let editing = focused && pane.path_bar_editing
+    if !editing { return }
+    let th = s.theme
+    let proj_raw = cp.core.path_basename(pane.path)
+    let proj_name = if proj_raw.is_empty() { pane.path.clone() } else { proj_raw }
+    let raw = pane.path_bar_input.trim()
+    let show_tab_hint = raw.is_empty() || (!s.devtools.path_bar_items.is_empty() && match s.devtools.path_bar_items[0] {
+        .Command { keyword, .. } => cp.core.ascii_lower(raw) != "${keyword} ."
+        .Folder { path, .. } => raw != path
+    })
+
+    let bg = v.style(ui.Style { bg: .Some(th.canvas_bg), clip_children: true })
+    let field_box_st = v.style(ui.Style {
+        bg: .Some(th.field_bg),
+        border: .Some(th.accent.with_alpha(0.55)),
+        border_w: 1.25,
+        corners: .Squircle,
+        radius: 8.0,
+    })
+    let inner_field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        color: .Some(th.text),
+        caret_ink: .Some(th.accent),
+        pad: ui.Insets.xy(6.0, 3.0),
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+    })
+    let hint_pill_st = v.style(ui.Style {
+        bg: .Some(th.card_alt_bg),
+        border: .Some(chrome_soft_divider(th)),
+        border_w: 0.75,
+        corners: .Squircle,
+        radius: 5.0,
+    })
+    let dropdown_bg = if th.dark { ui.Color.from_rgb(0x1f1f26u32, 0.98) } else { ui.Color.from_rgb(0xfafafcu32, 0.99) }
+    let dropdown_st = v.style(ui.Style {
+        bg: .Some(dropdown_bg),
+        border: .Some(chrome_outer_contour(th)),
+        border_w: 1.0,
+        corners: .Squircle,
+        radius: 10.0,
+        shadow_blur: 14.0,
+        shadow_dy: 4.0,
+        shadow_alpha: if th.dark { 0.36 } else { 0.12 },
+    })
+
+    v.col("top_bar", ui.Box { style: bg, pad: ui.Insets { left: 12.0, right: 12.0, top: 8.0, bottom: 8.0, specified: true }, gap: 6.0 }) { mut v =>
+        v.row("path_edit", ui.Box { h: ui.Sizing.fixed(32.0), align: .Center, gap: 6.0 }) { mut v =>
+            chrome_text_cap(mut v, "shortcut_hint", "⌘L", ui.Sizing.hug(), th.text_muted, 11.0, ui.FACE_MEDIUM)
+            v.row("field_wrap", ui.Box { style: field_box_st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(30.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                let placeholder = "Go to folder or type a command…"
+                v.field("path_input", placeholder, pane.path_bar_input, ui.FieldSpec { style: inner_field_st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(26.0) }, { move value => AppMsg.SetPathBarInput(value) })
+                v.on_key(.Tab, ui.Mods {}, .CompletePathBar)
+                v.on_key(.Up, ui.Mods {}, .Devtools(.StepPathBarCursor(-1i8)))
+                v.on_key(.Down, ui.Mods {}, .Devtools(.StepPathBarCursor(1i8)))
+                v.on_key(.Enter, ui.Mods {}, .SubmitPathBar)
+                v.on_key(.Escape, ui.Mods {}, .ClosePathBarEdit)
+                if show_tab_hint {
+                    v.row("tab_hint", ui.Box { style: hint_pill_st, w: ui.Sizing.hug(), h: ui.Sizing.fixed(20.0), align: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                        v.decorative()
+                        chrome_text_cap(mut v, "lbl", "Tab to complete", ui.Sizing.hug(), th.text_muted, 10.5, ui.FACE_MEDIUM)
+                    }
+                }
+            }
+            chrome_chip(mut v, th, "go", "Go", true, .SubmitPathBar)
+            let cancel_st = v.style(ui.Style { hover_bg: .Some(th.card_hover), corners: .Circle, color: .Some(th.text_secondary), pad: ui.Insets.xy(6.0, 2.0), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+            v.button_styled("cancel", "×", cancel_st, .ClosePathBarEdit)
+        }
+
+        // Command & folder completion dropdown directly under the field
+        v.col("path_dropdown", ui.Box { style: dropdown_st, w: ui.Sizing.fill(), gap: 2.0, pad: ui.Insets.all(6.0) }) { mut v =>
+            if s.devtools.path_bar_items.is_empty() {
+                v.row("empty_row", ui.Box { h: ui.Sizing.fixed(26.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    chrome_text_cap(mut v, "no_match", "No matching folder or command", ui.Sizing.fill(), th.text_muted, 12.0, ui.FACE_REGULAR)
+                }
+            } else {
+                let active_ix = s.devtools.path_bar_cursor % s.devtools.path_bar_items.len()
+                for i in 0u64..s.devtools.path_bar_items.len() {
+                    let selected = i == active_ix
+                    let row_bg = if selected { th.accent_soft } else { ui.Color.clear() }
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(row_bg),
+                        hover_bg: .Some(if selected { th.accent_soft } else { th.card_hover }),
+                        corners: .Squircle,
+                        radius: 6.0,
+                    })
+                    let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
+                    match s.devtools.path_bar_items[i] {
+                        .Command { keyword, app_name, installed, is_terminal } => {
+                            let row_title = "Open \"${proj_name}\" in ${app_name}"
+                            let right_hint = "${keyword} .  ↵"
+                            let ico: IconKind = if is_terminal { .Terminal } else { .Code }
+                            let title_ink = if !installed { th.text_muted } else if selected { th.accent_bright } else { th.text }
+                            let ico_ink = if !installed { th.text_muted } else { th.accent_bright }
+                            v.stack("item_${i}", ui.Box { style: row_st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(28.0) }) { mut v =>
+                                v.row("vis", ui.Box { w: ui.Sizing.fill(), h: ui.Sizing.fill(), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                                    v.decorative()
+                                    icon_view_weighted(mut v, "ico", ico, 16.0, 13.5, ui.FACE_MEDIUM, ico_ink)
+                                    chrome_text_cap(mut v, "title", row_title.clone(), ui.Sizing.fill(), title_ink, 12.5, if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                                    if !installed {
+                                        chrome_text_cap(mut v, "missing", "Not installed", ui.Sizing.hug(), th.text_muted, 10.5, ui.FACE_REGULAR)
+                                    }
+                                    chrome_text_cap(mut v, "hint", right_hint, ui.Sizing.hug(), if selected { th.accent_bright } else { th.text_muted }, 11.5, ui.FACE_MEDIUM)
+                                }
+                                v.button_box("pick", row_title, ui.Sizing.fill(), ui.Sizing.fill(), hit_st, .Devtools(.PickPathBarItem(i)))
+                            }
+                        }
+                        .Folder { name, parent_hint, .. } => {
+                            let title_ink = if selected { th.accent_bright } else { th.text }
+                            v.stack("item_${i}", ui.Box { style: row_st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(28.0) }) { mut v =>
+                                v.row("vis", ui.Box { w: ui.Sizing.fill(), h: ui.Sizing.fill(), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                                    v.decorative()
+                                    icon_view_weighted(mut v, "ico", .FolderFill, 16.0, 13.5, ui.FACE_MEDIUM, th.accent)
+                                    chrome_text_cap(mut v, "name", name.clone(), ui.Sizing.hug(), title_ink, 12.5, if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                                    chrome_text_cap(mut v, "parent", parent_hint.clone(), ui.Sizing.fill(), th.text_muted, 11.0, ui.FACE_REGULAR)
+                                    chrome_text_cap(mut v, "enter", "↵", ui.Sizing.hug(), if selected { th.accent_bright } else { th.text_muted }, 11.5, ui.FACE_MEDIUM)
+                                }
+                                v.button_box("pick", "Open folder ${name}", ui.Sizing.fill(), ui.Sizing.fill(), hit_st, .Devtools(.PickPathBarItem(i)))
+                            }
+                        }
+                    }
+                }
+            }
+            chrome_rule(mut v, th)
+            v.row("footer", ui.Box { h: ui.Sizing.fixed(20.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                chrome_text_cap(
+                    mut v,
+                    "keys",
+                    "Tab complete · ↑↓ choose · ↵ go · esc cancel · Drop a file here to jump to it",
+                    ui.Sizing.fill(),
+                    th.text_muted,
+                    10.5,
+                    ui.FACE_REGULAR,
+                )
+            }
+        }
+        chrome_rule(mut v, th)
+    }
+}
+
+// ---------- UI: Folder & empty-space context menus ----------
+
+pub fn devtools_draw_folder_ctx_items(s: AppState, path: str, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    browser_menu_row(mut v, th, "Open in ${devtools_terminal_label(s)}", false, .Devtools(.OpenInTerminal(.Some(path.clone()))))
+    browser_menu_row(mut v, th, "Open in ${devtools_editor_label(s)}", false, .Devtools(.OpenInEditor(.Some(path.clone()))))
+}
+
+pub fn devtools_draw_overlays(s: AppState, mut v: ui.View<AppMsg>) {
+    devtools_draw_git_popover(s, mut v)
+}
+
+// ---------- UI: Settings installed Terminal & Editor choices ----------
+
+priv fn devtools_draw_app_choice_grid(
+    s: AppState,
+    mut v: ui.View<AppMsg>,
+    key: str,
+    installed: Vec<str>,
+    current: str,
+    is_terminal: bool,
+) {
+    let th = s.theme
+    if installed.is_empty() {
+        let kind = if is_terminal { "terminals" } else { "editors" }
+        chrome_text(mut v, "${key}_empty", "No supported ${kind} found.", ui.Sizing.fill(), th.text_muted, 11.5, ui.FACE_REGULAR)
+        return
+    }
+    let per_row: u64 = 4u64
+    let off: u64 = 0u64
+    let row_i: u64 = 0u64
+    v.col(key, ui.Box { w: ui.Sizing.fill(), gap: 6.0 }) { mut v =>
+        while off < installed.len() {
+            let end = std.num.min(off + per_row, installed.len())
+            v.row("row_${row_i}", ui.Box { w: ui.Sizing.fill(), gap: 6.0, align: .Center }) { mut v =>
+                for i in off..end {
+                    let name = installed[i]
+                    let selected = current == name
+                    let msg: AppMsg = if is_terminal { .SetTerminalApp(name.clone()) } else { .SetEditorApp(name.clone()) }
+                    chrome_chip(mut v, th, "opt_${i}", name.clone(), selected, move msg)
+                }
+            }
+            off = end
+            row_i += 1u64
+        }
+    }
+}
+
+pub fn devtools_draw_settings_apps(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    st_section_heading(s, mut v, "sec_ext_apps", "Developer Tools (Terminal & Editor)")
+    st_group_card(s, mut v, "grp_apps") { mut v =>
+        let fallback_terms: Vec<str> = ["Terminal"]
+        let terms: Vec<str> = if s.devtools.apps_probed { s.devtools.installed_terminals.clone() } else { fallback_terms }
+        let eds: Vec<str> = if s.devtools.apps_probed { s.devtools.installed_editors.clone() } else { [] }
+        v.col("row_term", ui.Box { w: ui.Sizing.fill(), gap: 8.0, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+            st_row_label(s, mut v, "lbl", "Terminal", "Opened with ⌥⇧⌘T, toolbar, and folder menus (installed apps only).")
+            devtools_draw_app_choice_grid(s, mut v, "grid_term", terms, devtools_resolved_terminal_app(s), true)
+        }
+        st_hairline(mut v, th, "sep_apps")
+        v.col("row_editor", ui.Box { w: ui.Sizing.fill(), gap: 8.0, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+            st_row_label(s, mut v, "lbl", "Editor", "Opened with ⌥⇧⌘E, toolbar, and folder menus (installed apps only).")
+            devtools_draw_app_choice_grid(s, mut v, "grid_editor", eds, devtools_resolved_editor_app(s) ?? "", false)
+        }
+    }
+}
+
+// ---------- QA Server integration ----------
+
+pub fn devtools_append_qa_state(s: AppState, mut w: std.json.Writer) {
+    w.field_bool("git_popover_open", s.devtools.git_popover_open)
+    if s.active_pane_idx < s.panes.len() {
+        let p = s.panes[s.active_pane_idx]
+        w.field_bool("path_bar_editing", p.path_bar_editing)
+        w.field_str("path_bar_input", p.path_bar_input)
+        w.field_u64("path_bar_items", s.devtools.path_bar_items.len())
+        w.field_u64("path_bar_cursor", s.devtools.path_bar_cursor)
+        if p.git_info is .Some(g) {
+            w.field_str("git_branch", g.branch)
+            w.field_u64("git_dirty", g.dirty_count)
+            w.field_u64("git_changed", g.changed_count)
+            w.field_u64("git_new", g.new_count)
+            w.field_u64("git_deleted", g.deleted_count)
+            w.field_bool("git_pending", g.status_pending)
+        }
+    }
+    w.field_u64("qa_launch_count", s.devtools.qa_launches.len())
+    if !s.devtools.qa_launches.is_empty() {
+        let last = s.devtools.qa_launches[s.devtools.qa_launches.len() - 1u64]
+        w.field_str("qa_last_launch_app", last.app)
+        w.field_str("qa_last_launch_path", last.path)
+        w.field_str("qa_last_launch_source", last.source)
+    }
+    w.field_str("qa_last_copied_branch", s.devtools.qa_last_copied_branch)
+    w.field_u64("installed_terminals_count", s.devtools.installed_terminals.len())
+    w.field_u64("installed_editors_count", s.devtools.installed_editors.len())
+    w.field_bool("nm_scan_inflight", s.devtools.nm_scan_inflight)
+}
+
+pub fn devtools_handle_qa_action(
+    a: str,
+    arg: str,
+    arg2: str,
+    mut s: AppState,
+    mut cmds: ui.Cmds<AppMsg>,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if a == "open_path_bar" {
+        update(mut s, .OpenPathBarEdit, mut cmds)
+        return .Some((true, "path bar opened"))
+    }
+    if a == "close_path_bar" {
+        update(mut s, .ClosePathBarEdit, mut cmds)
+        return .Some((true, "path bar closed"))
+    }
+    if a == "set_path_bar" {
+        update(mut s, .SetPathBarInput(arg.clone()), mut cmds)
+        return .Some((true, "path bar set"))
+    }
+    if a == "complete_path_bar" {
+        update(mut s, .CompletePathBar, mut cmds)
+        return .Some((true, "path bar completed"))
+    }
+    if a == "step_path_bar" {
+        let d: i8 = if arg == "-1" || arg == "up" { -1i8 } else { 1i8 }
+        update(mut s, .Devtools(.StepPathBarCursor(d)), mut cmds)
+        return .Some((true, "path bar stepped"))
+    }
+    if a == "submit_path_bar" {
+        update(mut s, .SubmitPathBar, mut cmds)
+        return .Some((true, "path bar submitted"))
+    }
+    if a == "drop_path_bar" {
+        devtools_jump_to_dropped_path(mut s, s.active_pane_idx, arg)
+        return .Some((true, "jumped to dropped path"))
+    }
+    if a == "toggle_git_popover" {
+        update(mut s, .Devtools(.ToggleGitPopover { pane: s.active_pane_idx }), mut cmds)
+        return .Some((true, "toggled git popover"))
+    }
+    if a == "close_git_popover" {
+        update(mut s, .Devtools(.CloseGitPopover), mut cmds)
+        return .Some((true, "closed git popover"))
+    }
+    if a == "copy_git_branch" {
+        update(mut s, .Devtools(.CopyGitBranch { pane: s.active_pane_idx }), mut cmds)
+        return .Some((true, "copied branch"))
+    }
+    if a == "open_git_terminal" {
+        update(mut s, .Devtools(.OpenGitInTerminal { pane: s.active_pane_idx }), mut cmds)
+        return .Some((true, "opened git in terminal"))
+    }
+    if a == "open_in_terminal" {
+        let explicit: Option<str> = if arg.trim().is_empty() { .None } else { .Some(arg.trim()) }
+        update(mut s, .Devtools(.OpenInTerminal(explicit)), mut cmds)
+        return .Some((true, "open in terminal"))
+    }
+    if a == "open_in_editor" {
+        let explicit: Option<str> = if arg.trim().is_empty() { .None } else { .Some(arg.trim()) }
+        update(mut s, .Devtools(.OpenInEditor(explicit)), mut cmds)
+        return .Some((true, "open in editor"))
+    }
+    .None
+}

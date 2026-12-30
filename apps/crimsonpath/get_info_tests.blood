@@ -1,0 +1,86 @@
+namespace crimsonpath
+
+test "Cmd+I and Get Info target resolution cover selected items, empty selection folder fallback, and virtual paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_getinfo")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let f1 = "${root}/alpha.txt"
+        let f2 = "${root}/beta.md"
+        std.sys.write_text(f1, "alpha")?
+        std.sys.write_text(f2, "# beta")?
+
+        let s = open_app_state("", root, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // No selection -> GetInfoSelected falls back to active folder path (just like Finder)
+        s.panes[0u64].selected_paths = []
+        update(mut s, .GetInfoSelected, mut cmds)
+        assert s.get_info.pending_open_paths == [root]
+
+        // Reset and select two files -> Cmd+I via scene keybinding queues both files
+        s.get_info.pending_open_paths.clear()
+        s.panes[0u64].selected_paths = [f1.clone(), f2.clone()]
+        let sess = ui.Session.open<AppMsg>(1024u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 105u32 }, mods: ui.Mods { cmd: true } }, draw_app, st_test_on)
+        assert s.get_info.pending_open_paths == [f1.clone(), f2]
+
+        // Opt+Cmd+I toggles inline Inspector independently
+        let before_insp = s.inspector_open
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 105u32 }, mods: ui.Mods { cmd: true, opt: true } }, draw_app, st_test_on)
+        assert s.inspector_open != before_insp
+
+        // Virtual path alone is skipped while real paths remain deduplicated
+        s.get_info.pending_open_paths.clear()
+        let filtered = get_info_filter_real_paths([finder_network_uri(), f1.clone(), f1.clone()])
+        assert filtered == [f1.clone()]
+    }
+}
+
+test "context menus include Get Info row and route to OpenGetInfo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_getinfo_menu")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let f1 = "${root}/note.txt"
+        std.sys.write_text(f1, "hello")?
+
+        let s = open_app_state("", root, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenContextMenuFor { path: f1.clone(), x: 180.0, y: 180.0 }, mut cmds)
+        assert s.ctx_menu_open
+
+        let sess = ui.Session.open<AppMsg>(1024u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        assert shell.quads > 0u64 && shell.runs > 0u64
+
+        let gi_id = ui.Id.root()
+            .child("cp_root")
+            .child("context_layer")
+            .child("placement")
+            .child("menu")
+            .child("actions")
+            .child("Get Info")
+        let .Some(gi_rect) = sess.scene.rect_of(gi_id) else {
+            assert false
+            return
+        }
+        assert gi_rect.w > 40.0 && gi_rect.h > 10.0
+
+        let cx = gi_rect.x + gi_rect.w * 0.5
+        let cy = gi_rect.y + gi_rect.h * 0.5
+        let _ = sess.scene.input_with(mut s, .Down { x: cx, y: cy }, draw_app, st_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: cx, y: cy }, draw_app, st_test_on)
+        assert !s.ctx_menu_open
+        assert s.get_info.pending_open_paths == [f1]
+    }
+}

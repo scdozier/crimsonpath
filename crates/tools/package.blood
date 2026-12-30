@@ -1,0 +1,10 @@
+Package {
+    name: "cp.tools"
+    deps: [
+        Dep { name: "cp.core" },
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs] },
+        Dep { name: "toml", source: .Blood },
+        Dep { name: "yaml", source: .Blood },
+    ]
+}

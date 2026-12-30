@@ -1,0 +1,1500 @@
+namespace crimsonpath
+
+// Rich Markdown document IR ported and adapted from afomera/fullbleed for
+// CrimsonPath's native GPU Markdown Viewer & Split Editor:
+// - Frontmatter YAML properties (`--- ... ---`)
+// - Headings (`H1`..`H6`) + `"ON THIS PAGE"` outline extraction
+// - Inline formatting (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, `==mark==`, links, images, `:emoji:`, inline `$math$`)
+// - GFM tables with alignment (`l`/`c`/`r`)
+// - GitHub Alerts (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`)
+// - Interactive Task List checkboxes (`- [ ]` / `- [x]`) bound to 0-based `line_idx`
+// - Fenced code blocks (`pkg/syntax` highlighting + line gutter)
+// - Mermaid flowchart & sequence diagrams -> SVG strings (`svg.render`)
+// - Display `$$ math $$` & inline `$math$` -> SVG strings (`svg.render`)
+// - Document statistics (word count, reading time)
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MdSpanKind {
+    Text
+    Bold
+    Italic
+    BoldItalic
+    Code
+    Link
+    Strike
+    Mark
+    Math
+    Image
+}
+
+@derive(Eq, Show)
+pub struct MdSpan {
+    pub kind: MdSpanKind = .Text
+    pub text: str = ""
+    pub target: str = ""
+    pub svg: str = ""
+    pub bold: bool = false
+    pub italic: bool = false
+    pub strike: bool = false
+    pub src: str = ""
+    pub dark_src: str = ""
+    pub width: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct MdPropRow {
+    pub key: str = ""
+    pub value: str = ""
+    pub depth: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct MdTableRow {
+    pub cells: Vec<Vec<MdSpan>> = []
+}
+
+@derive(Eq, Show)
+pub enum MdBlock {
+    Heading { level: u8, line_idx: u64, spans: Vec<MdSpan>, plain: str }
+    Paragraph { spans: Vec<MdSpan> }
+    BulletItem { indent: u64, spans: Vec<MdSpan> }
+    OrderedItem { indent: u64, num: str, spans: Vec<MdSpan> }
+    TaskItem { indent: u64, checked: bool, line_idx: u64, spans: Vec<MdSpan> }
+    Quote { spans: Vec<MdSpan> }
+    Alert { kind: str, body_lines: Vec<Vec<MdSpan>> }
+    CodeBlock { lang: str, code: str }
+    Diagram { source: str, svg: str }
+    MathBlock { source: str, svg: str }
+    Table { alignments: Vec<str>, header: Vec<Vec<MdSpan>>, rows: Vec<MdTableRow> }
+    Rule
+    Images { items: Vec<MdSpan> }
+    FootnoteDef { label: str, spans: Vec<MdSpan> }
+}
+
+@derive(Eq, Show)
+pub struct MdParsedDoc {
+    pub props: Vec<MdPropRow> = []
+    pub blocks: Vec<MdBlock> = []
+    pub headings: Vec<cp.core.MarkdownHeading> = []
+    pub word_count: u64 = 0u64
+    pub read_mins: u64 = 1u64
+    pub centered: Vec<bool> = []
+}
+
+priv fn xml_esc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn svg_head(w: u64, h: u64) -> str {
+    "<svg xmlns='http://www.w3.org/2000/svg' width='${w}' height='${h}' viewBox='0 0 ${w} ${h}'>"
+}
+
+/// Emoji shortcode lookup ported from fullbleed (`:rocket:`, `:+1:`, etc.).
+pub fn md_emoji_glyph(name: str) -> Option<str> {
+    if name.is_empty() || name.contains("|") || name.contains(":") {
+        return .None
+    }
+    let first = name.byte(0u64)
+    let entries = match first {
+        '+' => "|+1:👍|"
+        '-' => "|-1:👎|"
+        '1' => "|100:💯|1234:🔢|1st_place_medal:🥇|"
+        '2' => "|2nd_place_medal:🥈|"
+        '3' => "|3rd_place_medal:🥉|"
+        'a' => "|airplane:✈️|alarm_clock:⏰|anchor:⚓|apple:🍎|art:🎨|arrow_right:➡️|arrow_left:⬅️|arrow_up:⬆️|arrow_down:⬇️|"
+        'b' => "|bell:🔔|bookmark:🔖|books:📚|book:📖|boom:💥|brain:🧠|bug:🐛|bulb:💡|"
+        'c' => "|calendar:📆|camera:📷|chart_with_upwards_trend:📈|checkered_flag:🏁|clap:👏|clipboard:📋|cloud:☁️|coffee:☕|compass:🧭|computer:💻|confetti_ball:🎊|construction:🚧|cookie:🍪|crown:👑|"
+        'd' => "|dart:🎯|date:📅|desktop_computer:🖥️|dna:🧬|drop_of_blood:🩸|"
+        'e' => "|earth_americas:🌎|email:📧|envelope:✉️|exclamation:❗|eyes:👀|"
+        'f' => "|file_folder:📁|fire:🔥|flashlight:🔦|floppy_disk:💾|folder:📁|four_leaf_clover:🍀|framed_picture:🖼️|"
+        'g' => "|gear:⚙️|gem:💎|gift:🎁|globe_with_meridians:🌐|green_circle:🟢|green_heart:💚|guitar:🎸|"
+        'h' => "|hammer:🔨|hammer_and_wrench:🛠️|handshake:🤝|heart:❤️|herb:🌿|hourglass:⌛|house:🏠|"
+        'i' => "|inbox_tray:📥|information_source:ℹ️|iphone:📱|"
+        'j' => "|japan:🗾|jigsaw:🧩|joy:😂|"
+        'k' => "|key:🔑|keyboard:⌨️|"
+        'l' => "|laptop:💻|leaves:🍃|ledger:📒|link:🔗|lock:🔒|loudspeaker:📢|luggage:🧳|"
+        'm' => "|mag:🔍|mailbox:📫|memo:📝|microphone:🎤|microscope:🔬|moneybag:💰|moon:🌔|mount_fuji:🗻|muscle:💪|musical_note:🎵|"
+        'n' => "|newspaper:📰|notebook:📓|notes:🎶|nut_and_bolt:🔩|"
+        'o' => "|ocean:🌊|ok_hand:👌|open_book:📖|open_file_folder:📂|outbox_tray:📤|"
+        'p' => "|package:📦|page_facing_up:📄|palm_tree:🌴|paperclip:📎|pencil:📝|pencil2:✏️|pizza:🍕|plane:✈️|pray:🙏|purple_circle:🟣|purple_heart:💜|pushpin:📌|"
+        'q' => "|question:❓|"
+        'r' => "|rainbow:🌈|recycle:♻️|red_circle:🔴|robot:🤖|rocket:🚀|round_pushpin:📍|"
+        's' => "|satellite:📡|scissors:✂️|scroll:📜|seedling:🌱|shield:🛡️|ship:🚢|sparkles:✨|speech_balloon:💬|star:⭐|star2:🌟|sun:☀️|sunny:☀️|sushi:🍣|"
+        't' => "|tada:🎉|tag:🏷️|target:🎯|tea:🍵|telescope:🔭|terminal:💻|thinking:🤔|thumbsdown:👎|thumbsup:👍|ticket:🎫|toolbox:🧰|train:🚋|trophy:🏆|"
+        'u' => "|umbrella:☂️|unlock:🔓|"
+        'v' => "|v:✌️|video_camera:📹|video_game:🎮|"
+        'w' => "|warning:⚠️|wastebasket:🗑️|watch:⌚|wave:👋|white_check_mark:✅|world_map:🗺️|wrench:🔧|"
+        'x' => "|x:❌|"
+        'y' => "|yellow_circle:🟡|"
+        'z' => "|zap:⚡|zzz:💤|"
+        _ => ""
+    }
+    if entries.is_empty() {
+        return .None
+    }
+    let key = "|${name}:"
+    let start = entries.find_from(key, 0u64) ?? entries.len()
+    if start == entries.len() {
+        return .None
+    }
+    let pos = start + key.len()
+    let end = entries.find_from("|", pos) ?? entries.len()
+    let slice: view str = entries[pos..end]
+    .Some(slice.to_owned())
+}
+
+// ---------- Mermaid Flowchart & Sequence Diagram -> SVG (from fullbleed/blood/diagrams.blood) ----------
+
+priv struct DiagVertex {
+    id: str
+    label: str
+    shape: u64 = 0u64
+    rank: u64 = 0u64
+    x: u64 = 0u64
+    y: u64 = 0u64
+}
+
+priv struct DiagEdge {
+    src: u64
+    dst: u64
+    label: str = ""
+    dashed: bool = false
+    arrow: bool = true
+}
+
+priv fn diag_units(s: str) -> u64 {
+    let n: u64 = 0u64
+    for c in s.chars() {
+        n += if c > 65535u32 { 2u64 } else { 1u64 }
+    }
+    n
+}
+
+priv fn diag_label(x: u64, y: u64, label: str, size: u64) -> str {
+    let safe = xml_esc(label)
+    "<text x='${x}' y='${y}' font-family='Helvetica' text-anchor='middle' font-size='${size}' fill='#ECECF4'>${safe}</text>"
+}
+
+priv fn unquote_diag(s: str) -> str {
+    if s.len() >= 2u64 && s.starts_with("\"") && s.ends_with("\"") {
+        let mid: view str = s[1u64..s.len() - 1u64]
+        return mid.to_owned()
+    }
+    s.clone()
+}
+
+priv fn diag_vertex(mut nodes: Vec<DiagVertex>, token: str) -> Option<u64> {
+    let raw = token.trim()
+    let id = raw.clone()
+    let label = raw.clone()
+    let shape: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let c = raw.byte(i)
+        if c == '(' || c == '[' || c == '{' {
+            let last = if c == '(' { ')' } else if c == '[' { ']' } else { '}' }
+            if i + 2u64 >= raw.len() || raw.byte(raw.len() - 1u64) != last {
+                return .None
+            }
+            let id_v: view str = raw[0u64..i]
+            id = id_v.trim()
+            let lbl_v: view str = raw[i + 1u64..raw.len() - 1u64]
+            label = unquote_diag(lbl_v.trim())
+            shape = if c == '{' { 2u64 } else if c == '(' { 1u64 } else { 0u64 }
+            if c == '(' && label.len() > 2u64 && label.starts_with("(") && label.ends_with(")") {
+                let inner: view str = label[1u64..label.len() - 1u64]
+                label = inner.to_owned()
+                shape = 3u64
+            }
+            break
+        }
+        if c < 33u8 || c == '|' || c == '>' || c == '<' {
+            return .None
+        }
+    }
+    if id.is_empty() || label.is_empty() || diag_units(label) > 80u64 {
+        return .None
+    }
+    for i in 0u64..nodes.len() {
+        if nodes[i].id == id {
+            if id != raw {
+                nodes[i].label = label.clone()
+                nodes[i].shape = shape
+            }
+            return .Some(i)
+        }
+    }
+    if nodes.len() >= 48u64 {
+        return .None
+    }
+    let idx = nodes.len()
+    nodes.push(DiagVertex { id, label, shape })
+    .Some(idx)
+}
+
+priv fn diag_draw_vertex(v: DiagVertex, w: u64) -> str {
+    let x = v.x - w / 2u64
+    let y = v.y - 22u64
+    let cx = v.x
+    let cy = v.y
+    let attr = "fill='#232330' stroke='#8B7CF6' stroke-width='1.5'"
+    let res = if v.shape == 2u64 {
+        "<path ${attr} d='M${x} ${cy} L${cx} ${cy - 31u64} L${x + w} ${cy} L${cx} ${cy + 31u64} Z'/>"
+    } else if v.shape == 3u64 {
+        "<ellipse cx='${cx}' cy='${cy}' rx='${w / 2u64}' ry='22' ${attr}/>"
+    } else {
+        let r = if v.shape == 1u64 { 12u64 } else { 6u64 }
+        "<rect x='${x}' y='${y}' width='${w}' height='44' rx='${r}' ${attr}/>"
+    }
+    res.push(diag_label(cx, cy + 5u64, v.label, 14u64))
+    res
+}
+
+priv fn diag_connector(path: str, e: DiagEdge, x: u64, y: u64, dir: str) -> str {
+    let dash = if e.dashed { " stroke-dasharray='5 4'" } else { "" }
+    let res = "<path stroke='#848496' fill='none' stroke-width='1.5'${dash} d='${path}'/>"
+    if e.arrow {
+        let head = if dir == "R" {
+            "l-8 -4 v8"
+        } else if dir == "L" {
+            "l8 -4 v8"
+        } else if dir == "U" {
+            "l-4 8 h8"
+        } else {
+            "l-4 -8 h8"
+        }
+        res.push("<path fill='#8B7CF6' d='M${x} ${y} ${head} Z'/>")
+    }
+    res
+}
+
+priv fn diag_flow_line(mut nodes: Vec<DiagVertex>, mut edges: Vec<DiagEdge>, raw: str) -> bool {
+    let row = raw.clone()
+    let a = row.find_from(" -- ", 0u64) ?? row.len()
+    if a < row.len() {
+        let b = row.find_from(" -->", a + 4u64) ?? row.len()
+        if b < row.len() {
+            let p1: view str = row[0u64..a]
+            let p2: view str = row[a + 4u64..b]
+            let p3: view str = row[b + 4u64..row.len()]
+            row = "${p1} -->|${p2}| ${p3}"
+        }
+    }
+    let i: u64 = 0u64
+    let previous: u64 = 0u64
+    let link = ""
+    while i < row.len() {
+        let label = ""
+        if row.byte(i) == '|' {
+            let end = row.find_from("|", i + 1u64) ?? row.len()
+            if end == row.len() || end - i > 48u64 {
+                return false
+            }
+            let lbl_v: view str = row[i + 1u64..end]
+            label = unquote_diag(lbl_v.trim())
+            i = end + 1u64
+        }
+        let j = row.len()
+        let next = ""
+        let ops: [str; 4] = ["-->", "-.->", "==>", "---"]
+        for oi in 0u64..4u64 {
+            let op = ops[oi]
+            let found = row.find_from(op, i) ?? row.len()
+            if found < j {
+                j = found
+                next = op.clone()
+            }
+        }
+        let tok: view str = row[i..j]
+        let .Some(index) = diag_vertex(mut nodes, tok.to_owned()) else { return false }
+        if !link.is_empty() {
+            edges.push(DiagEdge {
+                src: previous,
+                dst: index,
+                label,
+                dashed: link == "-.->",
+                arrow: link != "---",
+            })
+        }
+        if next.is_empty() {
+            return true
+        }
+        i = j + next.len()
+        while i < row.len() && row.byte(i) <= 32u8 {
+            i += 1u64
+        }
+        link = next
+        previous = index
+    }
+    false
+}
+
+priv fn flow_diagram_svg(lines: Vec<str>, direction: str) -> Option<str> {
+    let horizontal = direction == "LR" || direction == "RL"
+    let reverse = direction == "RL" || direction == "BT"
+    if !horizontal && !reverse && direction != "TD" && direction != "TB" {
+        return .None
+    }
+    let nodes: Vec<DiagVertex> = []
+    let edges: Vec<DiagEdge> = []
+    for i in 1u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("%%") {
+            continue
+        }
+        if !diag_flow_line(mut nodes, mut edges, line) || edges.len() > 96u64 {
+            return .None
+        }
+    }
+    if nodes.is_empty() {
+        return .None
+    }
+    let ranks: Vec<u64> = Vec.filled(nodes.len(), 0u64)
+    let incoming: Vec<bool> = Vec.filled(nodes.len(), false)
+    let queue: Vec<u64> = []
+    let gap: u64 = 52u64
+    for e in edges {
+        incoming[e.dst] = true
+        if !e.label.is_empty() {
+            gap = std.num.max(gap, diag_units(e.label) * 8u64 + 36u64)
+        }
+    }
+    let width: u64 = 108u64
+    for i in 0u64..nodes.len() {
+        if !incoming[i] {
+            queue.push(i)
+            ranks[i] = 1u64
+        }
+        let n = diag_units(nodes[i].label)
+        width = std.num.max(width, if nodes[i].shape == 2u64 { n * 14u64 + 48u64 } else { n * 9u64 + 32u64 })
+    }
+    let head: u64 = 0u64
+    let last: u64 = 0u64
+    let across: u64 = 0u64
+    let counts: Vec<u64> = Vec.filled(nodes.len(), 0u64)
+    while head < nodes.len() {
+        if head == queue.len() {
+            for i in 0u64..nodes.len() {
+                if ranks[i] == 0u64 {
+                    queue.push(i)
+                    ranks[i] = 1u64
+                    break
+                }
+            }
+        }
+        let v = queue[head]
+        head += 1u64
+        let r = ranks[v] - 1u64
+        nodes[v].rank = r
+        last = std.num.max(last, r)
+        counts[r] += 1u64
+        across = std.num.max(across, counts[r])
+        for e in edges {
+            if e.src == v && ranks[e.dst] == 0u64 {
+                ranks[e.dst] = r + 2u64
+                queue.push(e.dst)
+            }
+        }
+    }
+    let back: u64 = 0u64
+    for e in edges {
+        if ranks[e.dst] <= ranks[e.src] {
+            back += 1u64
+        }
+    }
+    let gutter = if back == 0u64 { 0u64 } else { 28u64 + back * 22u64 }
+    let w = if horizontal { width + last * (width + gap) + 16u64 } else { across * (width + 32u64) + gutter }
+    let h = if horizontal { across * 94u64 + gutter } else { 82u64 + last * 114u64 }
+    if w > 4000u64 || h > 4000u64 {
+        return .None
+    }
+    let svg = svg_head(w, h)
+    let used: Vec<u64> = Vec.filled(nodes.len(), 0u64)
+    for i in 0u64..nodes.len() {
+        let r = nodes[i].rank
+        let rank = if reverse { last - r } else { r }
+        let k = 2u64 * used[r] + across - counts[r]
+        used[r] += 1u64
+        nodes[i].x = if horizontal { 8u64 + width / 2u64 + rank * (width + gap) } else { gutter + 16u64 + width / 2u64 + k * (width + 32u64) / 2u64 }
+        nodes[i].y = if horizontal { gutter + 47u64 + k * 47u64 } else { 41u64 + rank * 114u64 }
+    }
+    let outer: u64 = 19u64
+    for e in edges {
+        let a = nodes[e.src]
+        let b = nodes[e.dst]
+        let ax = a.x
+        let ay = a.y
+        let bx = b.x
+        let by = b.y
+        let mx = (ax + bx) / 2u64
+        let my = (ay + by) / 2u64
+        let ah = if a.shape == 2u64 { 31u64 } else { 22u64 }
+        let bh = if b.shape == 2u64 { 31u64 } else { 22u64 }
+        let tx = mx
+        let ty = if my >= 8u64 { my - 8u64 } else { 0u64 }
+        if b.rank <= a.rank {
+            if horizontal {
+                let x = if ax == bx { bx + 16u64 } else { bx }
+                let y = if by >= bh { by - bh } else { 0u64 }
+                svg.push(diag_connector("M${ax} ${ay - ah} V${outer} H${x} V${y}", e, x, y, "D"))
+                ty = if outer >= 5u64 { outer - 5u64 } else { 0u64 }
+            } else {
+                let x = bx - width / 2u64
+                let y = if ay == by { by + 14u64 } else { by }
+                svg.push(diag_connector("M${ax - width / 2u64} ${ay} H${outer} V${y} H${x}", e, x, y, "R"))
+                tx = outer
+                ty = if my >= 6u64 { my - 6u64 } else { 0u64 }
+            }
+            outer += 22u64
+        } else if horizontal {
+            let x = if reverse { bx + width / 2u64 } else { bx - width / 2u64 }
+            let start = if reverse { ax - width / 2u64 } else { ax + width / 2u64 }
+            svg.push(diag_connector("M${start} ${ay} C${mx} ${ay} ${mx} ${by} ${x} ${by}", e, x, by, if reverse { "L" } else { "R" }))
+        } else {
+            let y = if reverse { by + bh } else { by - bh }
+            let start = if reverse { ay - ah } else { ay + ah }
+            svg.push(diag_connector("M${ax} ${start} C${ax} ${my} ${bx} ${my} ${bx} ${y}", e, bx, y, if reverse { "U" } else { "D" }))
+            tx += 14u64 + diag_units(e.label) * 4u64
+            ty = my + 4u64
+        }
+        if !e.label.is_empty() {
+            svg.push(diag_label(tx, ty, e.label, 12u64))
+        }
+    }
+    for node in nodes {
+        svg.push(diag_draw_vertex(node, width))
+    }
+    svg.push("</svg>")
+    .Some(svg)
+}
+
+priv fn sequence_diagram_svg(lines: Vec<str>) -> Option<str> {
+    let actors: Vec<DiagVertex> = []
+    let messages: Vec<DiagEdge> = []
+    let step: u64 = 154u64
+    for i in 1u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("%%") {
+            continue
+        }
+        if line.starts_with("participant ") || line.starts_with("actor ") {
+            let off = if line.starts_with("actor ") { 6u64 } else { 12u64 }
+            let rest_v: view str = line[off..line.len()]
+            let names = rest_v.trim().split(" as ")
+            let .Some(actor) = diag_vertex(mut actors, names[0]) else { return .None }
+            if names.len() == 2u64 {
+                actors[actor].label = names[1].trim()
+            }
+            continue
+        }
+        let colon = line.find_from(":", 0u64) ?? line.len()
+        if colon == line.len() {
+            return .None
+        }
+        let route_v: view str = line[0u64..colon]
+        let route = route_v.trim()
+        let lbl_v: view str = line[colon + 1u64..line.len()]
+        let label = lbl_v.trim()
+        let arrow = ""
+        let seq_ops: [str; 6] = ["-->>", "->>", "-->", "->", "--)", "-)"]
+        for oi in 0u64..6u64 {
+            let op = seq_ops[oi]
+            if route.contains(op) {
+                arrow = op.clone()
+                break
+            }
+        }
+        if arrow.is_empty() {
+            return .None
+        }
+        let pair = route.split(arrow)
+        if pair.len() != 2u64 {
+            return .None
+        }
+        let .Some(src) = diag_vertex(mut actors, pair[0]) else { return .None }
+        let target = pair[1].trim()
+        if target.starts_with("+") || target.starts_with("-") {
+            let tv: view str = target[1u64..target.len()]
+            target = tv.to_owned()
+        }
+        let .Some(dst) = diag_vertex(mut actors, target) else { return .None }
+        messages.push(DiagEdge { src, dst, label: label.clone(), dashed: arrow.starts_with("--") })
+        step = std.num.max(step, diag_units(label) * 8u64 + 40u64)
+    }
+    if actors.is_empty() || messages.is_empty() || messages.len() > 64u64 {
+        return .None
+    }
+    for actor in actors {
+        step = std.num.max(step, diag_units(actor.label) * 10u64 + 52u64)
+    }
+    let w = actors.len() * step
+    let h = messages.len() * 60u64 + 114u64
+    if w > 4000u64 {
+        return .None
+    }
+    let svg = svg_head(w, h)
+    for i in 0u64..actors.len() {
+        let x = step / 2u64 + step * i
+        svg.push("<path stroke='#525266' stroke-dasharray='5 5' d='M${x} 50 V${h - 50u64}'/>")
+        actors[i].x = x
+        actors[i].y = 28u64
+        svg.push(diag_draw_vertex(actors[i], step - 30u64))
+        actors[i].y = h - 28u64
+        svg.push(diag_draw_vertex(actors[i], step - 30u64))
+    }
+    for i in 0u64..messages.len() {
+        let m = messages[i]
+        let x = actors[m.src].x
+        let end = actors[m.dst].x
+        let y = i * 60u64 + 91u64
+        if x == end {
+            svg.push(diag_connector("M${x} ${y} h50 v18 h-50", m, x, y + 18u64, "L"))
+        } else {
+            svg.push(diag_connector("M${x} ${y} H${end}", m, end, y, if x < end { "R" } else { "L" }))
+        }
+        svg.push(diag_label((x + end) / 2u64, y - 9u64, m.label, 13u64))
+    }
+    svg.push("</svg>")
+    .Some(svg)
+}
+
+pub fn md_diagram_svg(input: str) -> Option<str> {
+    if input.is_empty() || input.len() > 24000u64 {
+        return .None
+    }
+    let raw = input.trim()
+    let lines = if raw.starts_with("graph ") || raw.starts_with("flowchart ") {
+        raw.replace(";", "\n").split("\n")
+    } else {
+        raw.split("\n")
+    }
+    if lines.len() < 2u64 {
+        return .None
+    }
+    let header = lines[0].trim()
+    if header == "sequenceDiagram" {
+        return sequence_diagram_svg(lines)
+    }
+    if header.starts_with("graph ") || header.starts_with("flowchart ") {
+        let off = if header.starts_with("graph ") { 6u64 } else { 10u64 }
+        let dir_v: view str = header[off..header.len()]
+        return flow_diagram_svg(lines, dir_v.trim())
+    }
+    .None
+}
+
+// ---------- Compact TeX Math -> SVG (ported from fullbleed/blood/math.blood) ----------
+
+priv struct MathBox {
+    width: u64 = 0u64
+    above: u64 = 0u64
+    below: u64 = 0u64
+    body: str = ""
+    limits: bool = false
+}
+
+priv fn math_place(b: MathBox, x: u64, up: bool, dy: u64) -> str {
+    let sign = if up { "-" } else { "" }
+    "<g transform='translate(${x} ${sign}${dy})'>${b.body}</g>"
+}
+
+priv fn math_smaller(size: u64) -> u64 {
+    std.num.max(9u64, (size * 3u64) / 4u64)
+}
+
+priv fn math_alpha(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+priv fn math_skip(s: str, mut i: u64) {
+    while i < s.len() && s.byte(i) <= 32u8 {
+        i += 1u64
+    }
+}
+
+priv fn math_symbol(name: str) -> str {
+    let symbols = " alpha:α beta:β gamma:γ delta:δ epsilon:ϵ varepsilon:ε zeta:ζ eta:η theta:θ iota:ι kappa:κ lambda:λ mu:μ nu:ν xi:ξ pi:π rho:ρ sigma:σ tau:τ upsilon:υ phi:φ chi:χ psi:ψ omega:ω Gamma:Γ Delta:Δ Theta:Θ Lambda:Λ Pi:Π Sigma:Σ Phi:Φ Psi:Ψ Omega:Ω infty:∞ sum:∑ prod:∏ int:∫ partial:∂ nabla:∇ pm:± times:× cdot:⋅ div:÷ leq:≤ geq:≥ le:≤ ge:≥ neq:≠ approx:≈ equiv:≡ in:∈ subset:⊂ subseteq:⊆ cap:∩ cup:∪ emptyset:∅ forall:∀ exists:∃ to:→ gets:← rightarrow:→ leftarrow:← Rightarrow:⇒ iff:⇔ leftrightarrow:↔ "
+    let needle = " ${name}:"
+    let start = symbols.find_from(needle, 0u64) ?? symbols.len()
+    if start == symbols.len() {
+        return ""
+    }
+    let a = start + name.len() + 2u64
+    let end = symbols.find_from(" ", a) ?? symbols.len()
+    let slice: view str = symbols[a..end]
+    slice.to_owned()
+}
+
+priv fn math_text(label: str, size: u64, italic: bool) -> MathBox {
+    let adv: u64 = 0u64
+    for c in label.chars() {
+        if c == 32u32 || c == 44u32 || c == 46u32 || c == 105u32 || c == 108u32 {
+            adv += 34u64
+        } else if c >= 48u32 && c <= 57u32 {
+            adv += 52u64
+        } else if c == 43u32 || c == 61u32 || c == 60u32 || c == 62u32 {
+            adv += 100u64
+        } else if c >= 97u32 && c <= 122u32 {
+            adv += 56u64
+        } else {
+            adv += 76u64
+        }
+    }
+    let w = (adv * size + 99u64) / 100u64
+    let style = if italic { "italic" } else { "normal" }
+    let safe = xml_esc(label)
+    let body = "<text x='${w / 2u64}' y='0' text-anchor='middle' font-size='${size}' font-style='${style}' fill='#ECECF4'>${safe}</text>"
+    MathBox { width: w, above: (size * 4u64) / 5u64, below: size / 4u64, body }
+}
+
+priv fn math_frac(a: MathBox, b: MathBox, size: u64) -> MathBox {
+    let width = std.num.max(a.width, b.width) + 6u64
+    let axis = size / 4u64
+    let gap = size / 6u64 + 1u64
+    let top = axis + gap + a.below
+    let bottom = std.num.max(axis, b.above + gap) - axis
+    let body = math_place(a, (width - a.width) / 2u64, true, top)
+    body.push("<rect x='0' y='-${axis}' width='${width}' height='1.2' fill='#ECECF4'/>")
+    body.push(math_place(b, (width - b.width) / 2u64, false, bottom))
+    MathBox { width, above: top + a.above, below: bottom + b.below, body }
+}
+
+priv fn math_root_box(a: MathBox, size: u64) -> MathBox {
+    let h = a.above + 3u64
+    let d = a.below
+    let hook = (size * 2u64) / 3u64
+    let w = hook + a.width + 3u64
+    let body = "<path d='M0 -2 L${hook / 4u64} -4 L${hook / 2u64} ${d} L${hook} -${h} H${w}' fill='none' stroke='#ECECF4' stroke-width='1.3'/>"
+    body.push(math_place(a, hook + 2u64, false, 0u64))
+    MathBox { width: w + 1u64, above: h + 1u64, below: d + 1u64, body }
+}
+
+priv fn math_scripts(a: MathBox, upper: MathBox, lower: MathBox, size: u64) -> MathBox {
+    let extra = std.num.max(upper.width, lower.width)
+    let w = if a.limits { std.num.max(extra, a.width) } else { a.width + extra + 1u64 }
+    let body = math_place(a, if a.limits { (w - a.width) / 2u64 } else { 0u64 }, false, 0u64)
+    let above = a.above
+    let below = a.below
+    if upper.width > 0u64 {
+        let x = if a.limits { (w - upper.width) / 2u64 } else { a.width + 1u64 }
+        let y = if a.limits { a.above + upper.below + 2u64 } else { std.num.max((a.above * 2u64) / 3u64, upper.below + size / 3u64) }
+        above = std.num.max(above, y + upper.above)
+        body.push(math_place(upper, x, true, y))
+    }
+    if lower.width > 0u64 {
+        let x = if a.limits { (w - lower.width) / 2u64 } else { a.width + 1u64 }
+        let y = if a.limits { a.below + lower.above + 2u64 } else { std.num.max(a.below + 2u64, lower.above) }
+        below = std.num.max(below, y + lower.below)
+        body.push(math_place(lower, x, false, y))
+    }
+    MathBox { width: w, above, below, body }
+}
+
+priv fn math_atom(s: str, mut i: u64, size: u64, display: bool, depth: u64) -> Option<MathBox> {
+    math_skip(s, mut i)
+    if depth > 16u64 || i >= s.len() {
+        return .None
+    }
+    let start = i
+    let c = s.byte(i)
+    i += 1u64
+    if c == '{' {
+        return math_row(s, mut i, size, display, depth + 1u64, true)
+    }
+    if c == '}' || c == '^' || c == '_' || c == '$' {
+        return .None
+    }
+    if c == '~' {
+        return .Some(MathBox { width: size / 3u64 })
+    }
+    if c != '\\' {
+        while i < s.len() && s.byte(i) >= 128u8 && s.byte(i) < 192u8 {
+            i += 1u64
+        }
+        let slice: view str = s[start..i]
+        let lbl = if c == '-' { "−" } else { slice.to_owned() }
+        return .Some(math_text(lbl, size, math_alpha(c)))
+    }
+    if i >= s.len() {
+        return .None
+    }
+    let a = i
+    while i < s.len() && math_alpha(s.byte(i)) {
+        i += 1u64
+    }
+    if i == a {
+        let esc = s.byte(i)
+        i += 1u64
+        if esc == ',' || esc == ':' || esc == ';' || esc == ' ' {
+            return .Some(MathBox { width: size / 3u64 })
+        }
+        let slice: view str = s[a..i]
+        return .Some(math_text(slice.to_owned(), size, false))
+    }
+    let name_v: view str = s[a..i]
+    let name = name_v.to_owned()
+    if name == "frac" || name == "dfrac" || name == "tfrac" {
+        let child = if display && name != "tfrac" { size } else { math_smaller(size) }
+        let .Some(num) = math_atom(s, mut i, child, false, depth + 1u64) else { return .None }
+        let .Some(den) = math_atom(s, mut i, child, false, depth + 1u64) else { return .None }
+        return .Some(math_frac(num, den, size))
+    }
+    if name == "sqrt" {
+        let .Some(base) = math_atom(s, mut i, size, display, depth + 1u64) else { return .None }
+        return .Some(math_root_box(base, size))
+    }
+    if name == "text" || name == "textbf" || name == "mathrm" || name == "mathbb" {
+        math_skip(s, mut i)
+        if i >= s.len() || s.byte(i) != '{' {
+            return .None
+        }
+        let end = s.find_from("}", i + 1u64) ?? s.len()
+        if end >= s.len() {
+            return .None
+        }
+        let inner_v: view str = s[i + 1u64..end]
+        let lbl = inner_v.to_owned()
+        i = end + 1u64
+        if name == "mathbb" {
+            let g = lbl.replace("N", "ℕ").replace("Z", "ℤ").replace("Q", "ℚ").replace("R", "ℝ").replace("C", "ℂ")
+            return .Some(math_text(g, size, false))
+        }
+        return .Some(math_text(lbl, size, false))
+    }
+    let sym = math_symbol(name)
+    if sym.is_empty() {
+        return .Some(math_text(name, size, false))
+    }
+    let big = " sum prod ".contains(" ${name} ")
+    let op = math_text(sym, if display && big { (size * 3u64) / 2u64 } else { size }, false)
+    op.limits = big && display
+    .Some(op)
+}
+
+priv fn math_row(s: str, mut i: u64, size: u64, display: bool, depth: u64, stop_brace: bool) -> Option<MathBox> {
+    let row = MathBox {}
+    while true {
+        math_skip(s, mut i)
+        if i == s.len() {
+            if stop_brace {
+                return .None
+            }
+            break
+        }
+        if stop_brace && s.byte(i) == '}' {
+            i += 1u64
+            break
+        }
+        let .Some(base) = math_atom(s, mut i, size, display, depth) else { return .None }
+        let upper = MathBox {}
+        let lower = MathBox {}
+        math_skip(s, mut i)
+        while i < s.len() && (s.byte(i) == '^' || s.byte(i) == '_') {
+            let sup = s.byte(i) == '^'
+            i += 1u64
+            let .Some(child) = math_atom(s, mut i, math_smaller(size), false, depth + 1u64) else { return .None }
+            if sup {
+                upper = child
+            } else {
+                lower = child
+            }
+            math_skip(s, mut i)
+        }
+        let box = if upper.width > 0u64 || lower.width > 0u64 {
+            math_scripts(base, upper, lower, size)
+        } else {
+            base
+        }
+        row.body.push(math_place(box, row.width, false, 0u64))
+        row.width += box.width
+        row.above = std.num.max(row.above, box.above)
+        row.below = std.num.max(row.below, box.below)
+        if row.width > 2400u64 {
+            return .None
+        }
+    }
+    .Some(row)
+}
+
+pub fn md_math_svg(input: str, display: bool) -> Option<str> {
+    let trimmed = input.trim()
+    if trimmed.is_empty() || trimmed.len() > 1200u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let .Some(row) = math_row(trimmed, mut i, if display { 20u64 } else { 15u64 }, display, 0u64, false) else { return .None }
+    if row.above == 0u64 || row.width == 0u64 {
+        return .None
+    }
+    let svg = svg_head(row.width + 8u64, row.above + row.below + 8u64)
+    svg.push("<g font-family='Times New Roman, Georgia, serif'>")
+    svg.push(math_place(row, 4u64, false, row.above + 4u64))
+    svg.push("</g></svg>")
+    .Some(svg)
+}
+
+// ---------- Structured Markdown Inline + Block Parser ----------
+
+priv fn push_text_span(mut out: Vec<MdSpan>, move text: str, kind: MdSpanKind) {
+    if !text.is_empty() {
+        out.push(MdSpan { kind, text })
+    }
+}
+
+/// Index of the `]` closing the bracket opened just before `from`, or `s.len()`.
+priv fn md_bracket_end(s: str, from: u64) -> u64 {
+    let level: u64 = 0u64
+    let i = from
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if c == '\\' {
+            i += 2u64
+            continue
+        }
+        if c == '[' { level += 1u64 }
+        if c == ']' {
+            if level == 0u64 { return i }
+            level -= 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Index of the `)` closing a link destination that starts at `from`, or `s.len()`.
+priv fn md_paren_end(s: str, from: u64) -> u64 {
+    let level: u64 = 0u64
+    let i = from
+    let n = s.len()
+    let angle = false
+    let quoted = false
+    while i < n {
+        let c = s.byte(i)
+        if c == '<' && i == from { angle = true }
+        if c == '>' && angle { angle = false }
+        if c == '"' && i > from && (quoted || s.byte(i - 1u64) == ' ') { quoted = !quoted }
+        if !angle && !quoted {
+            if c == '(' { level += 1u64 }
+            if c == ')' {
+                if level == 0u64 { return i }
+                level -= 1u64
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Splits `url "title"` or `<url> "title"` into the URL and the title.
+priv fn md_destination(raw: str) -> (str, str) {
+    let t = raw.trim()
+    let url = ""
+    let rest = ""
+    if t.starts_with("<") && t.contains(">") {
+        let close = t.find_from(">", 1u64) ?? t.len()
+        url = t[1u64..close].clone()
+        rest = t[close + 1u64..].trim()
+    } else {
+        let cut = t.find_from(" \"", 0u64) ?? t.len()
+        url = t[..cut].trim()
+        rest = t[cut..].trim()
+    }
+    if rest.len() >= 2u64 && rest.starts_with("\"") && rest.ends_with("\"") {
+        rest = rest[1u64..rest.len() - 1u64].clone()
+    }
+    (url, rest)
+}
+
+priv fn md_image_span(alt: str, raw_dest: str) -> MdSpan {
+    let (url, title) = md_destination(raw_dest)
+    let span = MdSpan { kind: .Image, text: alt.clone(), src: url }
+    // The HTML rewrite passes width and the dark-mode source through the title.
+    if title.starts_with("\u{1}") {
+        let parts = title.split("\u{1}")
+        if parts.len() >= 3u64 {
+            span.width = std.num.parse_u64(parts[1u64].replace("px", "")) ?? 0u64
+            span.dark_src = parts[2u64].clone()
+        }
+    }
+    span
+}
+
+priv fn md_images_only(spans: Vec<MdSpan>) -> bool {
+    let images = false
+    for sp in spans {
+        if sp.kind == .Image {
+            images = true
+        } else if !sp.text.trim().is_empty() {
+            return false
+        }
+    }
+    images
+}
+
+priv fn md_emoji_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 40u64 { return false }
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '+' || c == '-') {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_md_inlines(src: str) -> Vec<MdSpan> {
+    md_inlines(src, 0u64)
+}
+
+priv fn md_inlines(src: str, depth: u64) -> Vec<MdSpan> {
+    let out: Vec<MdSpan> = []
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    let n = src.len()
+    while i < n {
+        let b = src.byte(i)
+        if b == '\\' && i + 1u64 < n && src.byte(i + 1u64) < 128u8 {
+            let pre: view str = src[start..i]
+            push_text_span(mut out, pre.to_owned(), .Text)
+            let ch: view str = src[i + 1u64..i + 2u64]
+            push_text_span(mut out, ch.to_owned(), .Text)
+            i += 2u64
+            start = i
+            continue
+        }
+        // Hard break (`<br>` arrives as U+2028).
+        if b == 0xe2u8 && i + 2u64 < n && src.byte(i + 1u64) == 0x80u8 && src.byte(i + 2u64) == 0xa8u8 {
+            let pre: view str = src[start..i]
+            push_text_span(mut out, pre.to_owned(), .Text)
+            out.push(MdSpan { text: "\n" })
+            i += 3u64
+            while i < n && src.byte(i) == ' ' { i += 1u64 }
+            start = i
+            continue
+        }
+        // Images ![alt](src) and links [label](url), where the label may itself hold an image.
+        let image = b == '!' && i + 1u64 < n && src.byte(i + 1u64) == '['
+        if (b == '[' || image) && depth < 5u64 {
+            let open = if image { i + 2u64 } else { i + 1u64 }
+            let close_br = md_bracket_end(src, open)
+            if close_br + 1u64 < n && src.byte(close_br + 1u64) == '(' {
+                let close_p = md_paren_end(src, close_br + 2u64)
+                if close_p < n {
+                    let pre: view str = src[start..i]
+                    push_text_span(mut out, pre.to_owned(), .Text)
+                    let lbl = src[open..close_br].clone()
+                    let dest = src[close_br + 2u64..close_p].clone()
+                    if image {
+                        out.push(md_image_span(lbl, dest))
+                    } else {
+                        let (url, _title) = md_destination(dest)
+                        let parts = md_inlines(lbl.trim(), depth + 1u64)
+                        let only_images = md_images_only(parts)
+                        for part in parts {
+                            if only_images && part.kind != .Image { continue }
+                            let linked = part.clone()
+                            linked.target = url.clone()
+                            if linked.kind == .Text { linked.kind = .Link }
+                            out.push(linked)
+                        }
+                    }
+                    i = close_p + 1u64
+                    start = i
+                    continue
+                }
+            }
+            if image {
+                i += 1u64
+                continue
+            }
+        }
+        // Autolinks https:// / http://
+        if b == 'h' {
+            let tail: view str = src[i..]
+            if tail.starts_with("https://") || tail.starts_with("http://") {
+                let end = i
+                while end < n && src.byte(end) > 32u8 && src.byte(end) != '>' && src.byte(end) != '<' && src.byte(end) != ')' {
+                    end += 1u64
+                }
+                while end > i && (src.byte(end - 1u64) == '.' || src.byte(end - 1u64) == ',' || src.byte(end - 1u64) == ';') {
+                    end -= 1u64
+                }
+                let pre: view str = src[start..i]
+                push_text_span(mut out, pre.to_owned(), .Text)
+                let url_v: view str = src[i..end]
+                let url_s = url_v.to_owned()
+                out.push(MdSpan { kind: .Link, text: url_s.clone(), target: url_s })
+                i = end
+                start = i
+                continue
+            }
+        }
+        // Inline formatting markers: *, _, `, ~, =, $, :
+        if b == '*' || b == '_' || b == '`' || b == '~' || b == '=' || b == '$' || b == ':' {
+            let count: u64 = 1u64
+            if b != '$' && b != ':' && b != '`' {
+                while count < 3u64 && i + count < n && src.byte(i + count) == b {
+                    count += 1u64
+                }
+            }
+            if (b == '~' || b == '=') && count != 2u64 {
+                i += count
+                continue
+            }
+            if b == '_' && i > 0u64 && src.byte(i - 1u64) > 32u8 && src.byte(i - 1u64) != '(' {
+                i += count
+                continue
+            }
+            let a = i + count
+            let mark_v: view str = src[i..a]
+            let mark = mark_v.to_owned()
+            if (try src.find_from(mark, a)) is .Ok(close) {
+                if close > a {
+                    let inner_v: view str = src[a..close]
+                    let inner = inner_v.to_owned()
+                    if b == ':' && !md_emoji_name(inner) {
+                        i += 1u64
+                        continue
+                    }
+                    // "$5 and $10" is money, not math.
+                    if b == '$' && (src.byte(a) <= 32u8 || src.byte(close - 1u64) <= 32u8) {
+                        i += 1u64
+                        continue
+                    }
+                    let pre: view str = src[start..i]
+                    push_text_span(mut out, pre.to_owned(), .Text)
+                    if b == ':' {
+                        let gl = md_emoji_glyph(inner) ?? ":${inner}:"
+                        push_text_span(mut out, gl, .Text)
+                    } else if b == '$' {
+                        let svg = md_math_svg(inner, false) ?? ""
+                        out.push(MdSpan { kind: .Math, text: inner, svg })
+                    } else if b == '`' {
+                        push_text_span(mut out, inner, .Code)
+                    } else if depth < 5u64 {
+                        let kind: MdSpanKind = if b == '=' {
+                            .Mark
+                        } else if b == '~' {
+                            .Strike
+                        } else if count == 3u64 {
+                            .BoldItalic
+                        } else if count == 2u64 {
+                            .Bold
+                        } else {
+                            .Italic
+                        }
+                        for part in md_inlines(inner, depth + 1u64) {
+                            let styled = part.clone()
+                            if kind == .Bold || kind == .BoldItalic { styled.bold = true }
+                            if kind == .Italic || kind == .BoldItalic { styled.italic = true }
+                            if kind == .Strike { styled.strike = true }
+                            if styled.kind == .Text && styled.text != "\n" { styled.kind = kind }
+                            out.push(styled)
+                        }
+                    } else {
+                        push_text_span(mut out, inner, .Text)
+                    }
+                    i = close + count
+                    start = i
+                    continue
+                }
+            }
+            i += count
+            continue
+        }
+        i += 1u64
+    }
+    let tail_v: view str = src[start..n]
+    push_text_span(mut out, tail_v.to_owned(), .Text)
+    out
+}
+
+/// A paragraph made of pictures (a badge row, a lone screenshot) lays out as pictures.
+priv fn md_paragraph(move spans: Vec<MdSpan>) -> MdBlock {
+    if md_images_only(spans) {
+        let items: Vec<MdSpan> = []
+        for sp in spans {
+            if sp.kind == .Image { items.push(sp.clone()) }
+        }
+        return .Images { items }
+    }
+    .Paragraph { spans }
+}
+
+priv fn plain_spans_text(spans: Vec<MdSpan>) -> str {
+    let buf = std.bytes.Bytes.new()
+    for sp in spans {
+        if sp.kind != .Image { buf.push_str(sp.text) }
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn count_words(src: str) -> u64 {
+    let words: u64 = 0u64
+    let in_word = false
+    for i in 0u64..src.len() {
+        let b = src.byte(i)
+        let ws = b == ' ' || b == '\n' || b == '\r' || b == '\t'
+        if ws {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            words += 1u64
+        }
+    }
+    words
+}
+
+priv fn parse_pipe_cells_raw(row: str) -> Vec<str> {
+    let t = row.trim()
+    let s: view str = if t.starts_with("|") { t[1u64..] } else { t[..] }
+    let s2: view str = if s.ends_with("|") && s.len() > 0u64 { s[..s.len() - 1u64] } else { s }
+    let parts = s2.to_owned().split("|")
+    let out: Vec<str> = []
+    for p in parts {
+        out.push(p.trim())
+    }
+    out
+}
+
+priv fn is_table_sep_row(row: str) -> bool {
+    if !row.contains("|") || !row.contains("-") {
+        return false
+    }
+    let cells = parse_pipe_cells_raw(row)
+    if cells.is_empty() {
+        return false
+    }
+    for c in cells {
+        if c.is_empty() {
+            return false
+        }
+        let has_dash = false
+        for i in 0u64..c.len() {
+            let b = c.byte(i)
+            if b == '-' {
+                has_dash = true
+            } else if b != ':' && b != ' ' {
+                return false
+            }
+        }
+        if !has_dash {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_table_alignments(sep_row: str) -> Vec<str> {
+    let cells = parse_pipe_cells_raw(sep_row)
+    let out: Vec<str> = []
+    for c in cells {
+        if c.starts_with(":") && c.ends_with(":") {
+            out.push("c")
+        } else if c.ends_with(":") {
+            out.push("r")
+        } else {
+            out.push("l")
+        }
+    }
+    out
+}
+
+priv fn parse_frontmatter(lines: Vec<str>) -> (Vec<MdPropRow>, u64) {
+    let props: Vec<MdPropRow> = []
+    if lines.len() < 3u64 {
+        return (props, 0u64)
+    }
+    let first = lines[0].trim()
+    if first != "---" && first != "\u{feff}---" {
+        return (props, 0u64)
+    }
+    let close_ix: Option<u64> = .None
+    for i in 1u64..lines.len() {
+        let t = lines[i].trim()
+        if t == "---" || t == "..." {
+            close_ix = .Some(i)
+            break
+        }
+    }
+    let .Some(end_ix) = close_ix else { return (props, 0u64) }
+    for i in 1u64..end_ix {
+        let raw = lines[i]
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let indent: u64 = 0u64
+        while indent < raw.len() && raw.byte(indent) == ' ' {
+            indent += 1u64
+        }
+        let depth = indent / 2u64
+        if (try trimmed.find(":")) is .Ok(col) {
+            let k_s = trimmed[..col].trim()
+            let v_s = trimmed[col + 1u64..].trim().replace("\"", "")
+            props.push(MdPropRow {
+                key: k_s,
+                value: v_s,
+                depth,
+            })
+        } else if trimmed.starts_with("- ") {
+            let vv: view str = trimmed[2u64..]
+            props.push(MdPropRow {
+                key: "•",
+                value: vv.trim(),
+                depth: depth + 1u64,
+            })
+        }
+    }
+    if props.is_empty() {
+        return (props, 0u64)
+    }
+    (props, end_ix + 1u64)
+}
+
+pub fn parse_markdown_doc(src: str) -> MdParsedDoc {
+    let norm = src.replace("\r\n", "\n")
+    let raw_lines = norm.split("\n")
+    let (props, start_line) = parse_frontmatter(raw_lines)
+    let source = md_prepare_lines(move raw_lines, start_line)
+    let lines = source.lines.clone()
+    let centered: Vec<bool> = []
+    let centering = false
+
+    let blocks: Vec<MdBlock> = []
+    let headings: Vec<cp.core.MarkdownHeading> = []
+    let i = start_line
+    let n = lines.len()
+
+    while i < n {
+        while centered.len() < blocks.len() { centered.push(centering) }
+        centering = source.centered[i]
+        let raw = lines[i]
+        let trimmed = raw.trim()
+
+        if trimmed.is_empty() {
+            i += 1u64
+            continue
+        }
+
+        // Thematic rule
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            blocks.push(.Rule)
+            i += 1u64
+            continue
+        }
+
+        // Fenced code or Mermaid diagram or $$ block math
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") || trimmed == "$$$$" {
+            let is_math = trimmed == "$$$$"
+            let fence = if is_math { "$$$$" } else if trimmed.starts_with("~~~") { "~~~" } else { "```" }
+            let info_v: view str = trimmed[fence.len()..]
+            let lang = info_v.trim().split(" ")[0].clone()
+            let end = i + 1u64
+            while end < n {
+                let cand = lines[end].trim()
+                if (is_math && cand == "$$$$") || (!is_math && cand.starts_with(fence)) {
+                    break
+                }
+                end += 1u64
+            }
+            let body_buf = std.bytes.Bytes.new()
+            for k in (i + 1u64)..end {
+                if k > i + 1u64 {
+                    body_buf.push_byte('\n')
+                }
+                body_buf.push_str(lines[k])
+            }
+            let body = body_buf.to_str() ?? ""
+            if is_math {
+                let svg = md_math_svg(body, true) ?? ""
+                blocks.push(.MathBlock { source: body, svg })
+            } else if cp.core.ascii_lower(lang) == "mermaid" {
+                let svg = md_diagram_svg(body) ?? ""
+                blocks.push(.Diagram { source: body, svg })
+            } else {
+                blocks.push(.CodeBlock { lang: if lang.is_empty() { "text" } else { lang }, code: body })
+            }
+            i = if end < n { end + 1u64 } else { n }
+            continue
+        }
+
+        // Single-line $$ expr $$
+        if trimmed.len() > 4u64 && trimmed.starts_with("$$$$") && trimmed.ends_with("$$$$") {
+            let inner_v: view str = trimmed[2u64..trimmed.len() - 2u64]
+            let inner = inner_v.trim()
+            let svg = md_math_svg(inner, true) ?? ""
+            blocks.push(.MathBlock { source: inner, svg })
+            i += 1u64
+            continue
+        }
+
+        // Headings # .. ######
+        let h_level: u8 = 0u8
+        while h_level < 6u8 && h_level.to_u64() < trimmed.len() && trimmed.byte(h_level.to_u64()) == '#' {
+            h_level += 1u8
+        }
+        if h_level >= 1u8 && h_level.to_u64() < trimmed.len() && trimmed.byte(h_level.to_u64()) == ' ' {
+            let text_v: view str = trimmed[h_level.to_u64() + 1u64..]
+            let spans = parse_md_inlines(text_v.trim())
+            let plain = plain_spans_text(spans)
+            if h_level <= 3u8 && !plain.is_empty() {
+                headings.push(cp.core.MarkdownHeading { level: h_level, title: plain.clone(), line_idx: i })
+            }
+            blocks.push(.Heading { level: h_level, line_idx: i, spans, plain })
+            i += 1u64
+            continue
+        }
+
+        // GFM Table
+        if raw.contains("|") && i + 1u64 < n && is_table_sep_row(lines[i + 1u64]) {
+            let alignments = parse_table_alignments(lines[i + 1u64])
+            let hdr_raw = parse_pipe_cells_raw(raw)
+            let header: Vec<Vec<MdSpan>> = []
+            for hc in hdr_raw {
+                header.push(parse_md_inlines(hc))
+            }
+            let rows: Vec<MdTableRow> = []
+            let r_ix = i + 2u64
+            while r_ix < n && lines[r_ix].contains("|") && !lines[r_ix].trim().is_empty() {
+                let row_raw = parse_pipe_cells_raw(lines[r_ix])
+                let row_cells: Vec<Vec<MdSpan>> = []
+                for rc in row_raw {
+                    row_cells.push(parse_md_inlines(rc))
+                }
+                rows.push(MdTableRow { cells: row_cells })
+                r_ix += 1u64
+            }
+            blocks.push(.Table { alignments, header, rows })
+            i = r_ix
+            continue
+        }
+
+        // GitHub Alert (> [!TIP] ...) or Quote (> ...)
+        if trimmed.starts_with(">") {
+            let first_body: view str = if trimmed.starts_with("> ") { trimmed[2u64..] } else { trimmed[1u64..] }
+            let fb = first_body.trim()
+            let alert_kind = ""
+            let kinds: [str; 5] = ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"]
+            for ki in 0u64..5u64 {
+                if fb == "[!${kinds[ki]}]" {
+                    alert_kind = kinds[ki].clone()
+                    break
+                }
+            }
+            if !alert_kind.is_empty() {
+                let body_lines: Vec<Vec<MdSpan>> = []
+                let q_ix = i + 1u64
+                while q_ix < n && lines[q_ix].trim().starts_with(">") {
+                    let qt = lines[q_ix].trim()
+                    let qb: view str = if qt.starts_with("> ") { qt[2u64..] } else { qt[1u64..] }
+                    body_lines.push(parse_md_inlines(qb.trim()))
+                    q_ix += 1u64
+                }
+                blocks.push(.Alert { kind: alert_kind, body_lines })
+                i = q_ix
+                continue
+            }
+            let q_buf = std.bytes.Bytes.new()
+            let q_ix = i
+            while q_ix < n && lines[q_ix].trim().starts_with(">") {
+                let qt = lines[q_ix].trim()
+                let qb: view str = if qt.starts_with("> ") { qt[2u64..] } else { qt[1u64..] }
+                if !q_buf.is_empty() {
+                    q_buf.push_byte(' ')
+                }
+                q_buf.push_str(qb.trim())
+                q_ix += 1u64
+            }
+            blocks.push(.Quote { spans: parse_md_inlines(q_buf.to_str() ?? "") })
+            i = q_ix
+            continue
+        }
+
+        // Leading indentation for lists & tasks
+        let indent: u64 = 0u64
+        while indent < raw.len() && raw.byte(indent) == ' ' {
+            indent += 1u64
+        }
+        let rest_v: view str = raw[indent..]
+        let rest = rest_v.to_owned()
+
+        if rest.starts_with("- [ ] ") || rest.starts_with("* [ ] ") || rest.starts_with("- [x] ") || rest.starts_with("- [X] ") || rest.starts_with("* [x] ") {
+            let checked = rest.byte(3u64) == 'x' || rest.byte(3u64) == 'X'
+            let txt_v: view str = rest[6u64..]
+            blocks.push(.TaskItem { indent: indent / 2u64, checked, line_idx: i, spans: parse_md_inlines(txt_v.to_owned()) })
+            i += 1u64
+            continue
+        }
+
+        if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
+            let txt_v: view str = rest[2u64..]
+            blocks.push(.BulletItem { indent: indent / 2u64, spans: parse_md_inlines(txt_v.to_owned()) })
+            i += 1u64
+            continue
+        }
+
+        // Ordered list ("1. foo")
+        let dig: u64 = 0u64
+        while dig < rest.len() && rest.byte(dig) >= '0' && rest.byte(dig) <= '9' {
+            dig += 1u64
+        }
+        if dig > 0u64 && dig + 1u64 < rest.len() && rest.byte(dig) == '.' && rest.byte(dig + 1u64) == ' ' {
+            let num_s: str = rest[..dig].clone()
+            let txt_s: str = rest[dig + 2u64..].clone()
+            blocks.push(.OrderedItem { indent: indent / 2u64, num: num_s, spans: parse_md_inlines(txt_s) })
+            i += 1u64
+            continue
+        }
+
+        // Footnote definition [^id]: ...
+        if trimmed.starts_with("[^") {
+            if (try trimmed.find("]:")) is .Ok(col) {
+                let lbl_s: str = trimmed[2u64..col].clone()
+                let body_s = trimmed[col + 2u64..].trim().clone()
+                blocks.push(.FootnoteDef { label: lbl_s, spans: parse_md_inlines(body_s) })
+                i += 1u64
+                continue
+            }
+        }
+
+        // Paragraph: coalesce consecutive plain lines
+        let p_buf = std.bytes.Bytes.new()
+        let p_ix = i
+        while p_ix < n {
+            let ln = lines[p_ix]
+            let lt = ln.trim()
+            if lt.is_empty()
+                || lt.starts_with("#")
+                || lt.starts_with(">")
+                || lt.starts_with("```")
+                || lt.starts_with("~~~")
+                || lt == "$$$$"
+                || lt == "---"
+                || lt == "***"
+                || lt.starts_with("- ")
+                || lt.starts_with("* ")
+                || lt.starts_with("+ ")
+            {
+                break
+            }
+            if !p_buf.is_empty() {
+                p_buf.push_byte(' ')
+            }
+            p_buf.push_str(lt)
+            p_ix += 1u64
+        }
+        if p_ix == i {
+            blocks.push(md_paragraph(parse_md_inlines(trimmed)))
+            i += 1u64
+        } else {
+            blocks.push(md_paragraph(parse_md_inlines(p_buf.to_str() ?? "")))
+            i = p_ix
+        }
+    }
+
+    while centered.len() < blocks.len() { centered.push(centering) }
+    let words = count_words(src)
+    let read_mins = std.num.max(1u64, (words + 219u64) / 220u64)
+    MdParsedDoc { props, blocks, headings, word_count: words, read_mins, centered }
+}

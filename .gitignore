@@ -1,0 +1,14 @@
+.blood/
+.aorta_ref/
+build/
+dist/
+qa/artifacts/*
+!qa/artifacts/spec/
+*.log
+*.p12
+*.p8
+*.pem
+.env*
+.DS_Store
+__pycache__/
+*.pyc

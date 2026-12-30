@@ -1,0 +1,540 @@
+namespace cp.core
+
+/// Pure local-time zone representation (parsed from TZif v2/v3 `/etc/localtime` or a fixed offset)
+/// so pure UI draw paths can format dates in local time including daylight saving without ambient I/O.
+@derive(Eq, Show)
+pub struct LocalTimeZone {
+    pub transitions: Vec<i64> = []
+    pub trans_offsets: Vec<i64> = []
+    pub initial_offset_s: i64 = 0i64
+    pub posix_tz: str = ""
+    pub valid: bool = false
+}
+
+priv fn read_u32_be(data: [u8], pos: u64) -> u64 {
+    let b0 = data[pos].to_u64()
+    let b1 = data[pos + 1u64].to_u64()
+    let b2 = data[pos + 2u64].to_u64()
+    let b3 = data[pos + 3u64].to_u64()
+    (b0 << 24u64) | (b1 << 16u64) | (b2 << 8u64) | b3
+}
+
+priv fn read_i32_be(data: [u8], pos: u64) -> i64 {
+    let u = read_u32_be(data, pos)
+    if u >= 0x8000_0000u64 {
+        u.to_i64() - 0x1_0000_0000i64
+    } else {
+        u.to_i64()
+    }
+}
+
+priv fn read_i64_be(data: [u8], pos: u64) -> i64 {
+    let hi = read_i32_be(data, pos)
+    let lo = read_u32_be(data, pos + 4u64).to_i64()
+    hi * 0x1_0000_0000i64 + lo
+}
+
+priv fn is_tzif_magic(data: [u8], pos: u64) -> bool {
+    pos + 44u64 <= data.len
+        && data[pos] == 'T'
+        && data[pos + 1u64] == 'Z'
+        && data[pos + 2u64] == 'i'
+        && data[pos + 3u64] == 'f'
+}
+
+/// Parses an RFC 8536 TZif v1/v2/v3 binary file (such as `/etc/localtime` on macOS/Linux).
+pub fn LocalTimeZone.from_tzif_bytes(data: [u8]) -> Option<LocalTimeZone> {
+    if !is_tzif_magic(data, 0u64) {
+        return .None
+    }
+    let ver = data[4u64]
+    let v1_isut = read_u32_be(data, 20u64)
+    let v1_isstd = read_u32_be(data, 24u64)
+    let v1_leap = read_u32_be(data, 28u64)
+    let v1_timecnt = read_u32_be(data, 32u64)
+    let v1_typecnt = read_u32_be(data, 36u64)
+    let v1_charcnt = read_u32_be(data, 40u64)
+    if v1_typecnt == 0u64 || v1_timecnt > 10_000u64 || v1_typecnt > 1_000u64 {
+        return .None
+    }
+
+    let v1_body_len = v1_timecnt * 5u64 + v1_typecnt * 6u64 + v1_charcnt + v1_leap * 8u64 + v1_isstd + v1_isut
+    let hdr_pos = 0u64
+    let is_v2 = false
+    if (ver == '2' || ver == '3') && 44u64 + v1_body_len + 44u64 <= data.len {
+        let cand = 44u64 + v1_body_len
+        if is_tzif_magic(data, cand) {
+            hdr_pos = cand
+            is_v2 = true
+        }
+    }
+
+    let isut = read_u32_be(data, hdr_pos + 20u64)
+    let isstd = read_u32_be(data, hdr_pos + 24u64)
+    let leap = read_u32_be(data, hdr_pos + 28u64)
+    let timecnt = read_u32_be(data, hdr_pos + 32u64)
+    let typecnt = read_u32_be(data, hdr_pos + 36u64)
+    let charcnt = read_u32_be(data, hdr_pos + 40u64)
+    if typecnt == 0u64 || timecnt > 10_000u64 || typecnt > 1_000u64 {
+        return .None
+    }
+
+    let time_sz: u64 = if is_v2 { 8u64 } else { 4u64 }
+    let leap_sz: u64 = if is_v2 { 12u64 } else { 8u64 }
+    let body_start = hdr_pos + 44u64
+    let idx_start = body_start + timecnt * time_sz
+    let types_start = idx_start + timecnt
+    let chars_start = types_start + typecnt * 6u64
+    let footer_start = chars_start + charcnt + leap * leap_sz + isstd + isut
+    if footer_start > data.len {
+        return .None
+    }
+
+    let type_offs: Vec<i64> = []
+    for ti in 0u64..typecnt {
+        type_offs.push(read_i32_be(data, types_start + ti * 6u64))
+    }
+
+    let transitions: Vec<i64> = []
+    let trans_offsets: Vec<i64> = []
+    for i in 0u64..timecnt {
+        let t_sec = if is_v2 {
+            read_i64_be(data, body_start + i * 8u64)
+        } else {
+            read_i32_be(data, body_start + i * 4u64)
+        }
+        let type_idx = data[idx_start + i].to_u64()
+        let off = if type_idx < type_offs.len() { type_offs[type_idx] } else { type_offs[0] }
+        transitions.push(t_sec)
+        trans_offsets.push(off)
+    }
+
+    let posix_tz = ""
+    if is_v2 && footer_start + 2u64 <= data.len {
+        let f_start = footer_start
+        while f_start < data.len && (data[f_start] == '\n' || data[f_start] == '\r') {
+            f_start += 1u64
+        }
+        let f_end = f_start
+        while f_end < data.len && data[f_end] != '\n' && data[f_end] != '\r' && data[f_end] != 0u8 {
+            f_end += 1u64
+        }
+        if f_end > f_start {
+            posix_tz = std.text.from_utf8_lossy(data[f_start..f_end]).trim()
+        }
+    }
+
+    .Some(LocalTimeZone {
+        transitions,
+        trans_offsets,
+        initial_offset_s: type_offs[0],
+        posix_tz,
+        valid: true,
+    })
+}
+
+pub fn LocalTimeZone.from_fixed_offset(offset_s: i64) -> LocalTimeZone {
+    LocalTimeZone {
+        transitions: [],
+        trans_offsets: [],
+        initial_offset_s: offset_s,
+        posix_tz: "",
+        valid: true,
+    }
+}
+
+priv fn parse_tz_name_end(s: str, start: u64) -> u64 {
+    let n = s.len()
+    if start >= n {
+        return start
+    }
+    if s.byte(start) == '<' {
+        let i = start + 1u64
+        while i < n && s.byte(i) != '>' {
+            i += 1u64
+        }
+        return if i < n { i + 1u64 } else { n }
+    }
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn parse_uint_prefix(s: str, start: u64) -> (Option<i64>, u64) {
+    let n = s.len()
+    let i = start
+    let val = 0i64
+    let digits = 0u64
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        val = val * 10i64 + (s.byte(i) - '0').to_i64()
+        i += 1u64
+        digits += 1u64
+    }
+    if digits == 0u64 { (.None, start) } else { (.Some(val), i) }
+}
+
+/// Parses POSIX HH[:MM[:SS]] with optional +/- sign into seconds.
+priv fn parse_posix_hms(s: str, start: u64) -> (Option<i64>, u64) {
+    let n = s.len()
+    if start >= n {
+        return (.None, start)
+    }
+    let i = start
+    let sign = 1i64
+    if s.byte(i) == '-' {
+        sign = -1i64
+        i += 1u64
+    } else if s.byte(i) == '+' {
+        i += 1u64
+    }
+    let (h_opt, i1) = parse_uint_prefix(s, i)
+    let .Some(hh) = h_opt else {
+        return (.None, start)
+    }
+    let mm = 0i64
+    let ss = 0i64
+    let cur = i1
+    if cur < n && s.byte(cur) == ':' {
+        let (m_opt, i2) = parse_uint_prefix(s, cur + 1u64)
+        if m_opt is .Some(m) {
+            mm = m
+            cur = i2
+            if cur < n && s.byte(cur) == ':' {
+                let (s_opt, i3) = parse_uint_prefix(s, cur + 1u64)
+                if s_opt is .Some(sec) {
+                    ss = sec
+                    cur = i3
+                }
+            }
+        }
+    }
+    (.Some(sign * (hh * 3600i64 + mm * 60i64 + ss)), cur)
+}
+
+@derive(Copy)
+priv struct PosixMonthRule {
+    month: u8
+    week: u8
+    weekday: u8
+    time_s: i64
+}
+
+priv fn parse_posix_m_rule(rule: str) -> Option<PosixMonthRule> {
+    if rule.len() < 6u64 || rule.byte(0u64) != 'M' {
+        return .None
+    }
+    let (m_opt, i1) = parse_uint_prefix(rule, 1u64)
+    let .Some(m) = m_opt else { return .None }
+    if i1 >= rule.len() || rule.byte(i1) != '.' { return .None }
+    let (w_opt, i2) = parse_uint_prefix(rule, i1 + 1u64)
+    let .Some(w) = w_opt else { return .None }
+    if i2 >= rule.len() || rule.byte(i2) != '.' { return .None }
+    let (d_opt, i3) = parse_uint_prefix(rule, i2 + 1u64)
+    let .Some(d) = d_opt else { return .None }
+    if m < 1i64 || m > 12i64 || w < 1i64 || w > 5i64 || d < 0i64 || d > 6i64 {
+        return .None
+    }
+    let time_s = 7200i64
+    if i3 < rule.len() && rule.byte(i3) == '/' {
+        let (t_opt, _) = parse_posix_hms(rule, i3 + 1u64)
+        if t_opt is .Some(t) {
+            time_s = t
+        }
+    }
+    .Some(PosixMonthRule {
+        month: m.to_u8(),
+        week: w.to_u8(),
+        weekday: d.to_u8(),
+        time_s,
+    })
+}
+
+priv fn weekday_sun0(w: std.time.Weekday) -> i64 {
+    match w {
+        .Sun => 0i64
+        .Mon => 1i64
+        .Tue => 2i64
+        .Wed => 3i64
+        .Thu => 4i64
+        .Fri => 5i64
+        .Sat => 6i64
+    }
+}
+
+priv fn rule_transition_utc_sec(year: i32, r: PosixMonthRule, pre_offset_s: i64) -> Option<i64> {
+    let .Some(month) = std.time.Month.check(r.month) else { return .None }
+    let .Some(day1) = std.time.Day.check(1u8) else { return .None }
+    let first = try { std.time.date(year, month, day1)? } catch { std.Malformed { .. } => return .None }
+    let first_dow = weekday_sun0(std.time.weekday(first))
+    let want_dow = r.weekday.to_i64()
+    let delta = (want_dow - first_dow + 7i64) % 7i64
+    let day_num = 1i64 + delta + (r.week.to_i64() - 1i64) * 7i64
+    let dim = std.time.days_in_month(year, month).to_i64()
+    if day_num > dim {
+        day_num -= 7i64
+    }
+    if day_num < 1i64 || day_num > dim {
+        return .None
+    }
+    let .Some(day_ok) = std.time.Day.check(day_num.to_u8()) else { return .None }
+    let target_date = try { std.time.date(year, month, day_ok)? } catch { std.Malformed { .. } => return .None }
+    let days = std.time.days_from_civil(target_date)
+    .Some(days * 86400i64 + r.time_s - pre_offset_s)
+}
+
+/// Evaluates a POSIX TZ string (e.g. `EST5EDT,M3.2.0,M11.1.0`) at `ts_sec` (UTC seconds).
+/// Returns seconds east of UTC.
+pub fn posix_tz_offset_at(posix_tz: str, ts_sec: i64) -> Option<i64> {
+    let s = posix_tz.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let i1 = parse_tz_name_end(s, 0u64)
+    if i1 == 0u64 {
+        return .None
+    }
+    let (std_west_opt, i2) = parse_posix_hms(s, i1)
+    let .Some(std_west) = std_west_opt else {
+        return .None
+    }
+    let std_off = -std_west
+    if i2 >= s.len() {
+        return .Some(std_off)
+    }
+    let i3 = parse_tz_name_end(s, i2)
+    if i3 == i2 {
+        return .Some(std_off)
+    }
+    let dst_off = std_off + 3600i64
+    let cur = i3
+    if cur < s.len() && s.byte(cur) != ',' {
+        let (dst_west_opt, i4) = parse_posix_hms(s, cur)
+        if dst_west_opt is .Some(dw) {
+            dst_off = -dw
+            cur = i4
+        }
+    }
+    if cur >= s.len() || s.byte(cur) != ',' {
+        return .Some(std_off)
+    }
+    let rest: view str = s[cur + 1u64..]
+    let rest_owned = rest.to_owned()
+    let .Ok(comma) = try rest_owned.find(",") else {
+        return .Some(std_off)
+    }
+    let start_str = {
+        let start_part: view str = rest_owned[..comma]
+        start_part.to_owned()
+    }
+    let end_str = {
+        let end_part: view str = rest_owned[comma + 1u64..]
+        end_part.to_owned()
+    }
+    let .Some(start_r) = parse_posix_m_rule(start_str) else {
+        return .Some(std_off)
+    }
+    let .Some(end_r) = parse_posix_m_rule(end_str) else {
+        return .Some(std_off)
+    }
+
+    let approx_dt = std.time.at_offset(std.time.Timestamp { ns: ts_sec * 1_000_000_000i64 }, std_off)
+    let year = approx_dt.date.year
+    let .Some(start_utc) = rule_transition_utc_sec(year, start_r, std_off) else {
+        return .Some(std_off)
+    }
+    let .Some(end_utc) = rule_transition_utc_sec(year, end_r, dst_off) else {
+        return .Some(std_off)
+    }
+    let in_dst = if start_utc <= end_utc {
+        ts_sec >= start_utc && ts_sec < end_utc
+    } else {
+        ts_sec >= start_utc || ts_sec < end_utc
+    }
+    .Some(if in_dst { dst_off } else { std_off })
+}
+
+/// Returns the local UTC offset (seconds east of UTC, including DST) for `ts_ns`.
+pub fn LocalTimeZone.offset_at(tz: LocalTimeZone, ts_ns: i64) -> i64 {
+    if !tz.valid {
+        return 0i64
+    }
+    let ts_sec = std.i64.div_floor(ts_ns, 1_000_000_000i64)
+    let n = tz.transitions.len()
+    if n == 0u64 {
+        if !tz.posix_tz.is_empty() {
+            if posix_tz_offset_at(tz.posix_tz, ts_sec) is .Some(off) {
+                return off
+            }
+        }
+        return tz.initial_offset_s
+    }
+    if ts_sec < tz.transitions[0] {
+        return tz.initial_offset_s
+    }
+    if ts_sec >= tz.transitions[n - 1u64] {
+        if !tz.posix_tz.is_empty() {
+            if posix_tz_offset_at(tz.posix_tz, ts_sec) is .Some(off) {
+                return off
+            }
+        }
+        return tz.trans_offsets[n - 1u64]
+    }
+    let lo = 0u64
+    let hi = n
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if tz.transitions[mid] <= ts_sec {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    tz.trans_offsets[lo]
+}
+
+priv fn tz_matches_clock(tz: LocalTimeZone) -> bool needs { std.sys.Clock } {
+    // Verify both winter (Jan 15 2026) and summer (Jul 15 2026) so $TZ overrides are respected.
+    let winter_ns: i64 = 1_768_478_400i64 * 1_000_000_000i64
+    let summer_ns: i64 = 1_784_116_800i64 * 1_000_000_000i64
+    let cw = std.sys.Clock.zone_offset(std.time.Timestamp { ns: winter_ns }) catch { std.sys.IoError { .. } => return true }
+    let cs = std.sys.Clock.zone_offset(std.time.Timestamp { ns: summer_ns }) catch { std.sys.IoError { .. } => return true }
+    tz.offset_at(winter_ns) == cw && tz.offset_at(summer_ns) == cs
+}
+
+/// Loads local timezone from `/etc/localtime` without needing `Clock` (falls back to UTC).
+pub fn LocalTimeZone.load_from_etc() -> LocalTimeZone needs { std.sys.Fs } {
+    if (try std.sys.Fs.read("/etc/localtime")) is .Ok(raw) {
+        if LocalTimeZone.from_tzif_bytes(raw.view_of()) is .Some(tz) {
+            return tz
+        }
+    }
+    LocalTimeZone.from_fixed_offset(0i64)
+}
+
+/// Loads the system's local timezone (including full DST transition rules).
+pub fn LocalTimeZone.load_system() -> LocalTimeZone needs { std.sys.Fs, std.sys.Clock } {
+    if (try std.sys.Fs.read("/etc/localtime")) is .Ok(raw) {
+        if LocalTimeZone.from_tzif_bytes(raw.view_of()) is .Some(tz) {
+            if tz_matches_clock(tz) {
+                return tz
+            }
+        }
+    }
+    let now_t = std.sys.Clock.wall()
+    let off = std.sys.Clock.zone_offset(now_t) catch { std.sys.IoError { .. } => 0i64 }
+    LocalTimeZone.from_fixed_offset(off)
+}
+
+priv fn local_month_abbrev(m: std.time.Month) -> str {
+    std.time.month_short(m)
+}
+
+/// Formats `ts_ns` as "Mon D, YYYY" using the supplied UTC offset in seconds.
+pub fn format_date_ns_with_offset(ts_ns: i64, offset_s: i64) -> str {
+    if ts_ns <= 0i64 {
+        return "--"
+    }
+    let dt = std.time.at_offset(std.time.Timestamp { ns: ts_ns }, offset_s)
+    "${local_month_abbrev(dt.date.month)} ${dt.date.day.to_u64()}, ${dt.date.year}"
+}
+
+/// Formats `ts_ns` in Finder style ("Today at 2:51 PM", "Yesterday at 9:05 AM", "Dec 28, 2026 at 2:51 PM")
+/// using explicit UTC offsets for `ts_ns` and `now_ns` so DST differences across dates stay exact.
+pub fn format_finder_date_ns_with_offset(ts_ns: i64, now_ns: i64, ts_offset_s: i64, now_offset_s: i64) -> str {
+    if ts_ns <= 0i64 {
+        return "--"
+    }
+    let dt = std.time.at_offset(std.time.Timestamp { ns: ts_ns }, ts_offset_s)
+    let hour24 = dt.time.hour.to_u64()
+    let minute = dt.time.minute.to_u64()
+    let ampm = if hour24 >= 12u64 { "PM" } else { "AM" }
+    let hour12 = hour24 % 12u64
+    if hour12 == 0u64 {
+        hour12 = 12u64
+    }
+    let min_str = if minute < 10u64 { "0${minute}" } else { "${minute}" }
+    let time_str = "${hour12}:${min_str} ${ampm}"
+    if now_ns > 0i64 {
+        let now_dt = std.time.at_offset(std.time.Timestamp { ns: now_ns }, now_offset_s)
+        let days = std.time.days_from_civil(dt.date)
+        let now_days = std.time.days_from_civil(now_dt.date)
+        if days == now_days {
+            return "Today at ${time_str}"
+        }
+        if days + 1i64 == now_days {
+            return "Yesterday at ${time_str}"
+        }
+    }
+    "${local_month_abbrev(dt.date.month)} ${dt.date.day.to_u64()}, ${dt.date.year} at ${time_str}"
+}
+
+/// Formats `ts_ns` as "Mon D, YYYY" in the host's local timezone (including DST at `ts_ns`).
+pub fn format_date_ns_local(ts_ns: i64) -> str needs { std.sys.Clock } {
+    if ts_ns <= 0i64 {
+        return "--"
+    }
+    let off = std.sys.Clock.zone_offset(std.time.Timestamp { ns: ts_ns }) catch { std.sys.IoError { .. } => 0i64 }
+    format_date_ns_with_offset(ts_ns, off)
+}
+
+/// Formats `ts_ns` in Finder style in the host's local timezone (including DST at both `ts_ns` and `now_ns`).
+pub fn format_finder_date_ns_local(ts_ns: i64, now_ns: i64) -> str needs { std.sys.Clock } {
+    if ts_ns <= 0i64 {
+        return "--"
+    }
+    let ts_off = std.sys.Clock.zone_offset(std.time.Timestamp { ns: ts_ns }) catch { std.sys.IoError { .. } => 0i64 }
+    let now_off = if now_ns > 0i64 {
+        std.sys.Clock.zone_offset(std.time.Timestamp { ns: now_ns }) catch { std.sys.IoError { .. } => ts_off }
+    } else {
+        ts_off
+    }
+    format_finder_date_ns_with_offset(ts_ns, now_ns, ts_off, now_off)
+}
+
+/// Formats `ts_ns` as "Mon D, YYYY" using a preloaded `LocalTimeZone` (pure, for UI draw paths).
+pub fn format_date_ns_in_tz(ts_ns: i64, tz: LocalTimeZone) -> str {
+    if ts_ns <= 0i64 {
+        return "--"
+    }
+    format_date_ns_with_offset(ts_ns, tz.offset_at(ts_ns))
+}
+
+/// Formats `ts_ns` in Finder style using a preloaded `LocalTimeZone` (pure, for UI draw paths).
+pub fn format_finder_date_ns_in_tz(ts_ns: i64, now_ns: i64, tz: LocalTimeZone) -> str {
+    if ts_ns <= 0i64 {
+        return "--"
+    }
+    let ts_off = tz.offset_at(ts_ns)
+    let now_off = if now_ns > 0i64 { tz.offset_at(now_ns) } else { ts_off }
+    format_finder_date_ns_with_offset(ts_ns, now_ns, ts_off, now_off)
+}
+
+/// Formats relative timestamps using a preloaded `LocalTimeZone` for dates older than 2 days.
+pub fn format_relative_ns_in_tz(ts_ns: i64, now_ns: i64, tz: LocalTimeZone) -> str {
+    if ts_ns <= 0i64 {
+        return "—"
+    }
+    let ts_s = ts_ns / 1_000_000_000i64
+    let now_s = now_ns / 1_000_000_000i64
+    let diff = now_s - ts_s
+    if diff < 60i64 {
+        return "just now"
+    }
+    if diff < 3600i64 {
+        return "${diff / 60i64} min ago"
+    }
+    if diff < 86400i64 {
+        return "${diff / 3600i64} hr ago"
+    }
+    if diff < 172800i64 {
+        return "yesterday"
+    }
+    format_date_ns_in_tz(ts_ns, tz)
+}

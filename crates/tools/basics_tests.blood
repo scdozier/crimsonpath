@@ -1,0 +1,173 @@
+namespace cp.tools
+
+test "APFS plist parser extracts measured boot container and system volume sizes without inventing snapshots" {
+    let sample = """
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Containers</key>
+	<array>
+		<dict>
+			<key>CapacityCeiling</key>
+			<integer>524288000</integer>
+			<key>CapacityFree</key>
+			<integer>500000000</integer>
+			<key>Volumes</key>
+			<array>
+				<dict>
+					<key>CapacityInUse</key>
+					<integer>6000000</integer>
+					<key>Name</key>
+					<string>iSCPreboot</string>
+					<key>Roles</key>
+					<array>
+						<string>Preboot</string>
+					</array>
+				</dict>
+			</array>
+		</dict>
+		<dict>
+			<key>CapacityCeiling</key>
+			<integer>500000000000</integer>
+			<key>CapacityFree</key>
+			<integer>150000000000</integer>
+			<key>PhysicalStores</key>
+			<array>
+				<dict>
+					<key>Size</key>
+					<integer>500000000000</integer>
+				</dict>
+			</array>
+			<key>Volumes</key>
+			<array>
+				<dict>
+					<key>CapacityInUse</key>
+					<integer>300000000000</integer>
+					<key>Name</key>
+					<string>Macintosh HD - Data</string>
+					<key>Roles</key>
+					<array>
+						<string>Data</string>
+					</array>
+				</dict>
+				<dict>
+					<key>CapacityInUse</key>
+					<integer>14000000000</integer>
+					<key>Name</key>
+					<string>Macintosh HD</string>
+					<key>Roles</key>
+					<array>
+						<string>System</string>
+					</array>
+				</dict>
+				<dict>
+					<key>CapacityInUse</key>
+					<integer>9000000000</integer>
+					<key>Name</key>
+					<string>Preboot</string>
+					<key>Roles</key>
+					<array>
+						<string>Preboot</string>
+					</array>
+				</dict>
+				<dict>
+					<key>CapacityInUse</key>
+					<integer>2000000000</integer>
+					<key>Name</key>
+					<string>Recovery</string>
+					<key>Roles</key>
+					<array>
+						<string>Recovery</string>
+					</array>
+				</dict>
+				<dict>
+					<key>CapacityInUse</key>
+					<integer>8000000000</integer>
+					<key>Name</key>
+					<string>VM</string>
+					<key>Roles</key>
+					<array>
+						<string>VM</string>
+					</array>
+				</dict>
+				<dict>
+					<key>CapacityInUse</key>
+					<integer>100000000</integer>
+					<key>Name</key>
+					<string>Update</string>
+					<key>Roles</key>
+					<array>
+						<string>Update</string>
+					</array>
+				</dict>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>
+"""
+    let m = parse_apfs_list_plist(sample)
+    assert m.measured
+    assert m.volume_name == "Macintosh HD"
+    assert m.total_bytes == 500_000_000_000u64
+    assert m.free_bytes == 150_000_000_000u64
+    assert m.used_bytes == 350_000_000_000u64
+    assert m.system_bytes == 33_100_000_000u64
+
+    let bd = cp.core.DiskBreakdown {
+        user_files_bytes: 20_000_000_000u64,
+        apps_bytes: 10_000_000_000u64,
+    }
+    apply_measured_disk_breakdown(mut bd, m, 0u64, 0u64)
+    assert bd.system_bytes == 33_100_000_000u64
+    assert bd.snapshots_bytes == 0u64
+    assert bd.other_bytes == 350_000_000_000u64 - 63_100_000_000u64
+
+    // When APFS measurement is unavailable, do not invent system or snapshots — fold into Other.
+    let bd2 = cp.core.DiskBreakdown {
+        user_files_bytes: 100u64,
+        apps_bytes: 50u64,
+    }
+    apply_measured_disk_breakdown(mut bd2, ApfsDiskMeasure {}, 1000u64, 400u64)
+    assert bd2.used_bytes == 600u64
+    assert bd2.system_bytes == 0u64
+    assert bd2.snapshots_bytes == 0u64
+    assert bd2.other_bytes == 450u64
+}
+
+test "npm global JSON without root path resolves sizes via npm root -g" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_npm_root")?
+        defer { tmp.close_quiet() }
+        let mod_root = "${tmp.path()}/lib/node_modules"
+        let scoped_dir = "${mod_root}/@acme/cli"
+        let plain_dir = "${mod_root}/helper"
+        std.sys.Fs.make_dir_all("${scoped_dir}/dist")?
+        std.sys.Fs.make_dir_all(plain_dir)?
+        std.sys.write_text("${scoped_dir}/package.json", "{\"description\":\"Scoped tool\"}")?
+        std.sys.write_text("${scoped_dir}/dist/index.js", "console.log('hello world');")?
+        std.sys.write_text("${plain_dir}/package.json", "{\"description\":\"Plain helper\"}")?
+        std.sys.write_text("${plain_dir}/main.js", "export const x = 42;")?
+
+        // Real npm 11 `npm list -g --depth=0 --json` omits root `path`.
+        let json = "{\"name\":\"lib\",\"dependencies\":{\"@acme/cli\":{\"version\":\"2.1.0\"},\"helper\":{\"version\":\"1.0.0\"}}}"
+        let parsed_root = parse_npm_root_output("npm warn config\n${mod_root}\n")
+        assert parsed_root == mod_root
+
+        let pkgs = parse_npm_global_json_with_root(json, parsed_root, 0i64)
+        assert pkgs.len() == 2u64
+        for p in pkgs {
+            assert p.size_bytes > 0u64
+            assert !p.install_path.is_empty()
+            if p.name == "@acme/cli" {
+                assert p.description == "Scoped tool"
+                assert p.size_bytes == 29u64 + 27u64
+            } else if p.name == "helper" {
+                assert p.description == "Plain helper"
+                assert p.size_bytes == 30u64 + 20u64
+            } else {
+                assert false
+            }
+        }
+    }
+}

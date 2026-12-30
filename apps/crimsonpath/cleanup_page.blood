@@ -1,0 +1,1723 @@
+namespace crimsonpath
+
+// Free Up Space — extra Review cleanup categories & honest off-UI-thread disk bar measurement.
+// Lives next to `apps/crimsonpath/pages.blood`.
+//
+// Added Review categories (never ticked by default, each row states why, Trash + Undo only):
+// - App leftovers (Application Support, Caches, Preferences, Containers; strict bundle ID match)
+// - Apps not opened for 6 months (Spotlight kMDItemLastUsedDate; skip apps with no date)
+// - Screen recordings and large recordings on Desktop, Movies, and Documents
+//
+// Honest disk bar:
+// - Measures Apps and Your files off the UI thread with no 2,000-entry cap, showing "measuring..."
+//   until complete, or folding into Other if unreadable/incomplete. Never shows a truncated count.
+
+shareable extern service CpCleanup {
+    fn set_active_gen(gen: u64) -> i32 = "cp_cleanup_set_active_gen"
+    fn is_active_gen(gen: u64) -> i32 = "cp_cleanup_is_active_gen"
+    fn read_bundle_id(path: [u8], mut out_buf: [u8]) -> i32 = "cp_cleanup_read_bundle_id"
+    fn collect_bundle_ids(roots_nl: [u8], mut out_buf: [u8]) -> i32 = "cp_cleanup_collect_bundle_ids"
+    fn collect_helper_ids(roots_nl: [u8], mut out_buf: [u8]) -> i32 = "cp_cleanup_collect_helper_ids"
+    fn is_bundle_installed_ls(bid: [u8]) -> i32 = "cp_cleanup_is_bundle_installed_ls"
+    fn is_app_running(bid: [u8]) -> i32 = "cp_cleanup_is_app_running"
+    fn spotlight_last_used_ns(path: [u8]) -> i64 = "cp_cleanup_spotlight_last_used_ns"
+    fn is_screen_capture(path: [u8]) -> i32 = "cp_cleanup_is_screen_capture"
+    fn measure_dirs_bytes(dirs_nl: [u8], gen: u64, mut out_bytes: u64, mut out_complete: i32) -> i32 = "cp_cleanup_measure_dirs_bytes"
+    fn docker_probe_socket(
+        home: [u8],
+        allow_system_sock: i32,
+        timeout_ms: i32,
+        mut out_sock: [u8],
+        mut out_bin: [u8],
+        mut out_sock_len: i32,
+        mut out_bin_len: i32,
+    ) -> i32 = "cp_cleanup_docker_probe_socket"
+    fn run_docker_timeout(
+        bin: [u8],
+        sock: [u8],
+        args_nl: [u8],
+        stdin_bytes: [u8],
+        timeout_ms: i32,
+        mut out_buf: [u8],
+        mut out_len: i32,
+    ) -> i32 = "cp_cleanup_run_docker_timeout"
+}
+
+@derive(Eq, Show)
+pub struct CleanFileItem {
+    pub path: str = ""
+    pub name: str = ""
+    pub size_bytes: u64 = 0u64
+    pub modified_ns: i64 = 0i64
+    pub last_used_ns: i64 = 0i64
+    pub kept_path: str = ""
+    pub selected: bool = false
+}
+
+pub struct CleanupRuntime {
+    pub items_by_cand: Map<u64, Vec<CleanFileItem>> = Map.new()
+    pub path_meta: Map<str, (u64, i64, i64)> = Map.new()
+    pub docker_report: cp.tools.DockerCleanReport = cp.tools.DockerCleanReport {}
+    pub docker_bin_path: str = ""
+    pub docker_scanning: bool = false
+    pub docker_deleting: bool = false
+    pub docker_expand_containers: bool = true
+    pub docker_expand_images: bool = true
+    pub docker_expand_cache: bool = false
+    pub docker_confirm_open: bool = false
+    pub docker_delete_pending: bool = false
+    pub pending_docker_cmds: Vec<cp.tools.DockerDeleteCommand> = []
+}
+
+pub struct CleanupReq {
+    pub gen: u64 = 0u64
+    pub home: str = ""
+    pub downloads_dir: str = ""
+    pub now_ns: i64 = 0i64
+    pub fallback_total: u64 = 0u64
+    pub fallback_free: u64 = 0u64
+    pub is_docker_delete: bool = false
+    pub docker_bin: str = ""
+    pub docker_sock: str = ""
+    pub docker_cmds: Vec<cp.tools.DockerDeleteCommand> = []
+}
+
+pub enum CleanupRes {
+    Pass1Base {
+        gen: u64
+        breakdown: cp.core.DiskBreakdown
+        candidates: Vec<cp.core.CleanCandidate>
+    }
+    Pass2Extras {
+        gen: u64
+        extra_candidates: Vec<cp.core.CleanCandidate>
+    }
+    Pass2ItemMeta {
+        gen: u64
+        meta_by_path: Map<str, (u64, i64, i64)>
+    }
+    Pass2Docker {
+        gen: u64
+        report: cp.tools.DockerCleanReport
+        bin_path: str
+    }
+    DockerDeleteDone {
+        gen: u64
+        removed: u64
+        failed: u64
+        report: cp.tools.DockerCleanReport
+        bin_path: str
+    }
+    Pass3Disk {
+        gen: u64
+        apps_bytes: u64
+        apps_complete: bool
+        user_files_bytes: u64
+        user_files_complete: bool
+    }
+}
+
+priv fn cleanup_is_real_user_home(home: str) -> bool {
+    home.starts_with("/Users/") && !home.contains("/qa/artifacts/") && !home.contains("cp2test")
+}
+
+priv fn cleanup_is_extra_category(cat: cp.core.CleanCategory) -> bool {
+    cat == .AppLeftovers || cat == .UnusedApps || cat == .Recordings
+}
+
+priv fn cleanup_recompute_other_bytes(mut bd: cp.core.DiskBreakdown) {
+    let accounted = bd.user_files_bytes + bd.apps_bytes + bd.system_bytes
+    bd.other_bytes = if bd.used_bytes > accounted {
+        bd.used_bytes - accounted
+    } else {
+        0u64
+    }
+}
+
+priv fn cleanup_sort_and_reclaim(mut cands: Vec<cp.core.CleanCandidate>) -> u64 {
+    cands.sort_by { a, b =>
+        if b.total_bytes > a.total_bytes { .Greater }
+        else if b.total_bytes < a.total_bytes { .Less }
+        else if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    }
+    let total = 0u64
+    for c in cands {
+        total += c.total_bytes
+    }
+    total
+}
+
+// ---------- Scheduling & state application ----------
+
+pub fn cleanup_schedule_scan(mut s: AppState) {
+    s.pages.clean_scan_gen += 1u64
+    s.pages.clean_scan_pending = true
+    s.pages.clean_scanning = true
+    s.pages.cleanup.docker_scanning = true
+    s.pages.cleanup.items_by_cand.clear()
+    s.pages.disk_measuring = true
+    s.pages.disk_apps_folded = false
+    s.pages.disk_user_files_folded = false
+
+    // Populate immediate volume total/free/used so the page never shows 0/0 while scanning.
+    if s.disk_breakdown.total_bytes == 0u64 && s.mac_info.disk_total_bytes > 0u64 {
+        let tot = s.mac_info.disk_total_bytes
+        let fr = s.mac_info.disk_free_bytes
+        let used = if tot >= fr { tot - fr } else { 0u64 }
+        s.disk_breakdown.total_bytes = tot
+        s.disk_breakdown.free_bytes = fr
+        s.disk_breakdown.used_bytes = used
+    }
+    // Clear potentially stale Apps/Your files while fresh measurement is in flight.
+    s.disk_breakdown.apps_bytes = 0u64
+    s.disk_breakdown.user_files_bytes = 0u64
+    cleanup_recompute_other_bytes(mut s.disk_breakdown)
+    devtools_schedule_node_modules_scan(mut s)
+}
+
+/// Synchronous fallback used in headless unit tests where the background worker is not started.
+/// Never produces truncated Apps / Your files counts.
+pub fn cleanup_run_sync_fallback(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
+    let (bd, cands) = cp.fs.scan_smart_clean(s.home_dir, s.settings.downloads_dir, s.now_ns)
+    // Add pure-Blood leftovers & recordings scan for fake-HOME tests (never ticked, Review group).
+    let app_roots: Vec<str> = [
+        "/Applications",
+        "/System/Applications",
+        "/System/Library/CoreServices",
+        cp.core.join_path(s.home_dir, "Applications"),
+    ]
+    let helper_roots: Vec<str> = [
+        "/Library/LaunchAgents",
+        "/Library/LaunchDaemons",
+        "/Library/PrivilegedHelperTools",
+        cp.core.join_path(s.home_dir, "Library/LaunchAgents"),
+        cp.core.join_path(s.home_dir, "Library/Application Scripts"),
+    ]
+    let installed = cp.fs.collect_installed_bundle_ids_fs(app_roots)
+    let helpers = cp.fs.collect_background_helper_ids_fs(helper_roots)
+    let cli_names = cp.fs.collect_cli_binary_names_fs(s.home_dir)
+
+    let next_id = cands.len() + 1u64
+    let leftovers = cp.fs.scan_app_leftovers_with_known(s.home_dir, installed, helpers, cli_names, next_id)
+    for item in leftovers {
+        cands.push(item.clone())
+    }
+    next_id = cands.len() + 1u64
+    let recs = cp.fs.scan_recordings_in_home(s.home_dir, cp.fs.LARGE_RECORDING_MIN_BYTES, Set.new<str>(), next_id)
+    for item in recs {
+        cands.push(item.clone())
+    }
+
+    let reclaim = cleanup_sort_and_reclaim(mut cands)
+    bd.reclaimable_bytes = reclaim
+
+    let apfs = cp.tools.measure_apfs_disk()
+    cp.tools.apply_measured_disk_breakdown(
+        mut bd,
+        apfs,
+        s.mac_info.disk_total_bytes,
+        s.mac_info.disk_free_bytes,
+    )
+    s.disk_breakdown = bd
+    s.clean_candidates = cands
+    s.clean_scanned = true
+    s.pages.clean_scanning = false
+    s.pages.cleanup.docker_scanning = false
+    s.pages.cleanup.items_by_cand.clear()
+    cleanup_hydrate_all_candidate_items(mut s)
+    s.pages.disk_measuring = false
+    s.pages.disk_apps_folded = s.disk_breakdown.apps_bytes == 0u64
+    s.pages.disk_user_files_folded = false
+    devtools_schedule_node_modules_scan(mut s)
+}
+
+pub fn cleanup_ensure_scanned(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
+    if s.pages.cleanup_worker_active {
+        cleanup_schedule_scan(mut s)
+    } else {
+        cleanup_run_sync_fallback(mut s)
+    }
+}
+
+pub fn cleanup_apply_result(mut s: AppState, move res: CleanupRes) {
+    match move res {
+        .Pass1Base { gen, breakdown, candidates } => {
+            if gen < s.pages.clean_scan_gen {
+                return
+            }
+            // Preserve any stale node_modules candidates already merged by devtools worker.
+            let merged: Vec<cp.core.CleanCandidate> = []
+            let max_id = 0u64
+            for c in candidates {
+                if c.id > max_id { max_id = c.id }
+                merged.push(c.clone())
+            }
+            let next_id = max_id + 1u64
+            for prev in s.clean_candidates {
+                if prev.title.starts_with("node_modules — ") {
+                    let keep = prev.clone()
+                    keep.id = next_id
+                    next_id += 1u64
+                    merged.push(move keep)
+                }
+            }
+            let reclaim = cleanup_sort_and_reclaim(mut merged)
+            let bd = breakdown
+            bd.apps_bytes = 0u64
+            bd.user_files_bytes = 0u64
+            bd.reclaimable_bytes = reclaim
+            cleanup_recompute_other_bytes(mut bd)
+            s.disk_breakdown = bd
+            s.clean_candidates = merged
+            s.pages.cleanup.items_by_cand.clear()
+            s.clean_scanned = true
+            s.pages.clean_scanning = true
+            s.pages.disk_measuring = true
+        }
+        .Pass2Extras { gen, extra_candidates } => {
+            if gen < s.pages.clean_scan_gen {
+                return
+            }
+            let kept: Vec<cp.core.CleanCandidate> = []
+            let max_id = 0u64
+            for c in s.clean_candidates {
+                if !cleanup_is_extra_category(c.category) {
+                    if c.id > max_id { max_id = c.id }
+                    kept.push(c.clone())
+                }
+            }
+            let next_id = max_id + 1u64
+            for item in extra_candidates {
+                let c = item.clone()
+                c.id = next_id
+                c.safety = .YourCall
+                c.selected = false // Enforce: never ticked by default.
+                next_id += 1u64
+                kept.push(move c)
+            }
+            let reclaim = cleanup_sort_and_reclaim(mut kept)
+            s.clean_candidates = kept
+            s.pages.cleanup.items_by_cand.clear()
+            s.disk_breakdown.reclaimable_bytes = reclaim
+            s.pages.clean_scanning = false
+        }
+        .Pass2ItemMeta { gen, meta_by_path } => {
+            if gen < s.pages.clean_scan_gen {
+                return
+            }
+            s.pages.cleanup.path_meta = meta_by_path
+            cleanup_refresh_cached_item_meta(mut s)
+        }
+        .Pass2Docker { gen, report, bin_path } => {
+            if gen < s.pages.clean_scan_gen {
+                return
+            }
+            cleanup_apply_docker_report(mut s, move report, bin_path)
+        }
+        .DockerDeleteDone { gen, removed, failed, report, bin_path } => {
+            if gen < s.pages.clean_scan_gen {
+                return
+            }
+            s.pages.cleanup.docker_deleting = false
+            cleanup_apply_docker_report(mut s, move report, bin_path)
+            if removed > 0u64 && failed == 0u64 {
+                let w = if removed == 1u64 { "item" } else { "items" }
+                s.status_toast = "Permanently removed ${removed} Docker ${w}"
+                s.toast_can_undo = false
+            } else if removed > 0u64 {
+                s.status_toast = "Removed ${removed} Docker items (${failed} skipped — still in use)"
+                s.toast_can_undo = false
+            } else if failed > 0u64 {
+                s.status_toast = "Could not remove ${failed} Docker item(s) without --force (still referenced)"
+                s.toast_can_undo = false
+            } else {
+                s.status_toast = "No Docker items were removed"
+                s.toast_can_undo = false
+            }
+        }
+        .Pass3Disk { gen, apps_bytes, apps_complete, user_files_bytes, user_files_complete } => {
+            if gen < s.pages.clean_scan_gen {
+                return
+            }
+            s.pages.disk_measuring = false
+            s.pages.disk_apps_folded = !apps_complete
+            s.pages.disk_user_files_folded = !user_files_complete
+            s.disk_breakdown.apps_bytes = if apps_complete { apps_bytes } else { 0u64 }
+            s.disk_breakdown.user_files_bytes = if user_files_complete { user_files_bytes } else { 0u64 }
+            cleanup_recompute_other_bytes(mut s.disk_breakdown)
+        }
+    }
+}
+
+// ---------- Native background worker helpers ----------
+
+priv fn cleanup_parse_nl_set(buf: [u8], n: i32, mut out: Set<str>) {
+    if n <= 0 {
+        return
+    }
+    let raw = std.text.from_utf8_lossy(buf[..n.to_u64()])
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if !ln.is_empty() {
+            out.insert(cp.core.ascii_lower(ln))
+        }
+    }
+}
+
+priv fn cleanup_read_native_bundle_id(app_path: str) -> str needs { CpCleanup } {
+    let pb = std.bytes.of_str(app_path)
+    let buf = std.Vec.zeroed_u8(512u64)
+    let n = CpCleanup.read_bundle_id(pb.view_of(), mut buf.view_of_mut())
+    if n <= 0 {
+        return ""
+    }
+    std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()]).trim()
+}
+
+priv fn cleanup_measure_dirs_native(dirs: Vec<str>, gen: u64) -> (u64, bool) needs { CpCleanup } {
+    let joined = std.text.join(dirs, "\n")
+    let jb = std.bytes.of_str(joined)
+    let out_bytes: u64 = 0u64
+    let out_complete: i32 = 0
+    let _ = CpCleanup.measure_dirs_bytes(jb.view_of(), gen, mut out_bytes, mut out_complete)
+    (out_bytes, out_complete != 0)
+}
+
+priv fn cleanup_extract_leftover_bundle_id(title: str) -> str {
+    let prefix = "App leftover — "
+    if title.starts_with(prefix) && title.len() > prefix.len() {
+        let tail: view str = title[prefix.len()..title.len()]
+        return tail.to_owned().trim()
+    }
+    ""
+}
+
+priv fn cleanup_scan_extras_native(home: str, now_ns: i64, gen: u64) -> Vec<cp.core.CleanCandidate> needs { std.sys.Fs, CpCleanup } {
+    let out: Vec<cp.core.CleanCandidate> = []
+    let next_id = 1u64
+
+    // 1. App leftovers (strict bundle ID, skipping Apple, installed apps + nested components,
+    //    LaunchServices-registered apps, running apps, LaunchAgents/Daemons/PrivilegedHelperTools, CLI tools)
+    let app_roots: Vec<str> = [
+        "/Applications",
+        "/System/Applications",
+        "/System/Library/CoreServices",
+        "/Library/PreferencePanes",
+        "/Library/Input Methods",
+        "/Library/Screen Savers",
+        "/Library/QuickLook",
+        "/Library/Spotlight",
+        "/Library/SystemExtensions",
+        cp.core.join_path(home, "Applications"),
+        cp.core.join_path(home, "Library/PreferencePanes"),
+        cp.core.join_path(home, "Library/Input Methods"),
+        cp.core.join_path(home, "Library/Screen Savers"),
+        cp.core.join_path(home, "Library/Services"),
+    ]
+    let helper_roots: Vec<str> = [
+        "/Library/LaunchAgents",
+        "/Library/LaunchDaemons",
+        "/Library/PrivilegedHelperTools",
+        cp.core.join_path(home, "Library/LaunchAgents"),
+        cp.core.join_path(home, "Library/Application Scripts"),
+    ]
+
+    let installed = cp.fs.collect_installed_bundle_ids_fs(app_roots.clone())
+    let app_roots_nl = std.bytes.of_str(std.text.join(app_roots, "\n"))
+    let id_buf = std.Vec.zeroed_u8(131_072u64)
+    let n_ids = CpCleanup.collect_bundle_ids(app_roots_nl.view_of(), mut id_buf.view_of_mut())
+    cleanup_parse_nl_set(id_buf.view_of(), n_ids, mut installed)
+
+    let helpers = cp.fs.collect_background_helper_ids_fs(helper_roots.clone())
+    let helper_roots_nl = std.bytes.of_str(std.text.join(helper_roots, "\n"))
+    let n_helpers = CpCleanup.collect_helper_ids(helper_roots_nl.view_of(), mut id_buf.view_of_mut())
+    cleanup_parse_nl_set(id_buf.view_of(), n_helpers, mut helpers)
+
+    let cli_names = cp.fs.collect_cli_binary_names_fs(home)
+
+    let raw_leftovers = cp.fs.scan_app_leftovers_with_known(home, installed, helpers, cli_names, next_id)
+    for item in raw_leftovers {
+        let bid = cleanup_extract_leftover_bundle_id(item.title)
+        if !bid.is_empty() {
+            let bb = std.bytes.of_str(bid)
+            if CpCleanup.is_bundle_installed_ls(bb.view_of()) != 0 {
+                continue
+            }
+        }
+        let c = item.clone()
+        c.id = next_id
+        c.safety = .YourCall
+        c.selected = false
+        next_id += 1u64
+        out.push(move c)
+    }
+
+    // 2. Apps not opened for 6 months (Spotlight kMDItemLastUsedDate; skip apps with no date).
+    //    Only include system `/Applications` when running against a real user HOME.
+    let unused_roots: Vec<str> = [cp.core.join_path(home, "Applications")]
+    if cleanup_is_real_user_home(home) {
+        unused_roots.push("/Applications")
+    }
+    let bundles = cp.fs.list_user_app_bundles(unused_roots)
+    let samples: Vec<cp.fs.AppLastUsedSample> = []
+    for (app_path, disp_name) in bundles {
+        let pb = std.bytes.of_str(app_path)
+        let last_used = CpCleanup.spotlight_last_used_ns(pb.view_of())
+        if last_used <= 0i64 {
+            continue // Strictly skip apps with no Spotlight last-used date.
+        }
+        if now_ns <= last_used || (now_ns - last_used) < cp.fs.CLEANUP_UNUSED_APP_AGE_NS {
+            continue
+        }
+        let bid = cleanup_read_native_bundle_id(app_path)
+        if !bid.is_empty() && (cp.fs.is_apple_bundle_id(bid) || cp.fs.is_self_bundle_id(bid)) {
+            continue
+        }
+        let running = if !bid.is_empty() {
+            let bb = std.bytes.of_str(bid)
+            CpCleanup.is_app_running(bb.view_of()) != 0
+        } else {
+            false
+        }
+        if running {
+            continue
+        }
+        let (bytes, ok) = cleanup_measure_dirs_native([app_path.clone()], gen)
+        let final_bytes = if ok && bytes > 0u64 {
+            bytes
+        } else {
+            let (_, fb) = cp.fs.dir_stats_bounded_nofollow(app_path, 50_000u64)
+            fb
+        }
+        if final_bytes > 0u64 {
+            samples.push(cp.fs.AppLastUsedSample {
+                path: app_path.clone(),
+                name: disp_name.clone(),
+                bundle_id: bid,
+                last_used_ns: last_used,
+                bytes: final_bytes,
+                is_running: false,
+            })
+        }
+    }
+    let unused_cands = cp.fs.build_unused_app_candidates(samples, home, now_ns, next_id)
+    for item in unused_cands {
+        let c = item.clone()
+        c.id = next_id
+        c.safety = .YourCall
+        c.selected = false
+        next_id += 1u64
+        out.push(move c)
+    }
+
+    // 3. Screen recordings and large recordings on Desktop, Movies, and Documents.
+    let vid_paths = cp.fs.list_recording_video_paths(home)
+    let extra_sc = Set.new<str>()
+    for vp in vid_paths {
+        let base = cp.core.path_basename(vp)
+        if !cp.fs.is_screen_recording_filename(base) {
+            let vb = std.bytes.of_str(vp)
+            if CpCleanup.is_screen_capture(vb.view_of()) != 0 {
+                extra_sc.insert(vp.clone())
+            }
+        }
+    }
+    let rec_cands = cp.fs.scan_recordings_in_home(home, cp.fs.LARGE_RECORDING_MIN_BYTES, extra_sc, next_id)
+    for item in rec_cands {
+        let c = item.clone()
+        c.id = next_id
+        c.safety = .YourCall
+        c.selected = false
+        next_id += 1u64
+        out.push(move c)
+    }
+
+    out
+}
+
+/// Off-UI-thread Free Up Space worker (progressive passes + safe Docker delete):
+/// Pass 1: Fast base scan + APFS volume stats (disk bar shows "measuring..." for Apps & Your files).
+/// Pass 2: Extra Review categories (app leftovers, unused apps >6m, screen & large recordings) + per-file metadata.
+/// Pass 2b: Safe Docker / OrbStack scan (only if already running; hard 1.5s-2s timeout).
+/// Pass 3: Full non-truncating measurement of Apps and Your files (or folds into Other if denied).
+pub fn cleanup_bg_worker(
+    req_ch: std.sync.Channel<CleanupReq>,
+    res_sink: std.sync.Sink<CleanupRes>,
+) needs { std.sys.Fs, std.sys.Process, CpCleanup, CpDevtoolsWake } {
+    loop {
+        let req = req_ch.recv() catch { std.sync.ChannelClosed => break }
+        if req.is_docker_delete {
+            let (removed, failed) = cleanup_exec_docker_deletes_native(req.docker_bin, req.docker_sock, req.docker_cmds)
+            let (rep, bin_p) = cleanup_scan_docker_native(req.home)
+            let _ = res_sink.send(.DockerDeleteDone { gen: req.gen, removed, failed, report: rep, bin_path: bin_p })
+            let _ = CpDevtoolsWake.wake()
+            continue
+        }
+
+        let _ = CpCleanup.set_active_gen(req.gen)
+
+        // Pass 1: fast core scan + APFS volume capacity/system measurement
+        let (bd, base_cands) = cp.fs.scan_smart_clean(req.home, req.downloads_dir, req.now_ns)
+        bd.apps_bytes = 0u64
+        bd.user_files_bytes = 0u64
+        let apfs = cp.tools.measure_apfs_disk()
+        cp.tools.apply_measured_disk_breakdown(mut bd, apfs, req.fallback_total, req.fallback_free)
+        let base_copy = base_cands.clone()
+        let _ = res_sink.send(.Pass1Base { gen: req.gen, breakdown: bd, candidates: base_cands })
+        let _ = CpDevtoolsWake.wake()
+        if CpCleanup.is_active_gen(req.gen) == 0 { continue }
+
+        // Pass 2: extra Review categories (leftovers, unused apps >6m, screen & large recordings)
+        let extras = cleanup_scan_extras_native(req.home, req.now_ns, req.gen)
+        if CpCleanup.is_active_gen(req.gen) == 0 { continue }
+        let extras_copy = extras.clone()
+        let _ = res_sink.send(.Pass2Extras { gen: req.gen, extra_candidates: extras })
+        let _ = CpDevtoolsWake.wake()
+
+        // Pass 2a: off-UI-thread per-file sizes, modified dates, and Spotlight last-used dates
+        let meta = cleanup_collect_item_meta_native(base_copy, extras_copy)
+        if CpCleanup.is_active_gen(req.gen) == 0 { continue }
+        let _ = res_sink.send(.Pass2ItemMeta { gen: req.gen, meta_by_path: meta })
+        let _ = CpDevtoolsWake.wake()
+
+        // Pass 2b: Safe Docker / OrbStack scan (socket check + /_ping hard timeout; never starts daemon)
+        let (docker_rep, docker_bin) = cleanup_scan_docker_native(req.home)
+        if CpCleanup.is_active_gen(req.gen) == 0 { continue }
+        let _ = res_sink.send(.Pass2Docker { gen: req.gen, report: docker_rep, bin_path: docker_bin })
+        let _ = CpDevtoolsWake.wake()
+
+        // Pass 3: accurate, non-truncating measurement of Apps and Your files off the UI thread.
+        let apps_dirs: Vec<str> = [
+            "/Applications",
+            cp.core.join_path(req.home, "Applications"),
+        ]
+        let (apps_bytes, apps_ok) = cleanup_measure_dirs_native(apps_dirs, req.gen)
+        if CpCleanup.is_active_gen(req.gen) == 0 { continue }
+
+        let user_dirs: Vec<str> = [
+            req.downloads_dir.clone(),
+            cp.core.join_path(req.home, "Desktop"),
+            cp.core.join_path(req.home, "Documents"),
+            cp.core.join_path(req.home, "Movies"),
+        ]
+        let (user_bytes, user_ok) = cleanup_measure_dirs_native(user_dirs, req.gen)
+        if CpCleanup.is_active_gen(req.gen) == 0 { continue }
+
+        let _ = res_sink.send(.Pass3Disk {
+            gen: req.gen,
+            apps_bytes,
+            apps_complete: apps_ok,
+            user_files_bytes: user_bytes,
+            user_files_complete: user_ok,
+        })
+        let _ = CpDevtoolsWake.wake()
+    }
+}
+
+pub fn cleanup_drain_worker(
+    mut s: AppState,
+    req_sink: std.sync.Sink<CleanupReq>,
+    res_ch: std.sync.Channel<CleanupRes>,
+) -> bool needs { CpCleanup } {
+    let changed = false
+    if s.pages.clean_scan_pending {
+        s.pages.clean_scan_pending = false
+        let _ = CpCleanup.set_active_gen(s.pages.clean_scan_gen)
+        let _ = req_sink.send(CleanupReq {
+            gen: s.pages.clean_scan_gen,
+            home: s.home_dir.clone(),
+            downloads_dir: s.settings.downloads_dir.clone(),
+            now_ns: s.now_ns,
+            fallback_total: s.mac_info.disk_total_bytes,
+            fallback_free: s.mac_info.disk_free_bytes,
+        })
+        changed = true
+    }
+    if s.pages.cleanup.docker_delete_pending {
+        s.pages.cleanup.docker_delete_pending = false
+        let cmds = s.pages.cleanup.pending_docker_cmds.clone()
+        s.pages.cleanup.pending_docker_cmds.clear()
+        let _ = req_sink.send(CleanupReq {
+            gen: s.pages.clean_scan_gen,
+            home: s.home_dir.clone(),
+            is_docker_delete: true,
+            docker_bin: s.pages.cleanup.docker_bin_path.clone(),
+            docker_sock: s.pages.cleanup.docker_report.socket_path.clone(),
+            docker_cmds: cmds,
+        })
+        changed = true
+    }
+    loop {
+        match res_ch.try_recv() {
+            .Ok(res) => {
+                cleanup_apply_result(mut s, move res)
+                changed = true
+            }
+            .Err(_) => break
+        }
+    }
+    changed
+}
+
+// ---------- Safe Docker / OrbStack native scan & deletion helpers ----------
+
+priv fn cleanup_run_docker_cmd(bin: str, sock: str, args: Vec<str>, stdin_data: str, timeout_ms: i32) -> (i32, str) needs { CpCleanup } {
+    let bin_b = std.bytes.of_str(bin)
+    let sock_b = std.bytes.of_str(sock)
+    let args_b = std.bytes.of_str(std.text.join(args, "\n"))
+    let stdin_b = std.bytes.of_str(stdin_data)
+    let buf = std.Vec.zeroed_u8(262_144u64)
+    let out_len: i32 = 0
+    let rc = CpCleanup.run_docker_timeout(
+        bin_b.view_of(),
+        sock_b.view_of(),
+        args_b.view_of(),
+        stdin_b.view_of(),
+        timeout_ms,
+        mut buf.view_of_mut(),
+        mut out_len,
+    )
+    let out_str = if out_len > 0 {
+        std.text.from_utf8_lossy(buf.view_of()[..out_len.to_u64()])
+    } else {
+        ""
+    }
+    (rc, out_str)
+}
+
+pub fn cleanup_scan_docker_native(home: str) -> (cp.tools.DockerCleanReport, str) needs { CpCleanup } {
+    let home_b = std.bytes.of_str(home)
+    let allow_sys: i32 = if cleanup_is_real_user_home(home) { 1 } else { 0 }
+    let sock_buf = std.Vec.zeroed_u8(512u64)
+    let bin_buf = std.Vec.zeroed_u8(512u64)
+    let sock_len: i32 = 0
+    let bin_len: i32 = 0
+    let probe = CpCleanup.docker_probe_socket(
+        home_b.view_of(),
+        allow_sys,
+        1500,
+        mut sock_buf.view_of_mut(),
+        mut bin_buf.view_of_mut(),
+        mut sock_len,
+        mut bin_len,
+    )
+    if probe == -2 {
+        return (
+            cp.tools.DockerCleanReport {
+                status: .TimedOut,
+                note: "Docker / OrbStack socket did not respond within 1.5s — skipped without blocking.",
+            },
+            "",
+        )
+    }
+    if probe <= 0 || sock_len <= 0 || bin_len <= 0 {
+        return (
+            cp.tools.DockerCleanReport {
+                status: .NotRunning,
+                note: "Docker / OrbStack is not running — nothing to scan.",
+            },
+            "",
+        )
+    }
+
+    let sock_path = std.text.from_utf8_lossy(sock_buf.view_of()[..sock_len.to_u64()]).trim()
+    let bin_path = std.text.from_utf8_lossy(bin_buf.view_of()[..bin_len.to_u64()]).trim()
+    let provider = if probe == 1 { "OrbStack" } else { "Docker" }
+
+    // 1. Ping daemon via `docker info` (hard 1.8s timeout)
+    let (info_rc, info_out) = cleanup_run_docker_cmd(bin_path, sock_path, ["info", "--format", "{{.ServerVersion}}"], "", 1800)
+    if info_rc == -2 {
+        return (
+            cp.tools.DockerCleanReport {
+                status: .TimedOut,
+                provider,
+                socket_path: sock_path,
+                note: "${provider} daemon timed out responding to docker info — skipped.",
+            },
+            bin_path,
+        )
+    }
+    if info_rc != 0 {
+        return (
+            cp.tools.DockerCleanReport {
+                status: .NotRunning,
+                provider,
+                socket_path: sock_path,
+                note: "${provider} daemon is not running.",
+            },
+            bin_path,
+        )
+    }
+    let server_ver = info_out.trim()
+
+    // 2. Query containers, images, build cache, and system df (each with hard 2s timeout)
+    let (ps_rc, ps_out) = cleanup_run_docker_cmd(
+        bin_path,
+        sock_path,
+        ["ps", "-a", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}\t{{.Size}}"],
+        "",
+        2000,
+    )
+    if ps_rc == -2 {
+        return (
+            cp.tools.DockerCleanReport {
+                status: .TimedOut,
+                provider,
+                server_version: server_ver,
+                socket_path: sock_path,
+                note: "${provider} timed out listing containers.",
+            },
+            bin_path,
+        )
+    }
+    let (_, images_out) = cleanup_run_docker_cmd(
+        bin_path,
+        sock_path,
+        ["images", "--no-trunc", "--format", "{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}"],
+        "",
+        2000,
+    )
+    let (_, builder_out) = cleanup_run_docker_cmd(
+        bin_path,
+        sock_path,
+        ["builder", "du", "--verbose"],
+        "",
+        2000,
+    )
+    let (_, df_out) = cleanup_run_docker_cmd(
+        bin_path,
+        sock_path,
+        ["system", "df", "--format", "{{.Type}}\t{{.TotalCount}}\t{{.Active}}\t{{.Size}}\t{{.Reclaimable}}"],
+        "",
+        2000,
+    )
+
+    let rep = cp.tools.parse_docker_clean_report(provider, server_ver, sock_path, ps_out, images_out, builder_out, df_out)
+    (rep, bin_path)
+}
+
+priv fn cleanup_exec_docker_deletes_native(
+    bin_path: str,
+    sock_path: str,
+    cmds: Vec<cp.tools.DockerDeleteCommand>,
+) -> (u64, u64) needs { CpCleanup } {
+    if bin_path.is_empty() || sock_path.is_empty() {
+        return (0u64, cmds.len())
+    }
+    let removed = 0u64
+    let failed = 0u64
+    for cmd in cmds {
+        if !cp.tools.validate_docker_delete_command(cmd) {
+            failed += 1u64
+            continue
+        }
+        let (rc, _) = cleanup_run_docker_cmd(bin_path, sock_path, cmd.argv, cmd.stdin_data, 4500)
+        if rc == 0 {
+            removed += 1u64
+        } else {
+            failed += 1u64
+        }
+    }
+    (removed, failed)
+}
+
+pub fn cleanup_apply_docker_report(mut s: AppState, move report: cp.tools.DockerCleanReport, bin_path: str) {
+    // Enforce invariant: nothing starts ticked.
+    let rep = move report
+    for i in 0u64..rep.items.len() {
+        rep.items[i].selected = false
+    }
+    s.pages.cleanup.docker_report = move rep
+    s.pages.cleanup.docker_bin_path = bin_path.clone()
+    s.pages.cleanup.docker_scanning = false
+    s.pages.cleanup.docker_confirm_open = false
+}
+
+// ---------- Per-file item metadata & subset selection helpers ----------
+
+priv fn cleanup_stat_path_sync(path: str, fallback_bytes: u64) -> (u64, i64) needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if st_opt is .Some(st) {
+        let bytes = if st.kind == .Dir {
+            if fallback_bytes > 0u64 {
+                fallback_bytes
+            } else {
+                let (_, b) = cp.fs.dir_stats_bounded_nofollow(path, 5_000u64)
+                b
+            }
+        } else {
+            st.len
+        }
+        return (bytes, st.modified.ns)
+    }
+    (fallback_bytes, 0i64)
+}
+
+priv fn cleanup_collect_item_meta_native(
+    base_cands: Vec<cp.core.CleanCandidate>,
+    extra_cands: Vec<cp.core.CleanCandidate>,
+) -> Map<str, (u64, i64, i64)> needs { std.sys.Fs, CpCleanup } {
+    let out: Map<str, (u64, i64, i64)> = Map.new()
+    let all: Vec<cp.core.CleanCandidate> = []
+    for c in base_cands { all.push(c.clone()) }
+    for c in extra_cands { all.push(c.clone()) }
+
+    for c in all {
+        let single_fb = if c.paths.len() == 1u64 { c.total_bytes } else { 0u64 }
+        for p in c.paths {
+            if out.contains(p) {
+                continue
+            }
+            let (sz, mtime) = cleanup_stat_path_sync(p, single_fb)
+            let pb = std.bytes.of_str(p)
+            let last_used = CpCleanup.spotlight_last_used_ns(pb.view_of())
+            out.insert(p.clone(), (sz, mtime, last_used))
+        }
+    }
+    out
+}
+
+priv fn cleanup_build_items_for_candidate(s: AppState, c: cp.core.CleanCandidate) -> Vec<CleanFileItem> needs { std.sys.Fs } {
+    let items: Vec<CleanFileItem> = []
+    let single_fb = if c.paths.len() == 1u64 { c.total_bytes } else { 0u64 }
+    for i in 0u64..c.paths.len() {
+        let p = c.paths[i]
+        let kept = if i < c.kept_paths.len() { c.kept_paths[i].clone() } else { "" }
+        let (sz, mtime, last_used) = if s.pages.cleanup.path_meta.lookup(p) is .Some(m) {
+            m
+        } else {
+            let (sb, mt) = cleanup_stat_path_sync(p, single_fb)
+            (sb, mt, 0i64)
+        }
+        items.push(CleanFileItem {
+            path: p.clone(),
+            name: cp.core.path_basename(p),
+            size_bytes: sz,
+            modified_ns: mtime,
+            last_used_ns: last_used,
+            kept_path: kept,
+            selected: c.selected,
+        })
+    }
+    items
+}
+
+pub fn cleanup_ensure_candidate_items(mut s: AppState, cand_id: u64) needs { std.sys.Fs } {
+    for c in s.clean_candidates {
+        if c.id == cand_id {
+            let need = match s.pages.cleanup.items_by_cand.get_view(cand_id) {
+                .Some(existing) => existing.len() != c.paths.len()
+                .None => true
+            }
+            if need {
+                let items = cleanup_build_items_for_candidate(s, c)
+                s.pages.cleanup.items_by_cand.insert(cand_id, move items)
+            }
+            return
+        }
+    }
+}
+
+priv fn cleanup_hydrate_all_candidate_items(mut s: AppState) needs { std.sys.Fs } {
+    let ids: Vec<u64> = []
+    for c in s.clean_candidates { ids.push(c.id) }
+    for id in ids {
+        cleanup_ensure_candidate_items(mut s, id)
+    }
+}
+
+priv fn cleanup_refresh_cached_item_meta(mut s: AppState) {
+    let updated: Map<u64, Vec<CleanFileItem>> = Map.new()
+    for c in s.clean_candidates {
+        if s.pages.cleanup.items_by_cand.get_view(c.id) is .Some(existing) {
+            let next: Vec<CleanFileItem> = []
+            for i in 0u64..existing.len() {
+                let copy = existing[i].clone()
+                if s.pages.cleanup.path_meta.lookup(copy.path) is .Some((sz, mt, lu)) {
+                    if sz > 0u64 { copy.size_bytes = sz }
+                    if mt > 0i64 { copy.modified_ns = mt }
+                    if lu > 0i64 { copy.last_used_ns = lu }
+                }
+                next.push(move copy)
+            }
+            updated.insert(c.id, move next)
+        }
+    }
+    s.pages.cleanup.items_by_cand = move updated
+}
+
+/// Returns `(selected_item_count, selected_bytes, selected_paths, selected_kept_paths)` for a candidate.
+pub fn cleanup_candidate_selection(s: AppState, c: cp.core.CleanCandidate) -> (u64, u64, Vec<str>, Vec<str>) {
+    if s.pages.cleanup.items_by_cand.get_view(c.id) is .Some(items) {
+        if !items.is_empty() && items.len() == c.paths.len() {
+            let sel_cnt = 0u64
+            let sel_bytes = 0u64
+            let sel_paths: Vec<str> = []
+            let sel_kept: Vec<str> = []
+            for i in 0u64..items.len() {
+                let it = items[i]
+                if it.selected {
+                    sel_cnt += 1u64
+                    sel_bytes += it.size_bytes
+                    sel_paths.push(it.path.clone())
+                    if !it.kept_path.is_empty() && !sel_kept.contains(it.kept_path) {
+                        sel_kept.push(it.kept_path.clone())
+                    }
+                }
+            }
+            let final_bytes = if sel_cnt == 0u64 {
+                0u64
+            } else if sel_cnt == items.len() {
+                c.total_bytes
+            } else if sel_bytes > 0u64 {
+                sel_bytes
+            } else if c.total_bytes > 0u64 {
+                (c.total_bytes * sel_cnt) / items.len()
+            } else {
+                0u64
+            }
+            return (sel_cnt, final_bytes, sel_paths, sel_kept)
+        }
+    }
+    if c.selected {
+        let cnt = if c.paths.is_empty() { 1u64 } else { c.paths.len() }
+        (cnt, c.total_bytes, c.paths.clone(), c.kept_paths.clone())
+    } else {
+        (0u64, 0u64, [], [])
+    }
+}
+
+pub fn cleanup_toggle_candidate(mut s: AppState, id: u64) needs { std.sys.Fs } {
+    cleanup_ensure_candidate_items(mut s, id)
+    for i in 0u64..s.clean_candidates.len() {
+        if s.clean_candidates[i].id == id {
+            let all_sel = match s.pages.cleanup.items_by_cand.get_view(id) {
+                .Some(items) if !items.is_empty() => {
+                    let all_ok = true
+                    for j in 0u64..items.len() {
+                        if !items[j].selected { all_ok = false; break }
+                    }
+                    all_ok
+                }
+                _ => s.clean_candidates[i].selected
+            }
+            let new_sel = !all_sel
+            s.clean_candidates[i].selected = new_sel
+            if s.pages.cleanup.items_by_cand.get_view(id) is .Some(existing) {
+                let updated: Vec<CleanFileItem> = []
+                for j in 0u64..existing.len() {
+                    let copy = existing[j].clone()
+                    copy.selected = new_sel
+                    updated.push(move copy)
+                }
+                s.pages.cleanup.items_by_cand.insert(id, move updated)
+            }
+            break
+        }
+    }
+}
+
+pub fn cleanup_toggle_expand(mut s: AppState, id: u64) needs { std.sys.Fs } {
+    for i in 0u64..s.clean_candidates.len() {
+        if s.clean_candidates[i].id == id {
+            s.clean_candidates[i].expanded = !s.clean_candidates[i].expanded
+            if s.clean_candidates[i].expanded {
+                cleanup_ensure_candidate_items(mut s, id)
+            }
+            break
+        }
+    }
+}
+
+pub fn cleanup_toggle_item(mut s: AppState, cand_id: u64, idx: u64) needs { std.sys.Fs } {
+    cleanup_ensure_candidate_items(mut s, cand_id)
+    let any_sel = false
+    if s.pages.cleanup.items_by_cand.get_view(cand_id) is .Some(existing) {
+        let updated: Vec<CleanFileItem> = []
+        for i in 0u64..existing.len() {
+            let copy = existing[i].clone()
+            if i == idx {
+                copy.selected = !copy.selected
+            }
+            if copy.selected { any_sel = true }
+            updated.push(move copy)
+        }
+        s.pages.cleanup.items_by_cand.insert(cand_id, move updated)
+    }
+    for i in 0u64..s.clean_candidates.len() {
+        if s.clean_candidates[i].id == cand_id {
+            s.clean_candidates[i].selected = any_sel
+            break
+        }
+    }
+}
+
+pub fn cleanup_set_group_all(mut s: AppState, cand_id: u64, selected: bool) needs { std.sys.Fs } {
+    cleanup_ensure_candidate_items(mut s, cand_id)
+    if s.pages.cleanup.items_by_cand.get_view(cand_id) is .Some(existing) {
+        let updated: Vec<CleanFileItem> = []
+        for i in 0u64..existing.len() {
+            let copy = existing[i].clone()
+            copy.selected = selected
+            updated.push(move copy)
+        }
+        s.pages.cleanup.items_by_cand.insert(cand_id, move updated)
+    }
+    for i in 0u64..s.clean_candidates.len() {
+        if s.clean_candidates[i].id == cand_id {
+            s.clean_candidates[i].selected = selected
+            break
+        }
+    }
+}
+
+pub fn cleanup_selected_paths_for_run(s: AppState, safety: cp.core.CleanSafety) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    for c in s.clean_candidates {
+        if c.safety != safety { continue }
+        let (_, _, sel_paths, _) = cleanup_candidate_selection(s, c)
+        for p in sel_paths {
+            if file_exists(p) && !paths.contains(p) {
+                paths.push(p.clone())
+            }
+        }
+    }
+    paths
+}
+
+pub fn cleanup_docker_selection_summary(s: AppState) -> (u64, u64) {
+    let cnt = 0u64
+    let bytes = 0u64
+    let counted_held: Set<str> = Set.new()
+    for it in s.pages.cleanup.docker_report.items {
+        if it.selected {
+            cnt += 1u64
+            if it.kind == .StoppedContainer && !it.held_image_id.is_empty() && it.held_image_bytes > 0u64 {
+                if it.held_image_shared <= 1u64 {
+                    bytes += it.size_bytes
+                } else {
+                    let writable = if it.size_bytes >= it.held_image_bytes { it.size_bytes - it.held_image_bytes } else { 0u64 }
+                    bytes += writable
+                    if !counted_held.contains(it.held_image_id) {
+                        counted_held.insert(it.held_image_id.clone())
+                        bytes += it.held_image_bytes
+                    }
+                }
+            } else {
+                bytes += it.size_bytes
+            }
+        }
+    }
+    (cnt, bytes)
+}
+
+pub fn cleanup_toggle_docker_item(mut s: AppState, item_id: str) {
+    for i in 0u64..s.pages.cleanup.docker_report.items.len() {
+        if s.pages.cleanup.docker_report.items[i].id == item_id {
+            s.pages.cleanup.docker_report.items[i].selected = !s.pages.cleanup.docker_report.items[i].selected
+            break
+        }
+    }
+}
+
+pub fn cleanup_toggle_docker_group(mut s: AppState, group: u8) {
+    if group == 0u8 {
+        s.pages.cleanup.docker_expand_containers = !s.pages.cleanup.docker_expand_containers
+    } else if group == 1u8 {
+        s.pages.cleanup.docker_expand_images = !s.pages.cleanup.docker_expand_images
+    } else if group == 2u8 {
+        s.pages.cleanup.docker_expand_cache = !s.pages.cleanup.docker_expand_cache
+    }
+}
+
+pub fn cleanup_confirm_docker_run(mut s: AppState) {
+    let cmds = cp.tools.build_docker_delete_commands(s.pages.cleanup.docker_report.items)
+    s.pages.cleanup.docker_confirm_open = false
+    if cmds.is_empty() {
+        s.status_toast = "No Docker items selected"
+        s.toast_can_undo = false
+        return
+    }
+    // Never touch real Docker in headless QA/mock mode when no real daemon binary is bound.
+    if s.pages.cleanup.docker_bin_path.is_empty() || !s.pages.cleanup_worker_active {
+        s.status_toast = "Planned ${cmds.len()} safe Docker delete command(s) (daemon not active)"
+        s.toast_can_undo = false
+        return
+    }
+    s.pages.cleanup.docker_deleting = true
+    s.pages.cleanup.pending_docker_cmds = move cmds
+    s.pages.cleanup.docker_delete_pending = true
+}
+
+// ---------- UI helpers for Per-File Review list & Safe Docker section ----------
+
+priv fn cleanup_format_item_date(s: AppState, it: CleanFileItem) -> str {
+    if it.last_used_ns > 0i64 {
+        "Last used ${cp.core.format_finder_date_ns_in_tz(it.last_used_ns, s.now_ns, s.local_tz)}"
+    } else if it.modified_ns > 0i64 {
+        "Modified ${cp.core.format_finder_date_ns_in_tz(it.modified_ns, s.now_ns, s.local_tz)}"
+    } else {
+        ""
+    }
+}
+
+priv fn cleanup_draw_action_chip(
+    mut v: ui.View<AppMsg>,
+    t: Theme,
+    key: str,
+    icon: IconKind,
+    label: str,
+    a11y: str,
+    move msg: AppMsg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(t.card_alt_bg),
+        hover_bg: .Some(t.sidebar_hover),
+        border: .Some(chrome_soft_divider(t)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(7.0, 3.0),
+    })
+    v.row(key, ui.Box { style: st, w: ui.Sizing.hug(), gap: 4.0, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0u8, a11y)
+        icon_view(mut v, "ic", icon, 11.5, t.text_secondary)
+        pg_text_cap(mut v, "lbl", label, ui.Sizing.hug(), t.text, 11.0, ui.FACE_MEDIUM)
+    }
+}
+
+/// Renders the full interactive per-file Review list inside an expanded Free Up Space candidate card.
+/// Shows EVERY item (no 8-item cap) with individual checkbox, name, path subtitle, size, date,
+/// Quick Look action, Reveal action, and Duplicate `Keep:` badge when applicable.
+pub fn cleanup_draw_candidate_items(s: AppState, c: cp.core.CleanCandidate, mut v: ui.View<AppMsg>) {
+    let t = s.theme
+    let (sel_cnt, sel_bytes, _, _) = cleanup_candidate_selection(s, c)
+    let total_cnt = c.paths.len()
+
+    let div_st = v.style(ui.Style { bg: .Some(chrome_soft_divider(t)) })
+    v.rect("items_sep", ui.Box { style: div_st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(1.0) })
+
+    // Expanded selection bar (Select all / Clear + subset count/bytes)
+    v.row("items_hdr", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(2.0, 2.0) }) { mut v =>
+        let sel_label = "${sel_cnt} of ${total_cnt} selected  ·  ${cp.core.format_bytes(sel_bytes)}"
+        pg_text(mut v, "sel_stat", sel_label, t.text_muted, 11.5, ui.FACE_MEDIUM)
+        if total_cnt > 1u64 {
+            if sel_cnt < total_cnt {
+                pg_button(mut v, "sel_all", "Select all", "Select all ${total_cnt} items in ${c.title}", t, false, .Pages(.SetCleanGroupAll { cand_id: c.id, selected: true }))
+            }
+            if sel_cnt > 0u64 {
+                pg_button(mut v, "sel_none", "Clear", "Unselect all items in ${c.title}", t, false, .Pages(.SetCleanGroupAll { cand_id: c.id, selected: false }))
+            }
+        }
+    }
+
+    // Duplicates safety banner: always make clear which copy is kept so user never deletes all copies!
+    if c.category == .Duplicates {
+        if !c.kept_paths.is_empty() {
+            let keep_banner_st = v.style(ui.Style {
+                bg: .Some(t.green_soft),
+                border: .Some(t.green.with_alpha(if t.dark { 0.35 } else { 0.28 })),
+                border_w: 1.0,
+                radius: 7.0,
+            })
+            v.row("dup_keep_banner", ui.Box { style: keep_banner_st, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                icon_view(mut v, "ok", .Check, 12.0, t.green)
+                pg_text(mut v, "txt", "Original copy is kept safely — only ticked duplicate copies below will move to Trash.", t.green, 11.5, ui.FACE_MEDIUM)
+            }
+        } else {
+            let warn_banner_st = v.style(ui.Style {
+                bg: .Some(t.warning_soft),
+                border: .Some(t.warning.with_alpha(if t.dark { 0.35 } else { 0.28 })),
+                border_w: 1.0,
+                radius: 7.0,
+            })
+            v.row("dup_orphan_banner", ui.Box { style: warn_banner_st, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                icon_view(mut v, "warn", .Info, 12.0, t.warning)
+                pg_text(mut v, "txt", "No matching original was found in this folder — review each file before trashing.", t.warning, 11.5, ui.FACE_MEDIUM)
+            }
+        }
+    }
+
+    // Resolve item list (from cached `items_by_cand`, or fallback view from `c.paths`)
+    let rows: Vec<CleanFileItem> = match s.pages.cleanup.items_by_cand.get_view(c.id) {
+        .Some(cached) if cached.len() == c.paths.len() => {
+            let out: Vec<CleanFileItem> = []
+            for j in 0u64..cached.len() { out.push(cached[j].clone()) }
+            out
+        }
+        _ => {
+            let out: Vec<CleanFileItem> = []
+            let per_fb = if c.paths.len() == 1u64 { c.total_bytes } else { 0u64 }
+            for i in 0u64..c.paths.len() {
+                let p = c.paths[i]
+                let kept = if i < c.kept_paths.len() { c.kept_paths[i].clone() } else { "" }
+                let (sz, mt, lu) = s.pages.cleanup.path_meta.lookup(p) ?? (per_fb, 0i64, 0i64)
+                out.push(CleanFileItem {
+                    path: p.clone(),
+                    name: cp.core.path_basename(p),
+                    size_bytes: sz,
+                    modified_ns: mt,
+                    last_used_ns: lu,
+                    kept_path: kept,
+                    selected: c.selected,
+                })
+            }
+            out
+        }
+    }
+
+    for i in 0u64..rows.len() {
+        let it = rows[i]
+        let row_st = v.style(ui.Style {
+            bg: .Some(if it.selected { t.card_selected } else { t.card_alt_bg }),
+            hover_bg: .Some(t.card_hover),
+            border: .Some(if it.selected { t.accent.with_alpha(0.45) } else { chrome_soft_divider(t) }),
+            border_w: 1.0,
+            radius: 8.0,
+        })
+        v.row("item_${i}", ui.Box { style: row_st, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+            let cb_st = v.style(ui.Style {
+                bg: .Some(if it.selected { t.accent } else { t.card_bg }),
+                border: .Some(if it.selected { t.accent } else { t.text_muted }),
+                border_w: 1.5,
+                radius: 4.5,
+            })
+            v.row("cb", ui.Box { style: cb_st, w: ui.Sizing.fixed(17.0), h: ui.Sizing.fixed(17.0), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.Pages(.ToggleCleanItem { cand_id: c.id, idx: i }))
+                v.describe(if it.selected { ui.CHECKED } else { 0u8 }, "Select ${it.name} (${cp.core.format_bytes(it.size_bytes)})")
+                if it.selected {
+                    icon_view(mut v, "tick", .Check, 11.0, t.on_accent)
+                }
+            }
+
+            v.col("info", ui.Box { gap: 2.0 }) { mut v =>
+                pg_text_cap(mut v, "name", it.name, ui.Sizing.fill(), t.text, 12.5, ui.FACE_SEMIBOLD)
+                let parent_short = cp.core.compact_path(cp.core.path_parent(it.path), s.home_dir)
+                let date_str = cleanup_format_item_date(s, it)
+                let sub = if date_str.is_empty() { parent_short } else { "${parent_short}  ·  ${date_str}" }
+                pg_text_cap(mut v, "sub", sub, ui.Sizing.fill(), t.text_muted, 11.0, ui.FACE_REGULAR)
+                if !it.kept_path.is_empty() {
+                    v.row("keep_row", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                        pg_pill(mut v, "keep_badge", "Keep: ${cp.core.compact_path(it.kept_path, s.home_dir)}", t.green, t.green_soft)
+                    }
+                }
+            }
+
+            let sz_lbl = if it.size_bytes > 0u64 { cp.core.format_bytes(it.size_bytes) } else { "—" }
+            pg_pill(mut v, "size", sz_lbl, t.text, t.card_bg)
+            cleanup_draw_action_chip(mut v, t, "ql", .Eye, "Quick Look", "Quick Look ${it.name}", .OpenPeek(it.path.clone()))
+            cleanup_draw_action_chip(mut v, t, "rev", .FolderOpen, "Reveal", "Reveal ${it.name} in folder", .ShowEnclosing { path: it.path.clone(), info: false })
+        }
+    }
+}
+
+priv fn cleanup_draw_docker_group(
+    s: AppState,
+    mut v: ui.View<AppMsg>,
+    group_id: u8,
+    key: str,
+    title: str,
+    subtitle: str,
+    expanded: bool,
+    items: Vec<cp.tools.DockerCleanItem>,
+) {
+    let t = s.theme
+    if items.is_empty() {
+        return
+    }
+    let group_bytes = 0u64
+    let sel_cnt = 0u64
+    let counted_shared: Set<str> = Set.new()
+    for it in items {
+        if it.selected { sel_cnt += 1u64 }
+        if it.kind == .StoppedContainer && !it.held_image_id.is_empty() && it.held_image_bytes > 0u64 && it.held_image_shared > 1u64 {
+            let w = if it.size_bytes >= it.held_image_bytes { it.size_bytes - it.held_image_bytes } else { 0u64 }
+            group_bytes += w
+            if !counted_shared.contains(it.held_image_id) {
+                counted_shared.insert(it.held_image_id.clone())
+                group_bytes += it.held_image_bytes
+            }
+        } else {
+            group_bytes += it.size_bytes
+        }
+    }
+
+    let box = pg_card(mut v, t, false)
+    v.col(key, box) { mut v =>
+        v.row("hdr", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.col("details", ui.Box { gap: 2.0 }) { mut v =>
+                let hdr_title = if sel_cnt > 0u64 { "${title} (${sel_cnt} of ${items.len()} selected)" } else { "${title} (${items.len()})" }
+                pg_text(mut v, "name", hdr_title, t.text, 13.0, ui.FACE_SEMIBOLD)
+                pg_text(mut v, "sub", subtitle, t.text_secondary, 11.5, ui.FACE_REGULAR)
+            }
+            pg_pill(mut v, "size", cp.core.format_bytes(group_bytes), t.text, t.card_alt_bg)
+            chrome_icon(mut v, t, "expand", if expanded { .ChevronDown } else { .ChevronRight }, "", .Pages(.ToggleDockerGroup(group_id)))
+            v.describe(0u8, if expanded { "Collapse ${title}" } else { "Expand ${title}" })
+        }
+
+        if expanded {
+            let div_st = v.style(ui.Style { bg: .Some(chrome_soft_divider(t)) })
+            v.rect("sep", ui.Box { style: div_st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(1.0) })
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let row_st = v.style(ui.Style {
+                    bg: .Some(if it.selected { t.danger_soft } else { t.card_alt_bg }),
+                    hover_bg: .Some(t.card_hover),
+                    border: .Some(if it.selected { t.danger.with_alpha(0.50) } else { chrome_soft_divider(t) }),
+                    border_w: 1.0,
+                    radius: 8.0,
+                })
+                v.row("ditem_${i}", ui.Box { style: row_st, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                    let cb_st = v.style(ui.Style {
+                        bg: .Some(if it.selected { t.danger } else { t.card_bg }),
+                        border: .Some(if it.selected { t.danger } else { t.text_muted }),
+                        border_w: 1.5,
+                        radius: 4.5,
+                    })
+                    v.row("cb", ui.Box { style: cb_st, w: ui.Sizing.fixed(17.0), h: ui.Sizing.fixed(17.0), align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(.Pages(.ToggleDockerItem(it.id.clone())))
+                        v.describe(if it.selected { ui.CHECKED } else { 0u8 }, "Select ${it.title} for permanent deletion")
+                        if it.selected {
+                            icon_view(mut v, "tick", .Check, 11.0, t.on_accent)
+                        }
+                    }
+                    v.col("info", ui.Box { gap: 2.0 }) { mut v =>
+                        pg_text_cap(mut v, "title", it.title, ui.Sizing.fill(), t.text, 12.5, ui.FACE_SEMIBOLD)
+                        pg_text_cap(mut v, "sub", it.subtitle, ui.Sizing.fill(), t.text_muted, 11.0, ui.FACE_REGULAR)
+                    }
+                    pg_pill(mut v, "sz", cp.core.format_bytes(it.size_bytes), t.text, t.card_bg)
+                }
+            }
+        }
+    }
+}
+
+/// Renders the safe Docker & OrbStack cleanup section in Free Up Space.
+/// - Everything starts UNCHECKED (`selected: false`).
+/// - Stopped containers explicitly show held images and freed space.
+/// - Volumes are shown as protected informational rows ONLY (never a checkbox or delete button).
+pub fn cleanup_draw_docker_section(s: AppState, mut v: ui.View<AppMsg>) {
+    let t = s.theme
+    let rep = s.pages.cleanup.docker_report
+    let section_title = if !rep.provider.is_empty() { "${rep.provider} · Docker" } else { "Docker & OrbStack" }
+
+    v.row("heading_docker", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        pg_text(mut v, "name", section_title, t.text, 14.5, ui.FACE_SEMIBOLD)
+        if rep.status == .Ready {
+            pg_pill(mut v, "total", cp.core.format_bytes(rep.reclaimable_bytes), t.warning, t.warning_soft)
+            pg_pill(mut v, "perm", "Permanent delete · No Trash", t.danger, t.danger_soft)
+        }
+    }
+
+    if s.pages.cleanup.docker_scanning {
+        let box = pg_card(mut v, t, false)
+        v.row("docker_scanning", box) { mut v =>
+            pg_text(mut v, "msg", "Checking running Docker / OrbStack daemon…", t.text_muted, 12.0, ui.FACE_REGULAR)
+        }
+        return
+    }
+
+    if rep.status == .NotRunning || rep.status == .TimedOut {
+        let box = pg_card(mut v, t, false)
+        v.row("docker_inactive", box) { mut v =>
+            icon_view(mut v, "ic", .Package, 14.0, t.text_muted)
+            let msg = if !rep.note.is_empty() {
+                rep.note.clone()
+            } else if rep.status == .TimedOut {
+                "Docker / OrbStack socket did not respond within 1.5s — skipped without blocking."
+            } else {
+                "Docker / OrbStack is not running — CrimsonPath will not start it automatically."
+            }
+            pg_text(mut v, "msg", msg, t.text_muted, 12.0, ui.FACE_REGULAR)
+        }
+        return
+    }
+
+    // Partition items by kind
+    let stopped_c: Vec<cp.tools.DockerCleanItem> = []
+    let images_c: Vec<cp.tools.DockerCleanItem> = []
+    let cache_c: Vec<cp.tools.DockerCleanItem> = []
+    for it in rep.items {
+        match it.kind {
+            .StoppedContainer => stopped_c.push(it.clone())
+            .UnusedImage | .DanglingImage => images_c.push(it.clone())
+            .BuildCache => cache_c.push(it.clone())
+        }
+    }
+
+    if stopped_c.is_empty() && images_c.is_empty() && cache_c.is_empty() {
+        let box = pg_card(mut v, t, false)
+        v.row("docker_clean_empty", box) { mut v =>
+            pg_text(mut v, "msg", "No stopped containers, unused images, or reclaimable build cache found.", t.text_muted, 12.0, ui.FACE_REGULAR)
+        }
+    } else {
+        cleanup_draw_docker_group(
+            s, mut v, 0u8, "docker_stopped_containers",
+            "Stopped containers",
+            "Exited or created containers — removing a container allows its held image to be freed",
+            s.pages.cleanup.docker_expand_containers,
+            stopped_c,
+        )
+        cleanup_draw_docker_group(
+            s, mut v, 1u8, "docker_unused_images",
+            "Unused & dangling images",
+            "Untagged (<none>) and unreferenced images not held by any container",
+            s.pages.cleanup.docker_expand_images,
+            images_c,
+        )
+        cleanup_draw_docker_group(
+            s, mut v, 2u8, "docker_build_cache",
+            "Build cache",
+            "Reclaimable BuildKit cache entries removed only by explicit ID",
+            s.pages.cleanup.docker_expand_cache,
+            cache_c,
+        )
+    }
+
+    // Protected Volumes row — strictly informational! NEVER a checkbox or delete button!
+    if rep.volumes.total_bytes > 0u64 || rep.volumes.count > 0u64 {
+        let vol_size = if !rep.volumes.display_size.is_empty() {
+            rep.volumes.display_size.clone()
+        } else {
+            cp.core.format_bytes(rep.volumes.total_bytes)
+        }
+        let vol_st = v.style(ui.Style {
+            bg: .Some(t.card_alt_bg),
+            border: .Some(chrome_soft_divider(t)),
+            border_w: 1.0,
+            radius: 10.0,
+        })
+        v.row("docker_volumes_protected", ui.Box { style: vol_st, gap: 10.0, align: .Center, pad: ui.Insets.xy(14.0, 11.0) }) { mut v =>
+            icon_view(mut v, "ic", .HardDrive, 15.0, t.blue)
+            v.col("vol_info", ui.Box { gap: 2.0 }) { mut v =>
+                pg_text(mut v, "title", "Docker Volumes — ${vol_size} (protected)", t.text, 13.0, ui.FACE_SEMIBOLD)
+                let vw = if rep.volumes.count == 1u64 { "volume" } else { "volumes" }
+                pg_text(mut v, "sub", "${rep.volumes.count} ${vw} (${rep.volumes.active_count} active) · Databases and persistent data — informational only, never deleted here", t.text_muted, 11.5, ui.FACE_REGULAR)
+            }
+            pg_pill(mut v, "prot", "Protected", t.blue, t.blue_soft)
+        }
+    }
+
+    // Action bar when user has ticked >= 1 Docker item
+    let (sel_cnt, sel_bytes) = cleanup_docker_selection_summary(s)
+    if sel_cnt > 0u64 {
+        let bar_st = v.style(ui.Style {
+            bg: .Some(t.danger_soft),
+            border: .Some(t.danger.with_alpha(if t.dark { 0.45 } else { 0.35 })),
+            border_w: 1.0,
+            radius: 10.0,
+        })
+        v.row("docker_delete_bar", ui.Box { style: bar_st, gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+            v.col("copy", ui.Box { gap: 2.0 }) { mut v =>
+                let iw = if sel_cnt == 1u64 { "item" } else { "items" }
+                pg_text(mut v, "sel", "Selected for permanent deletion: ${sel_cnt} Docker ${iw} (${cp.core.format_bytes(sel_bytes)})", t.text, 13.0, ui.FACE_SEMIBOLD)
+                pg_text(mut v, "warn", "Permanent removal — Docker items cannot be moved to Trash and cannot be undone.", t.danger, 11.5, ui.FACE_MEDIUM)
+            }
+            let btn_st = v.style(ui.Style {
+                bg: .Some(t.danger),
+                color: .Some(t.on_accent),
+                hover_bg: .Some(t.danger.with_alpha(0.88)),
+                radius: 7.0,
+                pad: ui.Insets.xy(11.0, 6.0),
+                font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+            })
+            let btn_lbl = if s.pages.cleanup.docker_deleting { "Deleting…" } else { "Delete Permanently…" }
+            v.button_styled("docker_del_btn", btn_lbl, btn_st, .Pages(.RequestDockerCleanConfirm))
+            v.describe(0u8, "Review and permanently delete ${sel_cnt} selected Docker items")
+        }
+    }
+}
+
+/// Renders the confirmation dialog for Docker permanent deletion.
+/// Explicitly states that Docker deletions are PERMANENT and CANNOT BE UNDONE (never Trash/Undo).
+pub fn cleanup_draw_docker_confirm_modal(s: AppState, mut v: ui.View<AppMsg>) {
+    if !s.pages.cleanup.docker_confirm_open {
+        return
+    }
+    let t = s.theme
+    let cmds = cp.tools.build_docker_delete_commands(s.pages.cleanup.docker_report.items)
+    let (_, sel_bytes) = cleanup_docker_selection_summary(s)
+
+    ov_shell(s, mut v, "docker_clean_confirm", "Permanently Delete Docker Items", 560.0, 0.0, false) { mut v =>
+        let warn_st = v.style(ui.Style {
+            bg: .Some(t.danger_soft),
+            border: .Some(t.danger.with_alpha(0.55)),
+            border_w: 1.0,
+            radius: 8.0,
+        })
+        v.col("perm_warn", ui.Box { style: warn_st, gap: 3.0, pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+            ov_text(s, mut v, "warn_hdr", "Permanent deletion — cannot be undone", 12.5, t.danger, ui.FACE_BOLD)
+            ov_text(s, mut v, "warn_body", "Docker containers, images, and build cache entries are permanently deleted immediately. They are NOT moved to Trash and cannot be undone.", 11.5, t.text_secondary, ui.FACE_REGULAR)
+        }
+
+        let iw = if cmds.len() == 1u64 { "item" } else { "items" }
+        ov_copy(s, mut v, "summary", "Permanently remove ${cmds.len()} selected Docker ${iw} (${cp.core.format_bytes(sel_bytes)}) by exact ID (no --force, no blanket prune, volumes untouched):")
+
+        let box_st = v.style(ui.Style { bg: .Some(t.canvas_bg), border: .Some(t.hairline), border_w: 1.0, radius: 9.0 })
+        v.scroll("docker_cmds", ui.Box { style: box_st, h: ui.Sizing.fixed(180.0), gap: 7.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            for i in 0u64..cmds.len() {
+                let cmd = cmds[i]
+                v.col("cmd_${i}", ui.Box { gap: 2.0 }) { mut v =>
+                    ov_text(s, mut v, "lbl", cmd.label, 12.0, t.text, ui.FACE_SEMIBOLD)
+                    ov_text(s, mut v, "argv", cp.tools.format_docker_delete_command(cmd), 11.0, t.danger, ui.FACE_REGULAR)
+                }
+            }
+        }
+
+        let danger_btn = md_chip(s, mut v, t.danger, t.on_accent)
+        v.row("footer", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ov_button(s, mut v, "cancel", "Cancel", false, .Pages(.CancelDockerCleanConfirm))
+            v.button_styled("confirm", "Delete Permanently", danger_btn, .Pages(.ConfirmDockerCleanRun))
+        }
+    }
+}
+
+// ---------- UI helpers for Free Up Space (honest disk bar & scan status) ----------
+
+pub fn cleanup_disk_legend_label(label: str, bytes: u64, measuring: bool) -> str {
+    if measuring && (label == "Your files" || label == "Apps") {
+        "${label} · measuring..."
+    } else {
+        "${label} · ${cp.core.format_bytes(bytes)}"
+    }
+}
+
+pub fn cleanup_draw_scan_status(s: AppState, mut v: ui.View<AppMsg>) {
+    let t = s.theme
+    if s.pages.clean_scanning {
+        pg_text(mut v, "scan_status", "Scanning storage in the background…", t.text_muted, 11.5, ui.FACE_REGULAR)
+    }
+}
+
+pub fn cleanup_draw_disk_bar(s: AppState, mut v: ui.View<AppMsg>) {
+    let t = s.theme
+    let d = s.disk_breakdown
+    let measuring = s.pages.disk_measuring
+    let free_bar_col = if t.dark { ui.Color.from_rgb(0x2b2c39u32, 1.0) } else { t.hairline }
+    let other_col = ui.Color.from_rgb(0x64748bu32, 1.0)
+
+    let storage: Vec<(str, u64, ui.Color)> = []
+    if measuring || !s.pages.disk_user_files_folded || d.user_files_bytes > 0u64 {
+        storage.push(("Your files", if measuring { 0u64 } else { d.user_files_bytes }, t.accent))
+    }
+    if measuring || !s.pages.disk_apps_folded || d.apps_bytes > 0u64 {
+        storage.push(("Apps", if measuring { 0u64 } else { d.apps_bytes }, t.blue))
+    }
+    if d.system_bytes > 0u64 {
+        storage.push(("macOS & system", d.system_bytes, t.warning))
+    }
+    if d.other_bytes > 0u64 {
+        storage.push(("Other", d.other_bytes, other_col))
+    }
+    storage.push(("Free", d.free_bytes, free_bar_col))
+
+    let tracks: Vec<ui.GridTrack> = []
+    for (_, bytes, _) in storage {
+        if bytes > 0u64 {
+            tracks.push(.Fr { n: bytes.to_f32() })
+        }
+    }
+
+    let sec_st = v.style(ui.Style {
+        bg: .Some(t.card_alt_bg),
+        border: .Some(chrome_soft_divider(t)),
+        border_w: 1.0,
+        radius: 10.0,
+    })
+    v.col("storage", ui.Box { style: sec_st, gap: 7.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+        v.row("disk_hdr", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            pg_text_cap(mut v, "vol", d.volume_name, ui.Sizing.hug(), t.text_secondary, 12.0, ui.FACE_SEMIBOLD)
+            let summary_txt = if d.total_bytes > 0u64 {
+                "${cp.core.format_bytes(d.free_bytes)} free of ${cp.core.format_bytes(d.total_bytes)} · ${cp.core.format_bytes(d.used_bytes)} used"
+            } else {
+                "Measuring volume capacity..."
+            }
+            pg_text_cap(mut v, "disk", summary_txt, ui.Sizing.fill(), t.text_muted, 11.5, ui.FACE_REGULAR)
+        }
+        if !tracks.is_empty() {
+            let bar_wrap = v.style(ui.Style { bg: .Some(t.card_bg), radius: 4.0, clip_children: true })
+            v.grid("allocation", ui.Box { style: bar_wrap, gap: 1.5 }, tracks) { mut v =>
+                for i in 0u64..storage.len() {
+                    let (_, bytes, color) = storage[i]
+                    if bytes > 0u64 {
+                        pg_rect(mut v, "segment_${i}", color, ui.Sizing.fill(), 8.0)
+                    }
+                }
+            }
+        }
+        let legend_cols = Vec.filled(storage.len(), ui.GridTrack.Fr { n: 1.0 })
+        v.grid("legend", ui.Box { gap: 6.0 }, legend_cols) { mut v =>
+            for (label, bytes, color) in storage {
+                v.row(label, ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                    let dot_col = if label == "Free" && t.dark { t.text_muted } else { color }
+                    pg_rect(mut v, "dot", dot_col, ui.Sizing.fixed(6.0), 6.0)
+                    let txt = cleanup_disk_legend_label(label, bytes, measuring)
+                    pg_text_cap(mut v, "amount", txt, ui.Sizing.fill(), t.text_muted, 11.0, ui.FACE_REGULAR)
+                }
+            }
+        }
+        if !measuring && (s.pages.disk_apps_folded || s.pages.disk_user_files_folded) {
+            pg_text(mut v, "folded_note", "Unmeasured folders are included in Other.", t.text_muted, 10.5, ui.FACE_REGULAR)
+        }
+    }
+}
+
+priv fn cleanup_cat_key(cat: cp.core.CleanCategory) -> str {
+    match cat {
+        .DeveloperCaches => "dev_caches"
+        .Duplicates => "duplicates"
+        .Installers => "installers"
+        .OldFiles => "old_files"
+        .MailAttachments => "mail_attachments"
+        .AppLeftovers => "app_leftovers"
+        .UnusedApps => "unused_apps"
+        .Recordings => "recordings"
+    }
+}
+
+pub fn cleanup_append_qa_state(s: AppState, mut w: std.json.Writer) {
+    w.field_bool("clean_scanning", s.pages.clean_scanning)
+    w.field_bool("disk_measuring", s.pages.disk_measuring)
+    w.field_u64("disk_apps_bytes", s.disk_breakdown.apps_bytes)
+    w.field_u64("disk_user_files_bytes", s.disk_breakdown.user_files_bytes)
+    w.field_bool("disk_apps_folded", s.pages.disk_apps_folded)
+    w.field_bool("disk_user_files_folded", s.pages.disk_user_files_folded)
+    w.key("clean_items")
+    w.begin_array()
+    for c in s.clean_candidates {
+        let (sel_cnt, sel_bytes, _, _) = cleanup_candidate_selection(s, c)
+        w.begin_object()
+        w.field_u64("id", c.id)
+        w.field_str("title", c.title)
+        w.field_str("reason", c.reason)
+        w.field_str("category", cleanup_cat_key(c.category))
+        w.field_str("safety", if c.safety == .SafeToClear { "safe" } else { "review" })
+        w.field_bool("selected", c.selected)
+        w.field_bool("expanded", c.expanded)
+        w.field_u64("selected_item_count", sel_cnt)
+        w.field_u64("selected_bytes", sel_bytes)
+        w.field_u64("total_bytes", c.total_bytes)
+        w.field_u64("path_count", c.paths.len())
+        w.field_u64("kept_count", c.kept_paths.len())
+        w.end_object()
+    }
+    w.end_array()
+    let drep = s.pages.cleanup.docker_report
+    let (dsel_cnt, dsel_bytes) = cleanup_docker_selection_summary(s)
+    w.field_str("docker_status", match drep.status { .NotRunning => "not_running", .TimedOut => "timed_out", .Ready => "ready" })
+    w.field_str("docker_provider", drep.provider)
+    w.field_u64("docker_item_count", drep.items.len())
+    w.field_u64("docker_reclaimable_bytes", drep.reclaimable_bytes)
+    w.field_u64("docker_volumes_bytes", drep.volumes.total_bytes)
+    w.field_u64("docker_volumes_count", drep.volumes.count)
+    w.field_u64("docker_selected_count", dsel_cnt)
+    w.field_u64("docker_selected_bytes", dsel_bytes)
+    w.field_bool("docker_confirm_open", s.pages.cleanup.docker_confirm_open)
+}

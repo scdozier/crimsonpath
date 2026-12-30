@@ -1,0 +1,94 @@
+namespace crimsonpath
+
+// Finder-style rename: a native text field sits on the item's name (csrc/cp_macos.m).
+
+/// Keeps the field on the renamed item of the active window, or removes it.
+pub fn rename_sync_native(mut state: AppState, mut r: ui.app.Runner<WinId, AppMsg>) needs { CpMacOs } {
+    let path = if state.active_tab == .Folder && state.active_pane_idx < state.panes.len() {
+        state.panes[state.active_pane_idx].renaming_path ?? ""
+    } else {
+        ""
+    }
+    if path.is_empty() {
+        let _ = CpMacOs.rename_hide()
+        return
+    }
+    let wid = state.win_mgr.active_win
+    let .Some(wi) = find_window_idx(state, wid) else { return }
+    let cg_wid = state.win_mgr.windows[wi].cg_wid
+    if cg_wid <= 0 { cg_wid = state.mac_cg_wid }
+    for slot in 0u64..r.open_count() {
+        if r.slot_id(slot) != wid { continue }
+        let leased = r.take_slot(slot)
+        if move leased is .Some(lw) {
+            let found = rename_anchor(state, lw.session.scene, path)
+            r.restore_slot(slot, move lw)
+            if found is .Some((name, view, centered, keep_ext)) {
+                let bytes = std.bytes.of_str(path)
+                let _ = CpMacOs.rename_show(cg_wid, bytes.view_of(), name.x, name.y, name.w, name.h,
+                    view.x, view.y, view.w, view.h, if centered { 1 } else { 0 }, if keep_ext { 1 } else { 0 })
+            }
+        }
+    }
+}
+
+/// Where the item's name is drawn: (name, file area, icon view, has an extension to leave unselected).
+pub fn rename_anchor(s: AppState, scene: ui.Scene<AppMsg>, path: str) -> Option<(ui.Rect, ui.Rect, bool, bool)> {
+    let idx = s.active_pane_idx
+    if idx >= s.panes.len() { return .None }
+    let pane = s.panes[idx]
+    let browser_id = ui.Id.root().child("cp_root").child("shell_row").child("content_col").child("body_row")
+        .child("main_panel_${active_tab_uid(s)}").child("browser")
+    let items = pane_container_id(browser_id, s.layout_kind, idx).child("items")
+    let .Some(view) = scene.rect_of(items) else { return .None }
+
+    let target_ei: Option<u64> = .None
+    let keep_ext = true
+    for ei in 0u64..pane.entries.len() {
+        let ent = pane.entries[ei]
+        if ent.path == path {
+            target_ei = .Some(ei)
+            keep_ext = !ent.is_dir && !ent.is_app && !ent.is_package
+            break
+        }
+    }
+
+    // List rows (List, GroupByDate, GroupByKind file rows) are direct children of `items` keyed by path.
+    if scene.rect_of(items.child(path).child("identity").child("name")) is .Some(name) {
+        return .Some((name, view, false, keep_ext))
+    }
+
+    // Virtualized Grid / GroupByKind folder & file cards live inside `fg_wrap_${ri}/fg_row_${ri}` or `cg_wrap_${ri}/cg_row_${ri}`.
+    let .Some(ei) = target_ei else { return .None }
+    let (rows, at, _) = browser_pane_virtual_window(s, idx, .None)
+    let r_end = std.num.min(at.end, rows.len())
+    for ri in at.first..r_end {
+        match rows[ri].row {
+            .FolderGridRow { items: ritems, .. } => {
+                if ritems.contains(ei) {
+                    let cell = items.child("fg_wrap_${ri}").child("fg_row_${ri}").child("fcard_${ei}").child("meta")
+                    if scene.rect_of(cell.child("name")) is .Some(name) {
+                        return .Some((name, view, false, keep_ext))
+                    }
+                }
+            }
+            .CardGridRow { items: ritems, .. } => {
+                if ritems.contains(ei) {
+                    let cell = items.child("cg_wrap_${ri}").child("cg_row_${ri}").child("card_${ei}")
+                    if scene.rect_of(cell.child("name")) is .Some(name) {
+                        return .Some((name, view, true, keep_ext))
+                    }
+                }
+            }
+            .ListEntry { entry_idx, .. } => {
+                if entry_idx == ei {
+                    if scene.rect_of(items.child(path).child("identity").child("name")) is .Some(name) {
+                        return .Some((name, view, false, keep_ext))
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    .None
+}

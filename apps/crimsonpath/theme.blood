@@ -1,0 +1,328 @@
+namespace crimsonpath
+
+pub const TRAFFIC_LIGHT_SAFE_W: f32 = 84.0
+pub const TRAFFIC_LIGHT_SAFE_H: f32 = 38.0
+pub const TOOLBAR_HEIGHT: f32 = 52.0
+pub const PATH_BAR_H: f32 = 26.0
+pub const STATUS_BAR_H: f32 = 26.0
+pub const SIDEBAR_MIN_W: f32 = 200.0
+pub const SIDEBAR_MAX_W: f32 = 320.0
+pub const SIDEBAR_DEFAULT_W: f32 = 232.0
+pub const SPLITTER_W: f32 = 4.0
+
+/// CrimsonPath Light & Dark semantic theme matching native macOS Sequoia/Sonoma Light & Dark appearance.
+pub struct Theme {
+    pub dark: bool
+    pub sidebar_bg: ui.Color
+    pub sidebar_selected: ui.Color
+    pub sidebar_selected_text: ui.Color
+    pub sidebar_hover: ui.Color
+    pub canvas_bg: ui.Color
+    pub toolbar_bg: ui.Color
+    pub card_bg: ui.Color
+    pub card_alt_bg: ui.Color
+    pub card_selected: ui.Color
+    pub card_hover: ui.Color
+    pub glass_bg: ui.Color
+    pub text: ui.Color
+    pub text_secondary: ui.Color
+    pub text_muted: ui.Color
+    pub accent: ui.Color
+    pub accent_bright: ui.Color
+    pub accent_soft: ui.Color
+    pub primary_fill: ui.Color
+    pub on_accent: ui.Color
+    pub field_bg: ui.Color
+    pub field_border: ui.Color
+    pub hairline: ui.Color
+    pub green: ui.Color
+    pub green_soft: ui.Color
+    pub warning: ui.Color
+    pub warning_soft: ui.Color
+    pub danger: ui.Color
+    pub danger_soft: ui.Color
+    pub blue: ui.Color
+    pub blue_soft: ui.Color
+    pub code_bg: ui.Color
+    pub sidebar_inactive_selected: ui.Color = ui.Color.from_rgb(0x808080u32, 0.22)
+    pub selected_content_bg: ui.Color = ui.Color.from_rgb(0x0064e1u32, 1.0)
+    pub inactive_selection_bg: ui.Color = ui.Color.from_rgb(0xdcdcdcu32, 1.0)
+    pub alt_row_bg: ui.Color = ui.Color.from_rgb(0xf4f5f5u32, 1.0)
+    pub accent_rgb: u32 = 0x007affu32
+    pub reduce_transparency: bool = false
+    pub increase_contrast: bool = false
+}
+
+pub fn Theme.dark() -> Theme {
+    Theme {
+        dark: true,
+        sidebar_bg: ui.Color.clear(),
+        sidebar_selected: ui.Color.from_rgb(0x3a3a3au32, 0.72),
+        sidebar_selected_text: ui.Color.from_rgb(0xffffffu32, 1.0),
+        sidebar_hover: ui.Color.from_rgb(0x2e2e2eu32, 0.50),
+        canvas_bg: ui.Color.from_rgb(0x1e1e1eu32, 1.0),
+        toolbar_bg: ui.Color.from_rgb(0x242424u32, 1.0),
+        card_bg: ui.Color.from_rgb(0x252525u32, 1.0),
+        card_alt_bg: ui.Color.from_rgb(0x2c2c2cu32, 1.0),
+        card_selected: ui.Color.from_rgb(0x263445u32, 1.0),
+        card_hover: ui.Color.from_rgb(0x2b2b2bu32, 1.0),
+        glass_bg: ui.Color.from_rgb(0x252525u32, 0.88),
+        text: ui.Color.from_rgb(0xeaeaeau32, 1.0),
+        text_secondary: ui.Color.from_rgb(0xb4b4b4u32, 1.0),
+        text_muted: ui.Color.from_rgb(0x8a8a8au32, 1.0),
+        accent: ui.Color.from_rgb(0x0a84ffu32, 1.0),
+        accent_bright: ui.Color.from_rgb(0x409cffu32, 1.0),
+        accent_soft: ui.Color.from_rgb(0x1d2e42u32, 1.0),
+        primary_fill: ui.Color.from_rgb(0x0a84ffu32, 1.0),
+        on_accent: ui.Color.from_rgb(0xffffffu32, 1.0),
+        field_bg: ui.Color.from_rgb(0x282828u32, 1.0),
+        field_border: ui.Color.from_rgb(0x3c3c3cu32, 1.0),
+        hairline: ui.Color.from_rgb(0x343434u32, 1.0),
+        green: ui.Color.from_rgb(0x30d158u32, 1.0),
+        green_soft: ui.Color.from_rgb(0x16331fu32, 1.0),
+        warning: ui.Color.from_rgb(0xff9f0au32, 1.0),
+        warning_soft: ui.Color.from_rgb(0x3a2a14u32, 1.0),
+        danger: ui.Color.from_rgb(0xff453au32, 1.0),
+        danger_soft: ui.Color.from_rgb(0x3d1c1cu32, 1.0),
+        blue: ui.Color.from_rgb(0x0a84ffu32, 1.0),
+        blue_soft: ui.Color.from_rgb(0x1d2e42u32, 1.0),
+        code_bg: ui.Color.from_rgb(0x232323u32, 1.0),
+        sidebar_inactive_selected: ui.Color.from_rgb(0xffffffu32, 0.11),
+        selected_content_bg: ui.Color.from_rgb(0x0059d1u32, 1.0),
+        inactive_selection_bg: ui.Color.from_rgb(0x464646u32, 1.0),
+        alt_row_bg: ui.Color.from_rgb(0x262626u32, 1.0),
+        accent_rgb: 0x0a84ffu32,
+    }
+}
+
+pub fn Theme.light() -> Theme {
+    Theme {
+        dark: false,
+        sidebar_bg: ui.Color.clear(),
+        sidebar_selected: ui.Color.from_rgb(0xdcdcdcu32, 0.62),
+        sidebar_selected_text: ui.Color.from_rgb(0x1d1d1du32, 1.0),
+        sidebar_hover: ui.Color.from_rgb(0xe8e8e8u32, 0.50),
+        canvas_bg: ui.Color.from_rgb(0xffffffu32, 1.0),
+        toolbar_bg: ui.Color.from_rgb(0xf6f6f6u32, 1.0),
+        card_bg: ui.Color.from_rgb(0xf7f7f7u32, 1.0),
+        card_alt_bg: ui.Color.from_rgb(0xf2f2f2u32, 1.0),
+        card_selected: ui.Color.from_rgb(0xe5effdu32, 1.0),
+        card_hover: ui.Color.from_rgb(0xf0f0f0u32, 1.0),
+        glass_bg: ui.Color.from_rgb(0xf8f8f8u32, 0.90),
+        text: ui.Color.from_rgb(0x202020u32, 1.0),
+        text_secondary: ui.Color.from_rgb(0x808080u32, 1.0),
+        text_muted: ui.Color.from_rgb(0x969696u32, 1.0),
+        accent: ui.Color.from_rgb(0x0670eau32, 1.0),
+        accent_bright: ui.Color.from_rgb(0x055ec6u32, 1.0),
+        accent_soft: ui.Color.from_rgb(0xe5f1ffu32, 1.0),
+        primary_fill: ui.Color.from_rgb(0x0670eau32, 1.0),
+        on_accent: ui.Color.from_rgb(0xffffffu32, 1.0),
+        field_bg: ui.Color.from_rgb(0xf2f2f2u32, 1.0),
+        field_border: ui.Color.from_rgb(0xd4d4d4u32, 1.0),
+        hairline: ui.Color.from_rgb(0xe5e5e5u32, 1.0),
+        green: ui.Color.from_rgb(0x248a3du32, 1.0),
+        green_soft: ui.Color.from_rgb(0xd8f5e0u32, 1.0),
+        warning: ui.Color.from_rgb(0xc96a00u32, 1.0),
+        warning_soft: ui.Color.from_rgb(0xfff0d6u32, 1.0),
+        danger: ui.Color.from_rgb(0xd70015u32, 1.0),
+        danger_soft: ui.Color.from_rgb(0xffe5e7u32, 1.0),
+        blue: ui.Color.from_rgb(0x0670eau32, 1.0),
+        blue_soft: ui.Color.from_rgb(0xe5f1ffu32, 1.0),
+        code_bg: ui.Color.from_rgb(0xf5f5f5u32, 1.0),
+        sidebar_inactive_selected: ui.Color.from_rgb(0x000000u32, 0.08),
+        selected_content_bg: ui.Color.from_rgb(0x0064e1u32, 1.0),
+        inactive_selection_bg: ui.Color.from_rgb(0xdcdcdcu32, 1.0),
+        alt_row_bg: ui.Color.from_rgb(0xf5f5f5u32, 1.0),
+        accent_rgb: 0x0670eau32,
+    }
+}
+
+pub fn Theme.for_dark(dark: bool) -> Theme {
+    if dark { Theme.dark() } else { Theme.light() }
+}
+
+priv fn blend_rgb(fg: u32, bg: u32, t: f32) -> u32 {
+    let fr = ((fg >> 16u32) & 0xffu32).to_f32()
+    let fg_g = ((fg >> 8u32) & 0xffu32).to_f32()
+    let fb = (fg & 0xffu32).to_f32()
+    let br = ((bg >> 16u32) & 0xffu32).to_f32()
+    let bg_g = ((bg >> 8u32) & 0xffu32).to_f32()
+    let bb = (bg & 0xffu32).to_f32()
+    let r = std.num.clamp((fr * t + br * (1.0 - t) + 0.5), 0.0, 255.0).to_u32()
+    let g = std.num.clamp((fg_g * t + bg_g * (1.0 - t) + 0.5), 0.0, 255.0).to_u32()
+    let b = std.num.clamp((fb * t + bb * (1.0 - t) + 0.5), 0.0, 255.0).to_u32()
+    (r << 16u32) | (g << 8u32) | b
+}
+
+/// Builds a macOS 27 Golden Gate semantic theme directly from live AppKit `NSColor` dynamic tokens.
+pub fn Theme.from_golden_gate(dark: bool, rgb: [u32], alpha: [f32]) -> Theme {
+    Theme.from_golden_gate_full(dark, rgb, alpha, false, false)
+}
+
+/// Builds a Golden Gate semantic theme including extended NSColor tokens and accessibility flags.
+pub fn Theme.from_golden_gate_full(
+    dark: bool,
+    rgb: [u32],
+    _alpha: [f32],
+    reduce_transparency: bool,
+    increase_contrast: bool,
+) -> Theme {
+    if rgb.len() < 15u64 {
+        return Theme.for_dark(dark)
+    }
+    let raw_accent_rgb = rgb[0u64]
+    let accent_rgb = if !dark && (raw_accent_rgb == 0x007affu32 || raw_accent_rgb == 0x007bffu32) {
+        0x0670eau32
+    } else {
+        raw_accent_rgb
+    }
+    let label_rgb = rgb[1u64]
+    let sec_rgb = rgb[2u64]
+    let mut_rgb = rgb[3u64]
+    let win_rgb = rgb[4u64]
+    let ctrl_rgb = rgb[5u64]
+    let under_rgb = rgb[6u64]
+    let sep_rgb = rgb[7u64]
+    let unsel_rgb = rgb[8u64]
+    let blue_rgb = rgb[9u64]
+    let green_rgb = rgb[10u64]
+    let orange_rgb = rgb[11u64]
+    let red_rgb = rgb[12u64]
+    let text_bg_rgb = if rgb.len() > 16u64 { rgb[16u64] } else if dark { win_rgb } else { ctrl_rgb }
+    let sel_content_rgb = if rgb.len() > 17u64 { rgb[17u64] } else { accent_rgb }
+    let on_accent_rgb = if rgb.len() > 18u64 { rgb[18u64] } else { 0xffffffu32 }
+    let alt_row_rgb = if !dark { 0xf5f5f5u32 } else if rgb.len() > 20u64 { rgb[20u64] } else { blend_rgb(label_rgb, text_bg_rgb, 0.04) }
+
+    // Pure neutral surface derivations directly from AppKit semantic colors (zero purple/artificial tint).
+    let clean_canvas = if dark { text_bg_rgb } else { 0xffffffu32 }
+    let tb_base = if dark {
+        blend_rgb(ctrl_rgb, win_rgb, 0.55)
+    } else {
+        blend_rgb(under_rgb, clean_canvas, 0.55)
+    }
+    let card_rgb = if dark {
+        blend_rgb(label_rgb, clean_canvas, 0.04)
+    } else {
+        blend_rgb(under_rgb, clean_canvas, 0.55)
+    }
+    let card_alt_rgb = if dark {
+        blend_rgb(label_rgb, clean_canvas, 0.075)
+    } else {
+        blend_rgb(under_rgb, clean_canvas, 0.85)
+    }
+    let sb_sel = if dark {
+        blend_rgb(label_rgb, unsel_rgb, 0.04)
+    } else {
+        unsel_rgb
+    }
+    let sb_hov = if dark {
+        blend_rgb(label_rgb, under_rgb, 0.05)
+    } else {
+        blend_rgb(unsel_rgb, clean_canvas, 0.55)
+    }
+    let sec_boost: f32 = if increase_contrast { 0.45 } else { 0.25 }
+    let mut_boost: f32 = if increase_contrast { 0.55 } else { 0.40 }
+    let text_sec_rgb = if dark || increase_contrast { blend_rgb(label_rgb, sec_rgb, sec_boost) } else { 0x808080u32 }
+    let text_mut_rgb = blend_rgb(sec_rgb, mut_rgb, mut_boost)
+    let soft_sep = if dark {
+        sep_rgb
+    } else if increase_contrast {
+        blend_rgb(label_rgb, sep_rgb, 0.18)
+    } else {
+        blend_rgb(sep_rgb, clean_canvas, 0.82)
+    }
+    let inactive_sel = if dark {
+        ui.Color.from_rgb(0xffffffu32, 0.11)
+    } else {
+        ui.Color.from_rgb(0x000000u32, 0.085)
+    }
+
+    Theme {
+        dark,
+        sidebar_bg: ui.Color.clear(),
+        sidebar_selected: ui.Color.from_rgb(sb_sel, if dark { 0.72 } else { 0.65 }),
+        sidebar_selected_text: ui.Color.from_rgb(label_rgb, 1.0),
+        sidebar_hover: ui.Color.from_rgb(sb_hov, if dark { 0.50 } else { 0.50 }),
+        canvas_bg: ui.Color.from_rgb(clean_canvas, 1.0),
+        toolbar_bg: ui.Color.from_rgb(tb_base, 1.0),
+        card_bg: ui.Color.from_rgb(card_rgb, 1.0),
+        card_alt_bg: ui.Color.from_rgb(card_alt_rgb, 1.0),
+        card_selected: ui.Color.from_rgb(blend_rgb(sel_content_rgb, clean_canvas, if dark { 0.22 } else { 0.13 }), 1.0),
+        card_hover: ui.Color.from_rgb(blend_rgb(label_rgb, clean_canvas, 0.05), 1.0),
+        glass_bg: ui.Color.from_rgb(tb_base, if reduce_transparency { 1.0 } else if dark { 0.88 } else { 0.90 }),
+        text: ui.Color.from_rgb(if dark || increase_contrast { label_rgb } else { 0x202020u32 }, 1.0),
+        text_secondary: ui.Color.from_rgb(text_sec_rgb, 1.0),
+        text_muted: ui.Color.from_rgb(text_mut_rgb, 1.0),
+        accent: ui.Color.from_rgb(accent_rgb, 1.0),
+        accent_bright: ui.Color.from_rgb(if dark { blend_rgb(accent_rgb, 0xffffffu32, 0.22) } else { blend_rgb(accent_rgb, 0x000000u32, 0.12) }, 1.0),
+        accent_soft: ui.Color.from_rgb(blend_rgb(accent_rgb, clean_canvas, if dark { 0.22 } else { 0.13 }), 1.0),
+        primary_fill: ui.Color.from_rgb(accent_rgb, 1.0),
+        on_accent: ui.Color.from_rgb(on_accent_rgb, 1.0),
+        field_bg: ui.Color.from_rgb(card_alt_rgb, 1.0),
+        field_border: ui.Color.from_rgb(blend_rgb(label_rgb, sep_rgb, if increase_contrast { 0.24 } else { 0.12 }), 1.0),
+        hairline: ui.Color.from_rgb(soft_sep, 1.0),
+        green: ui.Color.from_rgb(green_rgb, 1.0),
+        green_soft: ui.Color.from_rgb(blend_rgb(green_rgb, clean_canvas, if dark { 0.20 } else { 0.14 }), 1.0),
+        warning: ui.Color.from_rgb(if dark { orange_rgb } else { 0xc96a00u32 }, 1.0),
+        warning_soft: ui.Color.from_rgb(blend_rgb(orange_rgb, clean_canvas, if dark { 0.20 } else { 0.14 }), 1.0),
+        danger: ui.Color.from_rgb(red_rgb, 1.0),
+        danger_soft: ui.Color.from_rgb(blend_rgb(red_rgb, clean_canvas, if dark { 0.20 } else { 0.14 }), 1.0),
+        blue: ui.Color.from_rgb(blue_rgb, 1.0),
+        blue_soft: ui.Color.from_rgb(blend_rgb(blue_rgb, clean_canvas, if dark { 0.20 } else { 0.14 }), 1.0),
+        code_bg: ui.Color.from_rgb(card_alt_rgb, 1.0),
+        sidebar_inactive_selected: inactive_sel,
+        selected_content_bg: ui.Color.from_rgb(sel_content_rgb, 1.0),
+        inactive_selection_bg: ui.Color.from_rgb(unsel_rgb, 1.0),
+        alt_row_bg: ui.Color.from_rgb(alt_row_rgb, 1.0),
+        accent_rgb,
+        reduce_transparency,
+        increase_contrast,
+    }
+}
+
+pub fn clamp_sidebar_w(w: f32) -> f32 {
+    if !std.f32.is_finite(w) {
+        SIDEBAR_DEFAULT_W
+    } else if w < SIDEBAR_MIN_W {
+        SIDEBAR_MIN_W
+    } else if w > SIDEBAR_MAX_W {
+        SIDEBAR_MAX_W
+    } else {
+        w
+    }
+}
+
+pub fn scaled_pt(base: f32, scale: f32) -> f32 {
+    let s = if !std.f32.is_finite(scale) { 1.0 } else if scale < 0.85 { 0.85 } else if scale > 1.5 { 1.5 } else { scale }
+    let out = base * s
+    if out < 9.0 { 9.0 } else { out }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some(10u32 + (b - 'a').to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some(10u32 + (b - 'A').to_u32())
+    } else {
+        .None
+    }
+}
+
+pub fn parse_hex_color(hex: str, fallback: ui.Color) -> ui.Color {
+    let s = hex.trim()
+    if s.is_empty() {
+        return fallback
+    }
+    let start: u64 = if s.byte(0u64) == '#' { 1u64 } else { 0u64 }
+    if s.len() - start != 6u64 {
+        return fallback
+    }
+    let rgb: u32 = 0u32
+    for i in 0u64..6u64 {
+        let .Some(n) = hex_nibble(s.byte(start + i)) else { return fallback }
+        rgb = (rgb << 4u32) | n
+    }
+    ui.Color.from_rgb(rgb, 1.0)
+}

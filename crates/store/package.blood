@@ -1,0 +1,7 @@
+Package {
+    name: "cp.store"
+    deps: [
+        Dep { name: "cp.core" },
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+    ]
+}

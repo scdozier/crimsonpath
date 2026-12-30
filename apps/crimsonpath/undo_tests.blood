@@ -1,0 +1,469 @@
+namespace crimsonpath
+
+priv fn make_undo_test_state(home: str, db_path: str) -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let s = open_app_state(db_path, home, 1_767_000_000_000_000_000i64, true)
+    let cmds = ui.Cmds.new<AppMsg>()
+    update(mut s, .OpenLocation(home.clone()), mut cmds)
+    s
+}
+
+test "all listed file operations round-trip through multi-level undo and redo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_undo_ops")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let db = cp.core.join_path(root, ".test.db")
+        let work = cp.core.join_path(root, "work")
+        let dest = cp.core.join_path(root, "dest")
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.Fs.make_dir_all(dest)?
+
+        let f1 = cp.core.join_path(work, "alpha.txt")
+        let f2 = cp.core.join_path(work, "beta.txt")
+        std.sys.write_text(f1, "alpha-body")?
+        std.sys.write_text(f2, "beta-body")?
+
+        let s = make_undo_test_state(work, db)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // 1. Create folder
+        update(mut s, .OpenNewFolderModal, mut cmds)
+        update(mut s, .SetNewFolderName("SubFolder"), mut cmds)
+        update(mut s, .ConfirmNewFolder, mut cmds)
+        let sub = cp.core.join_path(work, "SubFolder")
+        assert std.sys.Fs.exists(sub)?
+        assert s.undo_stack.len() == 1u64
+        assert top_undo_action_name(s) == "New Folder"
+
+        // 2. Rename folder (and verify no-op rename does NOT push onto undo stack)
+        update(mut s, .BeginRename(sub.clone()), mut cmds)
+        update(mut s, .SetRenameInput("SubFolder"), mut cmds)
+        update(mut s, .ConfirmRename, mut cmds)
+        assert s.undo_stack.len() == 1u64
+        update(mut s, .BeginRename(sub.clone()), mut cmds)
+        update(mut s, .SetRenameInput("RenamedDir"), mut cmds)
+        update(mut s, .ConfirmRename, mut cmds)
+        let sub2 = cp.core.join_path(work, "RenamedDir")
+        assert !std.sys.Fs.exists(sub)? && std.sys.Fs.exists(sub2)?
+        assert s.undo_stack.len() == 2u64
+        assert top_undo_action_name(s) == "Rename"
+
+        // 3. Duplicate file
+        s.panes[0u64].selected_paths = [f1.clone()]
+        update(mut s, .DuplicateSelected, mut cmds)
+        let dup1 = cp.core.join_path(work, "alpha copy.txt")
+        assert std.sys.Fs.exists(dup1)?
+        assert s.undo_stack.len() == 3u64
+        assert top_undo_action_name(s) == "Duplicate"
+
+        // 4. Make Alias
+        s.panes[0u64].selected_paths = [f2.clone()]
+        update(mut s, .MakeAliasSelected, mut cmds)
+        let alias2 = cp.core.join_path(work, "beta alias.txt")
+        assert undo_lstat_exists(alias2)
+        assert s.undo_stack.len() == 4u64
+        assert top_undo_action_name(s) == "Make Alias"
+
+        // 5. Apply & Remove Tags (multi-file as ONE undoable op)
+        s.panes[0u64].selected_paths = [f1.clone(), f2.clone()]
+        update(mut s, .ToggleFileColorTag { path: f1.clone(), tag: "Blue" }, mut cmds)
+        assert store_get_tags(db, f1).contains("Blue")
+        assert store_get_tags(db, f2).contains("Blue")
+        assert s.undo_stack.len() == 5u64
+        assert top_undo_action_name(s) == "Add Tag"
+
+        // Remove tag as ONE undoable op
+        update(mut s, .ToggleFileColorTag { path: f1.clone(), tag: "Blue" }, mut cmds)
+        assert !store_get_tags(db, f1).contains("Blue")
+        assert !store_get_tags(db, f2).contains("Blue")
+        assert s.undo_stack.len() == 6u64
+        assert top_undo_action_name(s) == "Remove Tag"
+
+        // 6. Copy files via clipboard
+        s.panes[0u64].selected_paths = [f1.clone(), f2.clone()]
+        update(mut s, .CopySelected, mut cmds)
+        update(mut s, .OpenLocation(dest.clone()), mut cmds)
+        update(mut s, .PasteIntoActive, mut cmds)
+        assert std.sys.Fs.read_text(cp.core.join_path(dest, "alpha.txt"))? == "alpha-body"
+        assert std.sys.Fs.read_text(cp.core.join_path(dest, "beta.txt"))? == "beta-body"
+        assert s.undo_stack.len() == 7u64
+        assert top_undo_action_name(s) == "Copy"
+
+        // 7. Move files via drag-and-drop (`perform_drop`) as ONE undoable op
+        perform_drop(mut s, [f1.clone(), f2.clone()], sub2, false)
+        assert !std.sys.Fs.exists(f1)? && !std.sys.Fs.exists(f2)?
+        assert std.sys.Fs.exists(cp.core.join_path(sub2, "alpha.txt"))?
+        assert std.sys.Fs.exists(cp.core.join_path(sub2, "beta.txt"))?
+        assert s.undo_stack.len() == 8u64
+        assert top_undo_action_name(s) == "Move"
+
+        // 8. Trash files (multi-file as ONE undoable op)
+        update(mut s, .OpenLocation(sub2.clone()), mut cmds)
+        s.panes[0u64].selected_paths = [cp.core.join_path(sub2, "alpha.txt"), cp.core.join_path(sub2, "beta.txt")]
+        update(mut s, .TrashSelected, mut cmds)
+        assert !std.sys.Fs.exists(cp.core.join_path(sub2, "alpha.txt"))?
+        assert !std.sys.Fs.exists(cp.core.join_path(sub2, "beta.txt"))?
+        assert s.undo_stack.len() == 9u64
+        assert top_undo_action_name(s) == "Move to Trash"
+
+        // Undo ALL 9 operations consecutively
+        for _ in 0u64..9u64 {
+            update(mut s, .UndoLastOp, mut cmds)
+        }
+        assert s.undo_stack.is_empty()
+        assert s.redo_stack.len() == 9u64
+        assert top_redo_action_name(s) == "New Folder"
+        assert !std.sys.Fs.exists(sub)? && !std.sys.Fs.exists(sub2)?
+        assert !std.sys.Fs.exists(dup1)? && !undo_lstat_exists(alias2)
+        assert !std.sys.Fs.exists(cp.core.join_path(dest, "alpha.txt"))?
+        // An undone copy stays recoverable from the app's Trash.
+        assert std.sys.Fs.read_text(cp.core.join_path(local_trash_dir(s), "alpha.txt"))? == "alpha-body"
+        assert std.sys.Fs.read_text(f1)? == "alpha-body"
+        assert std.sys.Fs.read_text(f2)? == "beta-body"
+        assert store_get_tags(db, f1).is_empty()
+
+        // Redo ALL 9 operations consecutively
+        for _ in 0u64..9u64 {
+            update(mut s, .RedoLastOp, mut cmds)
+        }
+        assert s.undo_stack.len() == 9u64
+        assert s.redo_stack.is_empty()
+        assert std.sys.Fs.exists(sub2)?
+        assert std.sys.Fs.exists(dup1)?
+        assert undo_lstat_exists(alias2)
+        assert std.sys.Fs.exists(cp.core.join_path(dest, "alpha.txt"))?
+        assert !std.sys.Fs.exists(cp.core.join_path(sub2, "alpha.txt"))?
+
+        // Undo 2 (un-trash + un-move), then perform a new op -> redo_stack must clear!
+        update(mut s, .UndoLastOp, mut cmds)
+        update(mut s, .UndoLastOp, mut cmds)
+        assert s.redo_stack.len() == 2u64
+        assert std.sys.Fs.exists(f1)? && std.sys.Fs.exists(f2)?
+        update(mut s, .OpenLocation(work.clone()), mut cmds)
+        update(mut s, .OpenNewFolderModal, mut cmds)
+        update(mut s, .SetNewFolderName("FreshBranch"), mut cmds)
+        update(mut s, .ConfirmNewFolder, mut cmds)
+        assert s.redo_stack.is_empty()
+    }
+}
+
+test "batch rename handles replace, add, format, and overlapping swaps as one undoable op" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_batch_rename")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let a = cp.core.join_path(root, "doc_1.txt")
+        let b = cp.core.join_path(root, "doc_2.txt")
+        let c = cp.core.join_path(root, "doc_3.txt")
+        std.sys.write_text(a, "one")?
+        std.sys.write_text(b, "two")?
+        std.sys.write_text(c, "three")?
+
+        let s = make_undo_test_state(root, "")
+        let cmds = ui.Cmds.new<AppMsg>()
+        s.panes[0u64].selected_paths = [a.clone(), b.clone(), c.clone()]
+
+        // Batch rename Replace: "doc_" -> "note_"
+        update(mut s, .Undo(.OpenBatchRename), mut cmds)
+        assert s.undo.batch_rename_open
+        update(mut s, .Undo(.SetBatchMode(.Replace)), mut cmds)
+        update(mut s, .Undo(.SetBatchFind("doc_")), mut cmds)
+        update(mut s, .Undo(.SetBatchReplace("note_")), mut cmds)
+        update(mut s, .Undo(.ConfirmBatchRename), mut cmds)
+        assert !s.undo.batch_rename_open
+        assert s.undo_stack.len() == 1u64
+        assert top_undo_action_name(s) == "Batch Rename"
+        let n1 = cp.core.join_path(root, "note_1.txt")
+        let n2 = cp.core.join_path(root, "note_2.txt")
+        let n3 = cp.core.join_path(root, "note_3.txt")
+        assert std.sys.Fs.read_text(n1)? == "one"
+        assert std.sys.Fs.read_text(n2)? == "two"
+        assert std.sys.Fs.read_text(n3)? == "three"
+
+        // Single undo reverts all 3 files!
+        update(mut s, .UndoLastOp, mut cmds)
+        assert std.sys.Fs.read_text(a)? == "one"
+        assert std.sys.Fs.read_text(b)? == "two"
+        assert std.sys.Fs.read_text(c)? == "three"
+        assert !std.sys.Fs.exists(n1)?
+
+        // Redo re-applies all 3 files!
+        update(mut s, .RedoLastOp, mut cmds)
+        assert std.sys.Fs.exists(n1)? && std.sys.Fs.exists(n2)? && std.sys.Fs.exists(n3)?
+
+        // Overlapping shift batch rename (note_1 -> note_2, note_2 -> note_3, note_3 -> note_4)
+        let r = run_batch_rename_on_state(mut s, [n1.clone(), n2.clone(), n3.clone()], .Format, "", "", "", "note", "2")
+        assert r is .Ok(3u64)
+        let f2 = cp.core.join_path(root, "note 2.txt")
+        let f3 = cp.core.join_path(root, "note 3.txt")
+        let f4 = cp.core.join_path(root, "note 4.txt")
+        assert std.sys.Fs.read_text(f2)? == "one"
+        assert std.sys.Fs.read_text(f3)? == "two"
+        assert std.sys.Fs.read_text(f4)? == "three"
+        update(mut s, .UndoLastOp, mut cmds)
+        assert std.sys.Fs.read_text(n1)? == "one"
+        assert std.sys.Fs.read_text(n2)? == "two"
+        assert std.sys.Fs.read_text(n3)? == "three"
+
+        // Cyclic swap test via execute_batch_rename_pairs (n1 <-> n2)
+        let swap_res = execute_batch_rename_pairs([(n1.clone(), n2.clone()), (n2.clone(), n1.clone())], 99i64)
+        assert swap_res is .Ok(_)
+        if move swap_res is .Ok(swap_rec) {
+            push_undo(mut s, move swap_rec)
+            capture_pending_undo_fingerprints(mut s)
+        }
+        assert std.sys.Fs.read_text(n1)? == "two"
+        assert std.sys.Fs.read_text(n2)? == "one"
+        update(mut s, .UndoLastOp, mut cmds)
+        assert std.sys.Fs.read_text(n1)? == "one"
+        assert std.sys.Fs.read_text(n2)? == "two"
+        update(mut s, .RedoLastOp, mut cmds)
+        assert std.sys.Fs.read_text(n1)? == "two"
+        assert std.sys.Fs.read_text(n2)? == "one"
+    }
+}
+
+test "conflicts: never overwrite existing files, never delete modified copies, handle missing parents and emptied trash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_conflicts")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let src_dir = cp.core.join_path(root, "src")
+        let dst_dir = cp.core.join_path(root, "dst")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(dst_dir)?
+
+        let s = make_undo_test_state(src_dir, "")
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Conflict 1: Destination already exists on Undo Move (multi-file atomic preflight!)
+        let m1 = cp.core.join_path(src_dir, "m1.txt")
+        let m2 = cp.core.join_path(src_dir, "m2.txt")
+        std.sys.write_text(m1, "orig-m1")?
+        std.sys.write_text(m2, "orig-m2")?
+        perform_drop(mut s, [m1.clone(), m2.clone()], dst_dir, false)
+        assert !std.sys.Fs.exists(m1)? && !std.sys.Fs.exists(m2)?
+        // User creates a brand-new file at m1's original location
+        std.sys.write_text(m1, "PRECIOUS-NEW-DATA")?
+        update(mut s, .UndoLastOp, mut cmds)
+        // Must refuse! Existing m1 untouched, AND m2 NOT partially moved back!
+        assert std.sys.Fs.read_text(m1)? == "PRECIOUS-NEW-DATA"
+        assert !std.sys.Fs.exists(m2)?
+        assert std.sys.Fs.read_text(cp.core.join_path(dst_dir, "m1.txt"))? == "orig-m1"
+        assert std.sys.Fs.read_text(cp.core.join_path(dst_dir, "m2.txt"))? == "orig-m2"
+        assert s.undo_stack.len() == 1u64
+        assert s.status_toast.contains("already exists")
+        // Once user removes the blocker, Undo succeeds!
+        std.sys.Fs.remove(m1)?
+        update(mut s, .UndoLastOp, mut cmds)
+        assert std.sys.Fs.read_text(m1)? == "orig-m1"
+        assert std.sys.Fs.read_text(m2)? == "orig-m2"
+        assert s.undo_stack.is_empty()
+
+        // Conflict 2: File modified after copy (same byte length, same millisecond!)
+        let c1 = cp.core.join_path(src_dir, "hello.txt")
+        std.sys.write_text(c1, "hello")?
+        perform_drop(mut s, [c1.clone()], dst_dir, true)
+        let copied_c1 = cp.core.join_path(dst_dir, "hello.txt")
+        assert std.sys.Fs.read_text(copied_c1)? == "hello"
+        std.sys.write_text(copied_c1, "world")?
+        update(mut s, .UndoLastOp, mut cmds)
+        assert std.sys.Fs.read_text(copied_c1)? == "world"
+        assert s.status_toast.contains("modified")
+
+        // Conflict 3: Copied folder modified (extra file added inside copied folder)
+        let folder = cp.core.join_path(src_dir, "Proj")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(cp.core.join_path(folder, "a.txt"), "1")?
+        perform_drop(mut s, [folder.clone()], dst_dir, true)
+        let copied_folder = cp.core.join_path(dst_dir, "Proj")
+        std.sys.write_text(cp.core.join_path(copied_folder, "user_edit.txt"), "keep me")?
+        update(mut s, .UndoLastOp, mut cmds)
+        assert std.sys.Fs.read_text(cp.core.join_path(copied_folder, "user_edit.txt"))? == "keep me"
+        assert s.status_toast.contains("modified")
+
+        // Conflict 4: Created folder no longer empty
+        update(mut s, .OpenLocation(src_dir.clone()), mut cmds)
+        update(mut s, .OpenNewFolderModal, mut cmds)
+        update(mut s, .SetNewFolderName("NonEmptyDir"), mut cmds)
+        update(mut s, .ConfirmNewFolder, mut cmds)
+        let ned = cp.core.join_path(src_dir, "NonEmptyDir")
+        std.sys.write_text(cp.core.join_path(ned, "inside.txt"), "important")?
+        let depth_before = s.undo_stack.len()
+        update(mut s, .UndoLastOp, mut cmds)
+        assert std.sys.Fs.read_text(cp.core.join_path(ned, "inside.txt"))? == "important"
+        assert s.undo_stack.len() == depth_before
+        assert s.status_toast.contains("not empty")
+
+        // Conflict 5: Source folder gone before Undo Move
+        let gone_dir = cp.core.join_path(root, "vanished")
+        std.sys.Fs.make_dir_all(gone_dir)?
+        let vf = cp.core.join_path(gone_dir, "traveler.txt")
+        std.sys.write_text(vf, "safe")?
+        perform_drop(mut s, [vf.clone()], dst_dir, false)
+        std.sys.Fs.remove(gone_dir)?
+        assert !std.sys.Fs.exists(gone_dir)?
+        update(mut s, .UndoLastOp, mut cmds)
+        assert !std.sys.Fs.exists(gone_dir)?
+        assert std.sys.Fs.read_text(cp.core.join_path(dst_dir, "traveler.txt"))? == "safe"
+        assert s.status_toast.contains("no longer exists")
+
+        // Conflict 6: Item removed from Trash (Trash emptied)
+        let tf = cp.core.join_path(src_dir, "trashed_item.txt")
+        std.sys.write_text(tf, "trash-me")?
+        update(mut s, .OpenLocation(src_dir.clone()), mut cmds)
+        s.panes[0u64].selected_paths = [tf.clone()]
+        update(mut s, .TrashSelected, mut cmds)
+        assert !std.sys.Fs.exists(tf)?
+        // Remove the item from local trash to simulate Empty Trash
+        let top_rec = s.undo_stack[s.undo_stack.len() - 1u64]
+        if top_rec.ops[0u64] is .Trash { trashed, .. } {
+            std.sys.Fs.remove(trashed)?
+        }
+        let depth_trash = s.undo_stack.len()
+        update(mut s, .UndoLastOp, mut cmds)
+        assert s.undo_stack.len() == depth_trash
+        assert s.status_toast.contains("no longer in Trash")
+
+        // Conflict 7: Destination already exists on Undo Rename
+        let r1 = cp.core.join_path(src_dir, "oldname.txt")
+        std.sys.write_text(r1, "orig")?
+        update(mut s, .BeginRename(r1.clone()), mut cmds)
+        update(mut s, .SetRenameInput("newname.txt"), mut cmds)
+        update(mut s, .ConfirmRename, mut cmds)
+        let r2 = cp.core.join_path(src_dir, "newname.txt")
+        std.sys.write_text(r1, "DO-NOT-CLOBBER")?
+        update(mut s, .UndoLastOp, mut cmds)
+        assert std.sys.Fs.read_text(r1)? == "DO-NOT-CLOBBER"
+        assert std.sys.Fs.read_text(r2)? == "orig"
+        assert s.status_toast.contains("already exists")
+    }
+}
+
+test "native bridge NSUndoManager titles, Finder alias creation, and atomic RENAME_EXCL" {
+    provide { std.sys.Host, CpMacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_undo_native")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+
+        // 1. NSUndoManager dynamic menu titles
+        let u_mv = std.bytes.of_str("Move")
+        let r_rn = std.bytes.of_str("Rename")
+        let _ = CpMacOs.undo_sync(1, u_mv.view_of(), 1, r_rn.view_of(), 0)
+        let buf = std.Vec.zeroed_u8(512u64)
+        let n = CpMacOs.undo_menu_info(mut buf.view_of_mut())
+        assert n > 0
+        let parts = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()]).split("\t")
+        assert parts.len() >= 6u64
+        assert parts[4] == "Undo Move"
+        assert parts[5] == "Redo Rename"
+
+        // Empty state resets to plain "Undo" / "Redo"
+        let empty = std.bytes.of_str("")
+        let _ = CpMacOs.undo_sync(0, empty.view_of(), 0, empty.view_of(), 0)
+        let n2 = CpMacOs.undo_menu_info(mut buf.view_of_mut())
+        assert n2 > 0
+        let parts2 = std.text.from_utf8_lossy(buf.view_of()[..n2.to_u64()]).split("\t")
+        assert parts2[4] == "Undo"
+        assert parts2[5] == "Redo"
+
+        // 2. Native macOS Finder Alias creation (and no-overwrite check)
+        let target = cp.core.join_path(root, "target.txt")
+        let alias = cp.core.join_path(root, "target alias.txt")
+        std.sys.write_text(target, "hello alias")?
+        let tb = std.bytes.of_str(target)
+        let ab = std.bytes.of_str(alias)
+        let rc = CpMacOs.create_alias(tb.view_of(), ab.view_of())
+        assert rc == 1
+        assert std.sys.Fs.exists(alias)?
+        // Creating again at same path must refuse with -2 (EEXIST)
+        assert CpMacOs.create_alias(tb.view_of(), ab.view_of()) == -2
+
+        // 3. Atomic RENAME_EXCL refuses to overwrite existing file
+        let f_src = cp.core.join_path(root, "src.txt")
+        let f_dst = cp.core.join_path(root, "dst.txt")
+        std.sys.write_text(f_src, "source")?
+        std.sys.write_text(f_dst, "protected")?
+        let sb = std.bytes.of_str(f_src)
+        let db = std.bytes.of_str(f_dst)
+        assert CpMacOs.rename_excl(sb.view_of(), db.view_of()) == -2
+        assert std.sys.Fs.read_text(f_dst)? == "protected"
+        assert std.sys.Fs.read_text(f_src)? == "source"
+        std.sys.Fs.remove(f_dst)?
+        assert CpMacOs.rename_excl(sb.view_of(), db.view_of()) == 1
+        assert std.sys.Fs.read_text(f_dst)? == "source"
+        assert !std.sys.Fs.exists(f_src)?
+    }
+}
+
+priv fn undo_test_on(mut st: AppState, move msg: AppMsg, move c: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    update(mut st, move msg, mut c)
+    c
+}
+
+test "batch rename modal renders cleanly and text field undo stays independent of filesystem undo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_undo_ui")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let a = cp.core.join_path(root, "a.txt")
+        let b = cp.core.join_path(root, "b.txt")
+        std.sys.write_text(a, "a")?
+        std.sys.write_text(b, "b")?
+
+        let s = make_undo_test_state(root, "")
+        let cmds = ui.Cmds.new<AppMsg>()
+        s.panes[0u64].selected_paths = [a.clone(), b.clone()]
+
+        // Render batch rename modal and verify zero layout violations
+        update(mut s, .Undo(.OpenBatchRename), mut cmds)
+        let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        assert shell.quads > 0u64
+        let violations = run_layout_audit(s)
+        assert violations.is_empty()
+        update(mut s, .Undo(.CloseBatchRename), mut cmds)
+
+        // Create a folder so undo_stack has depth 1
+        update(mut s, .OpenNewFolderModal, mut cmds)
+        update(mut s, .SetNewFolderName("KeepMe"), mut cmds)
+        update(mut s, .ConfirmNewFolder, mut cmds)
+        let keep_dir = cp.core.join_path(root, "KeepMe")
+        assert s.undo_stack.len() == 1u64
+        assert std.sys.Fs.exists(keep_dir)?
+
+        // While inline rename is open, filesystem undo keys must NOT fire
+        let sess2 = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+        defer { sess2.scene.close() }
+        let shell2 = ui.FakeShell {}
+        update(mut s, .BeginRename(a.clone()), mut cmds)
+        assert is_text_editing_state(s)
+        sess2.scene.invalidate()
+        let _ = sess2.scene.step_outline_with(s, mut shell2, text, draw_app)
+        let _ = sess2.scene.input_with(mut s, .Key { key: .Char { ch: 122u32 }, mods: ui.Mods { cmd: true } }, draw_app, undo_test_on)
+        let _ = sess2.scene.input_with(mut s, .Key { key: .Char { ch: 122u32 }, mods: ui.Mods { ctrl: true } }, draw_app, undo_test_on)
+        assert s.undo_stack.len() == 1u64
+        assert std.sys.Fs.exists(keep_dir)?
+        update(mut s, .CancelRename, mut cmds)
+        assert !is_text_editing_state(s)
+
+        // When browser has focus: Cmd+Z undoes, Cmd+Shift+Z redoes, Ctrl+Z undoes again!
+        sess2.scene.invalidate()
+        let _ = sess2.scene.step_outline_with(s, mut shell2, text, draw_app)
+        let _ = sess2.scene.input_with(mut s, .Key { key: .Char { ch: 122u32 }, mods: ui.Mods { cmd: true } }, draw_app, undo_test_on)
+        assert s.undo_stack.is_empty() && s.redo_stack.len() == 1u64
+        assert !std.sys.Fs.exists(keep_dir)?
+
+        let _ = sess2.scene.input_with(mut s, .Key { key: .Char { ch: 122u32 }, mods: ui.Mods { cmd: true, shift: true } }, draw_app, undo_test_on)
+        assert s.undo_stack.len() == 1u64 && s.redo_stack.is_empty()
+        assert std.sys.Fs.exists(keep_dir)?
+
+        let _ = sess2.scene.input_with(mut s, .Key { key: .Char { ch: 122u32 }, mods: ui.Mods { ctrl: true } }, draw_app, undo_test_on)
+        assert s.undo_stack.is_empty() && s.redo_stack.len() == 1u64
+        assert !std.sys.Fs.exists(keep_dir)?
+    }
+}

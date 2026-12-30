@@ -1,0 +1,760 @@
+namespace cp.fs
+
+priv const NINETY_DAYS_NS: i64 = 90i64 * 86400i64 * 1_000_000_000i64
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn normalize_alnum_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn leading_token_lower(s: str) -> str {
+    let end = s.len()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '-' || b == '_' || b == ' ' || b == '.' {
+            end = i
+            break
+        }
+    }
+    let slice: view str = s[..end]
+    normalize_alnum_lower(slice.to_owned())
+}
+
+priv fn collect_installed_app_norms(apps_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if apps_dir.is_empty() {
+        return out
+    }
+    let items = try {
+        std.sys.Fs.list(apps_dir)?
+    } catch {
+        std.sys.IoError { .. } => return out
+    }
+    for i in 0u64..items.len() {
+        let name = items[i].name
+        if cp.core.file_extension(name) == "app" {
+            let (stem, _) = split_stem_ext(name)
+            let norm = normalize_alnum_lower(stem)
+            if norm.len() >= 2u64 {
+                out.push(move norm)
+            }
+        }
+    }
+    out
+}
+
+priv fn is_installer_file(name: str) -> bool {
+    let ext = cp.core.file_extension(name)
+    ext == "dmg" || ext == "pkg" || ext == "mpkg"
+}
+
+priv fn installer_matches_installed_app(installer_name: str, app_norms: Vec<str>) -> bool {
+    if !is_installer_file(installer_name) || app_norms.is_empty() {
+        return false
+    }
+    let (stem, _) = split_stem_ext(installer_name)
+    let inst_norm = normalize_alnum_lower(stem)
+    if inst_norm.is_empty() {
+        return false
+    }
+    let inst_lead = leading_token_lower(stem)
+    for i in 0u64..app_norms.len() {
+        let app = app_norms[i]
+        if inst_norm == app || inst_lead == app {
+            return true
+        }
+        if inst_norm.starts_with(app) && inst_norm.len() > app.len() && is_ascii_digit(inst_norm.byte(app.len())) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_copy_suffix(stem_low: str) -> (str, bool) {
+    let trimmed = stem_low.trim()
+    // Pattern: "<base> (<digits>)"
+    if trimmed.len() >= 4u64 && trimmed.ends_with(")") {
+        let paren: Option<u64> = .None
+        let i = trimmed.len() - 1u64
+        while i > 0u64 {
+            i -= 1u64
+            let b = trimmed.byte(i)
+            if b == '(' {
+                paren = .Some(i)
+                break
+            }
+            if !is_ascii_digit(b) {
+                break
+            }
+        }
+        if paren is .Some(pos) {
+            if pos >= 2u64 && trimmed.byte(pos - 1u64) == ' ' && pos + 2u64 <= trimmed.len() - 1u64 {
+                let base_v: view str = trimmed[..pos - 1u64]
+                let base = base_v.trim()
+                if !base.is_empty() {
+                    return (base, true)
+                }
+            }
+        }
+    }
+
+    // Pattern: "<base> copy"
+    if trimmed.len() > 5u64 && trimmed.ends_with(" copy") {
+        let base_v: view str = trimmed[..trimmed.len() - 5u64]
+        let base = base_v.trim()
+        if !base.is_empty() {
+            return (base, true)
+        }
+    }
+
+    // Pattern: "<base> copy <digits>"
+    let j = trimmed.len()
+    while j > 0u64 && is_ascii_digit(trimmed.byte(j - 1u64)) {
+        j -= 1u64
+    }
+    if j < trimmed.len() && j >= 7u64 {
+        let before_digits: view str = trimmed[..j]
+        if before_digits.ends_with(" copy ") {
+            let base_v: view str = trimmed[..j - 6u64]
+            let base = base_v.trim()
+            if !base.is_empty() {
+                return (base, true)
+            }
+        }
+    }
+
+    (trimmed, false)
+}
+
+priv fn duplicate_canonical_stem_ext(name: str) -> (str, str, bool) {
+    let (stem, ext) = split_stem_ext(name)
+    let (canon, is_copy) = parse_copy_suffix(cp.core.ascii_lower(stem))
+    (canon, cp.core.ascii_lower(ext), is_copy)
+}
+
+priv fn detect_duplicate_entries(entries: Vec<cp.core.FsEntry>) -> (Vec<str>, Vec<str>, Vec<str>, u64, u64) {
+    let dup_paths: Vec<str> = []
+    let kept_paths: Vec<str> = []
+    let orphan_paths: Vec<str> = []
+    let dup_bytes = 0u64
+    let orphan_bytes = 0u64
+    let seen_key: Map<str, str> = Map.new()
+    let flagged: Set<str> = Set.new()
+
+    // First pass: map non-copy originals and detect exact stem+ext+size duplicates with a real kept original.
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let (canon, ext_low, is_copy) = duplicate_canonical_stem_ext(e.name)
+        if !is_copy && !canon.is_empty() {
+            let key = "${canon}|${ext_low}|${e.size_bytes}"
+            if seen_key.lookup(key) is .Some(orig) {
+                if !flagged.contains(e.path) {
+                    flagged.insert(e.path.clone())
+                    dup_paths.push(e.path.clone())
+                    kept_paths.push(orig)
+                    dup_bytes += e.size_bytes
+                }
+            } else {
+                seen_key.insert(move key, e.path.clone())
+            }
+        }
+    }
+
+    // Second pass: match copy-suffixed files strictly by canonical stem + extension + byte size.
+    // Unpaired or mismatched copy-named files stay in `orphan_paths` (never claimed as verified duplicates).
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let (canon, ext_low, is_copy) = duplicate_canonical_stem_ext(e.name)
+        if is_copy && !flagged.contains(e.path) {
+            flagged.insert(e.path.clone())
+            let key = "${canon}|${ext_low}|${e.size_bytes}"
+            if seen_key.lookup(key) is .Some(orig) {
+                dup_paths.push(e.path.clone())
+                kept_paths.push(orig)
+                dup_bytes += e.size_bytes
+            } else {
+                orphan_paths.push(e.path.clone())
+                orphan_bytes += e.size_bytes
+            }
+        }
+    }
+
+    (dup_paths, kept_paths, orphan_paths, dup_bytes, orphan_bytes)
+}
+
+pub fn resolve_tidy_rule(
+    category: cp.core.FileCategory,
+    rules: Vec<cp.core.TidyTypeRule>,
+) -> cp.core.TidyTypeRule {
+    for r in rules {
+        if r.category == category {
+            return r.clone()
+        }
+    }
+    cp.core.TidyTypeRule {
+        category,
+        kind: .DefaultSubfolder,
+        target: "",
+    }
+}
+
+pub fn sanitize_tidy_subfolder(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let parts = trimmed.split("/")
+    let clean: Vec<str> = []
+    for part in parts {
+        let p = part.trim()
+        if p.is_empty() || p == "." {
+            continue
+        }
+        if p == ".." {
+            return ""
+        }
+        clean.push(p)
+    }
+    if clean.is_empty() {
+        ""
+    } else {
+        std.text.join(clean, "/")
+    }
+}
+
+pub fn expand_tidy_home_path(raw: str, home_dir: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() {
+        return ""
+    }
+    if !home_dir.is_empty() && t == "~" {
+        return strip_trailing_slashes(home_dir)
+    }
+    if !home_dir.is_empty() && t.starts_with("~/") {
+        let rest: view str = t[2u64..]
+        return strip_trailing_slashes(cp.core.join_path(home_dir, rest.to_owned()))
+    }
+    strip_trailing_slashes(t)
+}
+
+pub fn resolve_tidy_dest_dir(
+    downloads_dir: str,
+    category: cp.core.FileCategory,
+    rule: cp.core.TidyTypeRule,
+    home_dir: str,
+) -> Option<str> {
+    let base_dl = strip_trailing_slashes(downloads_dir)
+    match rule.kind {
+        .LeaveInDownloads => .None
+        .DefaultSubfolder => {
+            let sub = cp.core.FileCategory.default_tidy_subfolder(category)
+            .Some(cp.core.join_path(base_dl, sub))
+        }
+        .CustomSubfolder => {
+            let sub = sanitize_tidy_subfolder(rule.target)
+            let eff = if sub.is_empty() {
+                cp.core.FileCategory.default_tidy_subfolder(category)
+            } else {
+                sub
+            }
+            .Some(cp.core.join_path(base_dl, eff))
+        }
+        .CustomFolder => {
+            let expanded = expand_tidy_home_path(rule.target, home_dir)
+            if expanded.is_empty() {
+                return .Some("")
+            }
+            if expanded == base_dl {
+                return .None
+            }
+            .Some(expanded)
+        }
+    }
+}
+
+/// Formats a destination directory unambiguously so subfolders inside Downloads
+/// display as `Downloads/Documents/` rather than looking like `~/Documents/`.
+pub fn format_tidy_dest_display(downloads_dir: str, dest_dir: str, home_dir: str) -> str {
+    let clean_dst = strip_trailing_slashes(dest_dir)
+    if clean_dst.is_empty() {
+        return "Choose a folder…"
+    }
+    let clean_dl = strip_trailing_slashes(downloads_dir)
+    let dl_name = cp.core.path_basename(clean_dl)
+    if dl_name.is_empty() {
+        dl_name = "Downloads"
+    }
+    let dl_prefix = if clean_dl == "/" { "/" } else { "${clean_dl}/" }
+    if clean_dst.starts_with(dl_prefix) && clean_dst.len() > dl_prefix.len() {
+        let rel: view str = clean_dst[dl_prefix.len()..]
+        return "${dl_name}/${rel}/"
+    }
+    let compact = cp.core.compact_path(clean_dst, home_dir)
+    if compact.ends_with("/") { compact } else { "${compact}/" }
+}
+
+priv fn unique_dest_path_reserved(dest_dir: str, name: str, reserved: Set<str>) -> str needs { std.sys.Fs } {
+    let first = cp.core.join_path(dest_dir, name)
+    if !lstat_exists(first) && !reserved.contains(first) {
+        return first
+    }
+    let (stem, dot_ext) = split_stem_ext(name)
+    let n = 2u64
+    while n < 10_000u64 {
+        let cand = cp.core.join_path(dest_dir, "${stem} (${n})${dot_ext}")
+        if !lstat_exists(cand) && !reserved.contains(cand) {
+            return cand
+        }
+        n += 1u64
+    }
+    cp.core.join_path(dest_dir, "${stem} (copy)${dot_ext}")
+}
+
+priv fn tidy_category_rank(c: cp.core.FileCategory) -> u64 {
+    let cats = cp.core.FileCategory.tidy_categories()
+    for i in 0u64..cats.len() {
+        if cats[i] == c {
+            return i
+        }
+    }
+    99u64
+}
+
+priv fn group_tidy_entries_by_category(entries: Vec<cp.core.FsEntry>) -> Vec<cp.core.KindGroupSummary> {
+    let counts: Map<cp.core.FileCategory, u64> = Map.new()
+    let totals: Map<cp.core.FileCategory, u64> = Map.new()
+    let order: Vec<cp.core.FileCategory> = []
+    for i in 0u64..entries.len() {
+        let c = entries[i].category
+        if !counts.contains(c) {
+            order.push(c)
+        }
+        counts.insert(c, (counts.lookup(c) ?? 0u64) + 1u64)
+        totals.insert(c, (totals.lookup(c) ?? 0u64) + entries[i].size_bytes)
+    }
+    order.sort_by { a, b => cmp_u64(tidy_category_rank(a), tidy_category_rank(b)) }
+    let out: Vec<cp.core.KindGroupSummary> = Vec.with_capacity(order.len())
+    for c in order {
+        out.push(cp.core.KindGroupSummary {
+            group_name: cp.core.FileCategory.plural_label(c),
+            category: c,
+            count: counts.lookup(c) ?? 0u64,
+            total_bytes: totals.lookup(c) ?? 0u64,
+        })
+    }
+    out
+}
+
+pub fn build_tidy_plan(dir: str, now_ns: i64, apps_dir: str) -> cp.core.TidyPlan needs { std.sys.Fs } {
+    build_tidy_plan_with_rules(dir, now_ns, apps_dir, [], "")
+}
+
+pub fn build_tidy_plan_with_rules(
+    dir: str,
+    now_ns: i64,
+    apps_dir: str,
+    rules: Vec<cp.core.TidyTypeRule>,
+    home_dir: str,
+) -> cp.core.TidyPlan needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return cp.core.TidyPlan {
+                target_dir: dir.clone(),
+                total_bytes: 0u64,
+                folder_count: 0u64,
+                loose_count: 0u64,
+                moves: [],
+                by_kind: [],
+                suggestions: [],
+            }
+        }
+    }
+
+    let empty_git: Map<str, str> = Map.new()
+    let loose_entries: Vec<cp.core.FsEntry> = []
+    let folder_count = 0u64
+    let total_bytes = 0u64
+
+    for i in 0u64..raw.len() {
+        let de = raw[i]
+        if de.name.starts_with(".") || de.hidden {
+            continue
+        }
+        if de.kind == .Dir {
+            folder_count += 1u64
+            continue
+        }
+        if cp.core.is_in_progress_download(de.name) {
+            continue
+        }
+        let entry = build_fs_entry(dir, de, empty_git, false)
+        if entry.is_dir {
+            folder_count += 1u64
+            continue
+        }
+        total_bytes += entry.size_bytes
+        loose_entries.push(move entry)
+    }
+
+    loose_entries.sort_by { a, b =>
+        let c = cmp_str(cp.core.ascii_lower(a.name), cp.core.ascii_lower(b.name))
+        if c == .Equal { cmp_str(a.name, b.name) } else { c }
+    }
+
+    let moves: Vec<cp.core.TidyMove> = Vec.with_capacity(loose_entries.len())
+    let reserved: Set<str> = Set.new()
+    let dest_dirs_used: Set<str> = Set.new()
+
+    for i in 0u64..loose_entries.len() {
+        let e = loose_entries[i]
+        let rule = resolve_tidy_rule(e.category, rules)
+        match resolve_tidy_dest_dir(dir, e.category, rule, home_dir) {
+            .None => {
+                moves.push(cp.core.TidyMove {
+                    src: e.path.clone(),
+                    dst: "",
+                    file_name: e.name.clone(),
+                    kind_dir: "Leave in Downloads",
+                    dest_display: "Leave in Downloads",
+                    category: e.category,
+                    size_bytes: e.size_bytes,
+                    included: false,
+                    skipped_by_rule: true,
+                })
+            }
+            .Some(dest_dir) => {
+                let disp = format_tidy_dest_display(dir, dest_dir, home_dir)
+                let dst = if dest_dir.is_empty() {
+                    ""
+                } else {
+                    let chosen = unique_dest_path_reserved(dest_dir, e.name, reserved)
+                    reserved.insert(chosen.clone())
+                    dest_dirs_used.insert(dest_dir.clone())
+                    chosen
+                }
+                let short_dir = if dest_dir.is_empty() { "" } else { cp.core.path_basename(dest_dir) }
+                moves.push(cp.core.TidyMove {
+                    src: e.path.clone(),
+                    dst,
+                    file_name: e.name.clone(),
+                    kind_dir: short_dir,
+                    dest_display: disp,
+                    category: e.category,
+                    size_bytes: e.size_bytes,
+                    included: true,
+                    skipped_by_rule: false,
+                })
+            }
+        }
+    }
+
+    let by_kind = group_tidy_entries_by_category(loose_entries)
+    let dest_folder_count = dest_dirs_used.len()
+    let suggestions: Vec<cp.core.TidySuggestion> = []
+
+    // Suggestion 1: Redundant installers matching an installed .app in apps_dir
+    let app_norms = collect_installed_app_norms(apps_dir)
+    let inst_paths: Vec<str> = []
+    let inst_bytes = 0u64
+    for i in 0u64..loose_entries.len() {
+        let e = loose_entries[i]
+        if installer_matches_installed_app(e.name, app_norms) {
+            inst_paths.push(e.path.clone())
+            inst_bytes += e.size_bytes
+        }
+    }
+    if !inst_paths.is_empty() {
+        let cnt = inst_paths.len()
+        suggestions.push(cp.core.TidySuggestion {
+            title: if cnt == 1u64 { "1 redundant installer" } else { "${cnt} redundant installers" },
+            detail: "Already installed in ${apps_dir} (${cp.core.format_bytes(inst_bytes)})",
+            action_label: "Move to Trash",
+            bytes: inst_bytes,
+            paths: inst_paths,
+            kind: .Installers,
+        })
+    }
+
+    // Suggestion 2: Verified duplicates & unpaired copy-named files
+    let (dup_paths, kept_paths, orphan_paths, dup_bytes, orphan_bytes) = detect_duplicate_entries(loose_entries)
+    if !dup_paths.is_empty() {
+        let cnt = dup_paths.len()
+        suggestions.push(cp.core.TidySuggestion {
+            title: if cnt == 1u64 { "1 likely duplicate" } else { "${cnt} likely duplicates" },
+            detail: "Verified copy matching existing file (${cp.core.format_bytes(dup_bytes)})",
+            action_label: "Review duplicates",
+            bytes: dup_bytes,
+            paths: dup_paths,
+            kept_paths,
+            kind: .Duplicates,
+        })
+    } else if !orphan_paths.is_empty() {
+        let cnt = orphan_paths.len()
+        suggestions.push(cp.core.TidySuggestion {
+            title: if cnt == 1u64 { "1 copy-named file" } else { "${cnt} copy-named files" },
+            detail: "Copy suffix found, no matching original in this folder (${cp.core.format_bytes(orphan_bytes)})",
+            action_label: "Review file",
+            bytes: orphan_bytes,
+            paths: orphan_paths,
+            kept_paths: [],
+            kind: .Duplicates,
+        })
+    }
+
+    // Suggestion 3: Loose files untouched > 90 days
+    let old_paths: Vec<str> = []
+    let old_bytes = 0u64
+    if now_ns > 0i64 {
+        for i in 0u64..loose_entries.len() {
+            let e = loose_entries[i]
+            if e.modified_ns > 0i64 && (now_ns - e.modified_ns) > NINETY_DAYS_NS {
+                old_paths.push(e.path.clone())
+                old_bytes += e.size_bytes
+            }
+        }
+    }
+    if !old_paths.is_empty() {
+        let cnt = old_paths.len()
+        suggestions.push(cp.core.TidySuggestion {
+            title: if cnt == 1u64 { "1 file untouched over 90 days" } else { "${cnt} files untouched over 90 days" },
+            detail: "Older than 90 days (${cp.core.format_bytes(old_bytes)})",
+            action_label: "Review old files",
+            bytes: old_bytes,
+            paths: old_paths,
+            kind: .OldFiles,
+        })
+    }
+
+    cp.core.TidyPlan {
+        target_dir: dir.clone(),
+        total_bytes,
+        folder_count: dest_folder_count,
+        loose_count: loose_entries.len(),
+        moves,
+        by_kind,
+        suggestions,
+    }
+}
+
+/// Creates missing subfolder chain inside `root_dir` up to `dest_dir`, recording every created
+/// directory in top-down order so reverse-order undo removes the full chain cleanly.
+priv fn create_tidy_subfolders(
+    root_dir: str,
+    dest_dir: str,
+    mut created_dirs: Set<str>,
+    mut created_order: Vec<str>,
+    mut ops: Vec<cp.core.UndoFileOp>,
+) needs { std.sys.Fs } fails { FsError } {
+    let clean_root = strip_trailing_slashes(root_dir)
+    let clean_dest = strip_trailing_slashes(dest_dir)
+    if clean_dest == clean_root {
+        ensure_existing_dir(clean_dest)?
+        return
+    }
+    let to_create: Vec<str> = []
+    let cur = clean_dest.clone()
+    while cur != clean_root && cur != "/" {
+        if lstat_exists(cur) {
+            ensure_existing_dir(cur)?
+            break
+        }
+        to_create.push(cur.clone())
+        let next = cp.core.path_parent(cur)
+        if next == cur {
+            break
+        }
+        cur = next
+    }
+    let k = to_create.len()
+    while k > 0u64 {
+        k -= 1u64
+        let d = to_create[k]
+        if !lstat_exists(d) {
+            try {
+                std.sys.Fs.create_dir_mode(d, 493u32)?
+            } catch {
+                e => fail io_err_kind("create tidy folder", d, e)
+            }
+            if !created_dirs.contains(d) {
+                created_dirs.insert(d.clone())
+                created_order.push(d.clone())
+                ops.push(.CreateDir { dir: d.clone() })
+            }
+        }
+    }
+}
+
+/// Applies `plan`, respecting per-file `included` flags and reporting missing/unwritable
+/// destinations per file without aborting the remaining files.
+pub fn apply_tidy_plan_with_report(
+    plan: cp.core.TidyPlan,
+    now_ns: i64,
+) -> cp.core.TidyApplyResult needs { std.sys.Fs } {
+    let ops: Vec<cp.core.UndoFileOp> = []
+    let failures: Vec<cp.core.TidyMoveFailure> = []
+    let created_dirs: Set<str> = Set.new()
+    let created_order: Vec<str> = []
+    let dirs_with_moves: Set<str> = Set.new()
+    let moved_count = 0u64
+    let skipped_count = 0u64
+    let clean_target = strip_trailing_slashes(plan.target_dir)
+
+    for i in 0u64..plan.moves.len() {
+        let mv = plan.moves[i]
+        if !mv.included || mv.skipped_by_rule {
+            skipped_count += 1u64
+            continue
+        }
+        if mv.dst.trim().is_empty() {
+            failures.push(cp.core.TidyMoveFailure {
+                src: mv.src.clone(),
+                dst: mv.dst.clone(),
+                file_name: mv.file_name.clone(),
+                reason: "Destination folder is not set",
+            })
+            continue
+        }
+        if !lstat_exists(mv.src) {
+            failures.push(cp.core.TidyMoveFailure {
+                src: mv.src.clone(),
+                dst: mv.dst.clone(),
+                file_name: mv.file_name.clone(),
+                reason: "Source file no longer exists",
+            })
+            continue
+        }
+        let dest_dir = strip_trailing_slashes(cp.core.path_parent(mv.dst))
+        let inside_downloads = is_same_or_child_path(clean_target, dest_dir)
+        if inside_downloads {
+            let mk_res = try {
+                create_tidy_subfolders(clean_target, dest_dir, mut created_dirs, mut created_order, mut ops)?
+            }
+            if mk_res is .Err(e) {
+                failures.push(cp.core.TidyMoveFailure {
+                    src: mv.src.clone(),
+                    dst: mv.dst.clone(),
+                    file_name: mv.file_name.clone(),
+                    reason: e.message,
+                })
+                continue
+            }
+        } else {
+            // External chosen destinations must already exist and be a directory.
+            if !lstat_exists(dest_dir) {
+                failures.push(cp.core.TidyMoveFailure {
+                    src: mv.src.clone(),
+                    dst: mv.dst.clone(),
+                    file_name: mv.file_name.clone(),
+                    reason: "Destination folder does not exist: ${dest_dir}",
+                })
+                continue
+            }
+            if (try ensure_existing_dir(dest_dir)) is .Err(e) {
+                failures.push(cp.core.TidyMoveFailure {
+                    src: mv.src.clone(),
+                    dst: mv.dst.clone(),
+                    file_name: mv.file_name.clone(),
+                    reason: e.message,
+                })
+                continue
+            }
+        }
+
+        let empty_res = Set.new<str>()
+        let final_dst = if lstat_exists(mv.dst) {
+            unique_dest_path_reserved(dest_dir, mv.file_name, empty_res)
+        } else {
+            mv.dst.clone()
+        }
+        match try move_path_checked(mv.src, final_dst) {
+            .Ok(_) => {
+                ops.push(.Move { from: mv.src.clone(), to: final_dst })
+                dirs_with_moves.insert(dest_dir.clone())
+                moved_count += 1u64
+            }
+            .Err(e) => {
+                failures.push(cp.core.TidyMoveFailure {
+                    src: mv.src.clone(),
+                    dst: final_dst,
+                    file_name: mv.file_name.clone(),
+                    reason: e.message,
+                })
+            }
+        }
+    }
+
+    // Clean up any subfolder we created that ended up empty because all its moves failed.
+    let removed_empty: Set<str> = Set.new()
+    let ci = created_order.len()
+    while ci > 0u64 {
+        ci -= 1u64
+        let d = created_order[ci]
+        if !dirs_with_moves.contains(d) {
+            let is_empty = try {
+                (std.sys.Fs.list(d)?).is_empty()
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if is_empty {
+                if (try std.sys.Fs.remove(d)) is .Ok(_) {
+                    removed_empty.insert(d.clone())
+                }
+            }
+        }
+    }
+    if !removed_empty.is_empty() {
+        let filtered_ops: Vec<cp.core.UndoFileOp> = []
+        for op in ops {
+            if op is .CreateDir { dir } && removed_empty.contains(dir) {
+                continue
+            }
+            filtered_ops.push(op.clone())
+        }
+        ops = filtered_ops
+    }
+
+    let label = if moved_count == 1u64 {
+        "Tidy 1 file"
+    } else {
+        "Tidy ${moved_count} files"
+    }
+
+    let record = cp.core.UndoRecord {
+        id: make_op_id(now_ns),
+        label,
+        ops,
+        created_ns: now_ns,
+    }
+    cp.core.TidyApplyResult {
+        record,
+        moved_count,
+        skipped_count,
+        failures,
+    }
+}
+
+pub fn apply_tidy_plan(plan: cp.core.TidyPlan, now_ns: i64) -> cp.core.UndoRecord needs { std.sys.Fs } fails { FsError } {
+    let res = apply_tidy_plan_with_report(plan, now_ns)
+    if res.moved_count == 0u64 && !res.failures.is_empty() {
+        fail FsError { message: res.failures[0u64].reason.clone() }
+    }
+    res.record
+}

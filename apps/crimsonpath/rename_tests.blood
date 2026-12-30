@@ -1,0 +1,27 @@
+namespace crimsonpath
+
+test "rename: an unchanged name records no undo, a taken name overwrites nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-rename")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let a = cp.core.join_path(root, "a.txt")
+        let b = cp.core.join_path(root, "b.txt")
+        std.sys.write_text(a, "A")?
+        std.sys.write_text(b, "B")?
+
+        let s = open_app_state("", root, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .BeginRename(a.clone()), mut cmds)
+        update(mut s, .ConfirmRename, mut cmds)
+        assert s.panes[0u64].renaming_path.is_none()
+        assert s.undo_stack.is_empty()
+
+        update(mut s, .BeginRename(a.clone()), mut cmds)
+        update(mut s, .SetRenameInput("b.txt"), mut cmds)
+        update(mut s, .ConfirmRename, mut cmds)
+        assert s.panes[0u64].renaming_path.is_none()
+        assert std.sys.Fs.read_text(a)? == "A"
+        assert std.sys.Fs.read_text(b)? == "B"
+    }
+}

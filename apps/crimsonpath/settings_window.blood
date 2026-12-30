@@ -1,0 +1,974 @@
+namespace crimsonpath
+
+// Native movable macOS Settings window (NSWindow + NSTabViewController toolbar tabs),
+// System/Light/Dark appearance synchronization, and per-file-type "Open with" rules.
+
+pub const SETTINGS_EVT_NONE: i32 = 0
+pub const SETTINGS_EVT_CLOSED: i32 = 1
+pub const SETTINGS_EVT_TAB_CHANGED: i32 = 2
+pub const SETTINGS_EVT_APPEARANCE: i32 = 3
+pub const SETTINGS_EVT_BOOL: i32 = 4
+pub const SETTINGS_EVT_DEFAULT_VIEW: i32 = 5
+pub const SETTINGS_EVT_DEFAULT_SORT: i32 = 6
+pub const SETTINGS_EVT_ICON_SCALE: i32 = 7
+pub const SETTINGS_EVT_TEXT_SCALE: i32 = 8
+pub const SETTINGS_EVT_TERMINAL_APP: i32 = 9
+pub const SETTINGS_EVT_EDITOR_APP: i32 = 10
+pub const SETTINGS_EVT_OPEN_WITH_RULE: i32 = 11
+pub const SETTINGS_EVT_OPEN_WITH_REMOVE: i32 = 12
+pub const SETTINGS_EVT_OPEN_WITH_RESET: i32 = 13
+pub const SETTINGS_EVT_DOWNLOADS_DIR: i32 = 14
+pub const SETTINGS_EVT_TIDY_RULE: i32 = 15
+pub const SETTINGS_EVT_TIDY_SPLIT: i32 = 16
+pub const SETTINGS_EVT_TIDY_RESET: i32 = 17
+pub const SETTINGS_EVT_SIDEBAR_ITEM: i32 = 18
+pub const SETTINGS_EVT_TAG_VISIBLE: i32 = 19
+pub const SETTINGS_EVT_TAGS_SHOW_ALL: i32 = 20
+pub const SETTINGS_EVT_CLEAR_CACHES: i32 = 21
+pub const SETTINGS_EVT_FRAME_MOVED: i32 = 22
+pub const SETTINGS_EVT_TAG_ADD: i32 = 23
+pub const SETTINGS_EVT_TAG_REMOVE: i32 = 24
+pub const SETTINGS_EVT_TAG_COLOR: i32 = 25
+pub const SETTINGS_EVT_TAG_FAVORITE: i32 = 26
+pub const SETTINGS_EVT_TINT_FOLDERS: i32 = 27
+
+extern service CpSettings {
+    fn init() -> i32 = "cp_settings_init"
+    fn open(json: [u8], tab_idx: i32) -> i32 = "cp_settings_open"
+    fn sync(json: [u8]) -> i32 = "cp_settings_sync"
+    fn close() -> i32 = "cp_settings_close"
+    fn is_open() -> i32 = "cp_settings_is_open"
+    fn cg_wid() -> i32 = "cp_settings_cg_wid"
+    fn live_count() -> i32 = "cp_settings_live_count"
+    fn capture_png(out_path: [u8]) -> i32 = "cp_settings_capture_png"
+    fn select_tab(tab_idx: i32) -> i32 = "cp_settings_select_tab"
+    fn get_frame(mut out_x: f32, mut out_y: f32, mut out_w: f32, mut out_h: f32) -> i32 = "cp_settings_get_frame"
+    fn move_win(x: f32, y: f32) -> i32 = "cp_settings_move"
+    fn set_active(active: i32) -> i32 = "cp_settings_set_active"
+    fn poll_event(mut out_kind: i32, mut out_buf: [u8]) -> i32 = "cp_settings_poll_event"
+    fn open_with_app(path: [u8], app: [u8]) -> i32 = "cp_settings_open_with_app"
+}
+
+pub struct SettingsWindowState {
+    pub native_ready: bool = false
+    pub wake_fd: Option<i32> = .None
+    pub cg_wid: i32 = 0
+    pub active_tab_idx: i32 = 0
+    pub cli_appearance_override: Option<cp.core.AppearanceMode> = .None
+    pub system_is_dark_cache: bool = false
+    pub needs_open: bool = false
+    pub needs_close: bool = false
+    pub needs_sync: bool = false
+    pub pending_select_tab: Option<i32> = .None
+    pub pending_move: Option<(f32, f32)> = .None
+    pub pending_active: Option<bool> = .None
+    pub pending_capture_path: Option<str> = .None
+    pub last_capture_ok: bool = false
+    pub live_count: i32 = 0
+    pub last_sync_json: str = ""
+    pub frame_x: f32 = 0.0
+    pub frame_y: f32 = 0.0
+    pub frame_w: f32 = 0.0
+    pub frame_h: f32 = 0.0
+    pub qa_last_open_with_path: str = ""
+    pub qa_last_open_with_app: str = ""
+}
+
+pub enum SettingsWindowMsg {
+    SetAppearanceMode(cp.core.AppearanceMode)
+    SetOpenWithRule { file_type: str, target: str }
+    RemoveOpenWithRule(str)
+    ResetOpenWithRules
+    SetSidebarItemVisible { key: str, visible: bool }
+    SetSidebarTagVisible { tag: str, visible: bool }
+    ShowAllSidebarTags
+    SetDefaultSortKey(cp.core.SortKey)
+    SetShowPathBar(bool)
+    SetShowStatusBar(bool)
+    SetShowExtensions(bool)
+    SetConfirmEmptyTrash(bool)
+    SetSettingsWinFrame(str)
+    SelectNativeTab(i32)
+    ClearCaches
+}
+
+// ---------- Appearance Helpers (System / Light / Dark) ----------
+
+pub fn settings_effective_appearance_mode(s: AppState) -> cp.core.AppearanceMode {
+    s.settings_win.cli_appearance_override ?? s.settings.appearance_mode
+}
+
+pub fn settings_appearance_mode_to_i32(m: cp.core.AppearanceMode) -> i32 {
+    match m {
+        .System => 0
+        .Light => 1
+        .Dark => 2
+    }
+}
+
+pub fn settings_appearance_mode_label(m: cp.core.AppearanceMode) -> str {
+    match m {
+        .System => "system"
+        .Light => "light"
+        .Dark => "dark"
+    }
+}
+
+pub fn settings_appearance_mode_from_str(raw: str) -> Option<cp.core.AppearanceMode> {
+    match cp.core.ascii_lower(raw.trim()) {
+        "system" | "auto" => .Some(.System)
+        "light" => .Some(.Light)
+        "dark" => .Some(.Dark)
+        _ => .None
+    }
+}
+
+pub fn settings_resolve_is_dark(s: AppState) -> bool {
+    match settings_effective_appearance_mode(s) {
+        .System => s.settings_win.system_is_dark_cache
+        .Light => false
+        .Dark => true
+    }
+}
+
+pub fn settings_apply_appearance_mode(mut s: AppState, mode: cp.core.AppearanceMode) needs { std.sys.Fs } {
+    s.settings_win.cli_appearance_override = .None
+    s.settings.appearance_mode = mode
+    let next_dark = match mode {
+        .System => s.settings_win.system_is_dark_cache
+        .Light => false
+        .Dark => true
+    }
+    s.settings.dark_theme = next_dark
+    s.theme = Theme.for_dark(next_dark)
+    s.pending_theme_sync = .Some(next_dark)
+    s.win_mgr.dirty_all_windows = true
+    s.settings_win.needs_sync = true
+    persist_settings(s)
+    if s.active_tab == .MarkdownDoc {
+        queue_markdown_svgs(mut s)
+    }
+}
+
+pub fn settings_sync_system_appearance_live(mut s: AppState) needs { CpGlass } {
+    let sys_dark = CpGlass.system_is_dark() != 0
+    s.settings_win.system_is_dark_cache = sys_dark
+    let mode = settings_effective_appearance_mode(s)
+    let want_dark = match mode {
+        .System => sys_dark
+        .Light => false
+        .Dark => true
+    }
+    s.theme = Theme.for_dark(want_dark)
+    let _ = CpGlass.set_appearance_mode(settings_appearance_mode_to_i32(mode))
+    sync_golden_gate_theme_live(mut s)
+    s.settings_win.needs_sync = true
+    s.win_mgr.dirty_all_windows = true
+}
+
+// ---------- Sidebar & Tag Visibility Helpers ----------
+
+pub fn settings_sidebar_item_visible(s: AppState, key: str) -> bool {
+    !s.settings.hidden_sidebar_items.contains(key)
+}
+
+pub fn settings_sidebar_tag_visible(s: AppState, tag: str) -> bool {
+    tags_is_sidebar_visible(s, tag)
+}
+
+priv fn toggle_vec_membership(items: Vec<str>, item: str, present: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let found = false
+    for x in items {
+        if x == item {
+            if present {
+                out.push(x.clone())
+                found = true
+            }
+        } else {
+            out.push(x.clone())
+        }
+    }
+    if present && !found {
+        out.push(item.clone())
+    }
+    out
+}
+
+// ---------- Per-File-Type "Open with" Rules (CrimsonPath-only, never alters macOS defaults) ----------
+
+pub fn settings_open_with_builtin_types() -> Vec<(str, str, bool)> {
+    [
+        ("markdown", "Markdown (.md)", true),
+        ("code", "Code (.blood, .py, .rs, .ts, .js)", true),
+        ("plain_text", "Plain Text (.txt, .log)", true),
+        ("images", "Images (.png, .jpg, .heic, .svg)", false),
+        ("pdfs", "PDFs (.pdf)", false),
+        ("archives", "Archives (.zip, .tar, .gz)", false),
+        ("video", "Video (.mp4, .mov, .mkv)", false),
+        ("audio", "Audio (.mp3, .wav, .m4a)", false),
+    ]
+}
+
+priv fn is_open_with_plain_text_ext(low_ext: str) -> bool {
+    match low_ext {
+        "txt" | "log" | "text" | "ini" | "conf" | "cfg" | "env" | "csv" | "tsv" => true
+        _ => false
+    }
+}
+
+pub fn settings_file_type_key_for_path(path: str) -> str {
+    let name = cp.core.path_basename(path)
+    let (cat, _) = cp.core.classify_file(name, false)
+    let low = cp.core.ascii_lower(cp.core.file_extension(name))
+    if cat == .Markdown { return "markdown" }
+    if is_open_with_plain_text_ext(low) { return "plain_text" }
+    match cat {
+        .Code => "code"
+        .Image => "images"
+        .Pdf => "pdfs"
+        .Archive => "archives"
+        .Video => "video"
+        .Audio => "audio"
+        _ => ""
+    }
+}
+
+pub fn settings_resolve_open_with(settings: cp.core.AppSettings, path: str) -> str {
+    let name = cp.core.path_basename(path)
+    let low_ext = cp.core.ascii_lower(cp.core.file_extension(name))
+    if !low_ext.is_empty() {
+        let dot_ext = ".${low_ext}"
+        for r in settings.open_with_rules {
+            if cp.core.ascii_lower(r.file_type.trim()) == dot_ext {
+                let t = r.target.trim()
+                if !t.is_empty() {
+                    return t
+                }
+            }
+        }
+    }
+    let grp = settings_file_type_key_for_path(path)
+    if !grp.is_empty() {
+        for r in settings.open_with_rules {
+            if cp.core.ascii_lower(r.file_type.trim()) == grp {
+                return r.target.trim()
+            }
+        }
+    }
+    if grp == "markdown" {
+        return "builtin"
+    }
+    ""
+}
+
+pub fn settings_upsert_open_with_rule(
+    rules: Vec<cp.core.OpenWithRule>,
+    file_type: str,
+    target: str,
+) -> Vec<cp.core.OpenWithRule> {
+    let key = cp.core.ascii_lower(file_type.trim())
+    let tgt = target.trim()
+    if key.is_empty() { return rules.clone() }
+    let is_custom = key.starts_with(".")
+    let remove_default = !is_custom && key != "markdown" && (tgt.is_empty() || tgt == "system")
+    let out: Vec<cp.core.OpenWithRule> = []
+    let replaced = false
+    for r in rules {
+        if cp.core.ascii_lower(r.file_type.trim()) == key {
+            if !remove_default {
+                out.push(cp.core.OpenWithRule { file_type: key.clone(), target: tgt.clone() })
+            }
+            replaced = true
+        } else {
+            out.push(r.clone())
+        }
+    }
+    if !replaced && !remove_default {
+        out.push(cp.core.OpenWithRule { file_type: key, target: tgt })
+    }
+    out
+}
+
+pub fn settings_remove_open_with_rule(
+    rules: Vec<cp.core.OpenWithRule>,
+    file_type: str,
+) -> Vec<cp.core.OpenWithRule> {
+    let key = cp.core.ascii_lower(file_type.trim())
+    let out: Vec<cp.core.OpenWithRule> = []
+    for r in rules {
+        if cp.core.ascii_lower(r.file_type.trim()) != key {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+// ---------- Message Handler ----------
+
+pub fn update_settings_window_msg(mut s: AppState, move msg: SettingsWindowMsg) needs { std.sys.Fs } {
+    match move msg {
+        .SetAppearanceMode(mode) => {
+            settings_apply_appearance_mode(mut s, mode)
+        }
+        .SetOpenWithRule { file_type, target } => {
+            s.settings.open_with_rules = settings_upsert_open_with_rule(s.settings.open_with_rules, file_type, target)
+            persist_settings(s)
+            s.settings_win.needs_sync = true
+        }
+        .RemoveOpenWithRule(file_type) => {
+            s.settings.open_with_rules = settings_remove_open_with_rule(s.settings.open_with_rules, file_type)
+            persist_settings(s)
+            s.settings_win.needs_sync = true
+        }
+        .ResetOpenWithRules => {
+            s.settings.open_with_rules = []
+            persist_settings(s)
+            s.settings_win.needs_sync = true
+        }
+        .SetSidebarItemVisible { key, visible } => {
+            s.settings.hidden_sidebar_items = toggle_vec_membership(s.settings.hidden_sidebar_items, key, !visible)
+            persist_settings(s)
+            s.win_mgr.dirty_all_windows = true
+            s.settings_win.needs_sync = true
+        }
+        .SetSidebarTagVisible { tag, visible } => {
+            tags_registry_set_sidebar(mut s, tag, visible)
+        }
+        .ShowAllSidebarTags => {
+            tags_registry_show_all_sidebar(mut s)
+        }
+        .SetDefaultSortKey(sk) => {
+            s.settings.default_sort_key = sk
+            persist_settings(s)
+            s.settings_win.needs_sync = true
+        }
+        .SetShowPathBar(show) => {
+            s.settings.show_path_bar = show
+            persist_settings(s)
+            s.win_mgr.dirty_all_windows = true
+            s.settings_win.needs_sync = true
+        }
+        .SetShowStatusBar(show) => {
+            s.settings.show_status_bar = show
+            persist_settings(s)
+            s.win_mgr.dirty_all_windows = true
+            s.settings_win.needs_sync = true
+        }
+        .SetShowExtensions(show) => {
+            s.settings.show_extensions = show
+            persist_settings(s)
+            s.win_mgr.dirty_all_windows = true
+            s.settings_win.needs_sync = true
+        }
+        .SetConfirmEmptyTrash(confirm) => {
+            s.settings.confirm_empty_trash = confirm
+            persist_settings(s)
+            s.settings_win.needs_sync = true
+        }
+        .SetSettingsWinFrame(frame) => {
+            if s.settings.settings_win_frame != frame {
+                s.settings.settings_win_frame = frame
+                persist_settings(s)
+            }
+        }
+        .SelectNativeTab(idx) => {
+            let clamped = if idx < 0 { 0 } else if idx > 5 { 5 } else { idx }
+            s.settings_win.active_tab_idx = clamped
+            s.settings_win.pending_select_tab = .Some(clamped)
+        }
+        .ClearCaches => {
+            mem_on_pressure(mut s, 1)
+            push_toast(mut s, "Cleared thumbnail & icon caches", false)
+            s.win_mgr.dirty_all_windows = true
+        }
+    }
+}
+
+// ---------- Native JSON Payload Serialization ----------
+
+@derive(std.Json)
+priv struct NativeTagRow {
+    name: str = ""
+    hex: str = ""
+    color: i32 = 0
+    visible: bool = true
+    favorite: bool = false
+}
+
+@derive(std.Json)
+priv struct NativeFavRow {
+    name: str = ""
+    path: str = ""
+}
+
+@derive(std.Json)
+priv struct NativeOpenWithRow {
+    key: str = ""
+    label: str = ""
+    target: str = ""
+    allow_builtin: bool = false
+    removable: bool = false
+    candidates: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct NativeTidyRow {
+    cat: str = ""
+    label: str = ""
+    kind: str = "default"
+    target: str = ""
+    default_sub: str = ""
+    own_sub: str = ""
+}
+
+@derive(std.Json)
+priv struct NativeSettingsPayload {
+    appearance_mode: i32 = 0
+    start_in_last_folder: bool = true
+    default_view: i32 = 0
+    default_sort_key: i32 = 0
+    show_hidden: bool = false
+    sidebar_hidden: bool = false
+    show_path_bar: bool = true
+    show_status_bar: bool = true
+    show_extensions: bool = true
+    confirm_empty_trash: bool = true
+    text_scale: f32 = 1.0
+    icon_scale: i32 = 1
+    downloads_dir: str = ""
+    downloads_display: str = ""
+    terminal_app: str = "Terminal"
+    editor_app: str = ""
+    installed_terminals: Vec<str> = []
+    installed_editors: Vec<str> = []
+    hidden_sidebar_items: Vec<str> = []
+    favorites: Vec<NativeFavRow> = []
+    tags: Vec<NativeTagRow> = []
+    tint_folders_by_tag: bool = false
+    open_with_rows: Vec<NativeOpenWithRow> = []
+    tidy_rows: Vec<NativeTidyRow> = []
+    frame: str = ""
+}
+
+priv fn icon_scale_to_i32(sc: cp.core.IconScale) -> i32 {
+    match sc {
+        .Small => 0
+        .Medium => 1
+        .Large => 2
+    }
+}
+
+priv fn icon_scale_from_i32(raw: i32) -> cp.core.IconScale {
+    if raw == 0 { .Small } else if raw == 2 { .Large } else { .Medium }
+}
+
+priv fn tidy_cat_wire_key(c: cp.core.FileCategory) -> str {
+    match c {
+        .Document => "document"
+        .Spreadsheet => "spreadsheet"
+        .Presentation => "presentation"
+        .Markdown => "markdown"
+        .Code => "code"
+        .Pdf => "pdf"
+        .Image => "image"
+        .Video => "video"
+        .Audio => "audio"
+        .Archive => "archive"
+        .Installer => "installer"
+        _ => "other"
+    }
+}
+
+priv fn tidy_kind_wire_str(k: cp.core.TidyDestKind) -> str {
+    match k {
+        .DefaultSubfolder => "default"
+        .CustomSubfolder => "subfolder"
+        .CustomFolder => "folder"
+        .LeaveInDownloads => "leave"
+    }
+}
+
+priv fn open_with_candidates_for(s: AppState, key: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let extras: Vec<str> = match key {
+        "markdown" | "code" | "plain_text" => ["TextEdit"]
+        "images" => ["Preview"]
+        "pdfs" => ["Preview", "Safari"]
+        "archives" => ["Archive Utility"]
+        "video" => ["QuickTime Player", "VLC", "IINA"]
+        "audio" => ["Music", "QuickTime Player", "VLC", "IINA"]
+        _ => ["TextEdit", "Preview"]
+    }
+    if key == "markdown" || key == "code" || key == "plain_text" || key.starts_with(".") {
+        for ed in s.devtools.installed_editors {
+            if !out.contains(ed) { out.push(ed.clone()) }
+        }
+    }
+    for app in extras {
+        if !out.contains(app) && devtools_check_app_installed_fs(s.home_dir, app) {
+            out.push(app.clone())
+        }
+    }
+    out
+}
+
+pub fn settings_build_native_json(s: AppState) -> str needs { std.sys.Fs } {
+    let fav_rows: Vec<NativeFavRow> = []
+    for fp in s.settings.favorites {
+        fav_rows.push(NativeFavRow { name: cp.core.path_basename(fp), path: fp.clone() })
+    }
+
+    let tag_rows: Vec<NativeTagRow> = []
+    for td in tags_all(s) {
+        tag_rows.push(NativeTagRow {
+            name: td.name.clone(),
+            hex: tag_color_hex(td.color),
+            color: td.color.to_i32(),
+            visible: tags_is_sidebar_visible(s, td.name),
+            favorite: td.favorite,
+        })
+    }
+
+    let ow_rows: Vec<NativeOpenWithRow> = []
+    let builtin_keys: Vec<str> = []
+    for (key, lbl, allow_bi) in settings_open_with_builtin_types() {
+        builtin_keys.push(key.clone())
+        let eff_target = if key == "markdown" { "builtin" } else { "system" }
+        for r in s.settings.open_with_rules {
+            if cp.core.ascii_lower(r.file_type.trim()) == key {
+                eff_target = if r.target.trim().is_empty() { "system" } else { r.target.trim() }
+                break
+            }
+        }
+        ow_rows.push(NativeOpenWithRow {
+            key: key.clone(),
+            label: lbl.clone(),
+            target: eff_target,
+            allow_builtin: allow_bi,
+            removable: false,
+            candidates: open_with_candidates_for(s, key),
+        })
+    }
+    for r in s.settings.open_with_rules {
+        let low = cp.core.ascii_lower(r.file_type.trim())
+        if !low.is_empty() && !builtin_keys.contains(low) {
+            ow_rows.push(NativeOpenWithRow {
+                key: low.clone(),
+                label: "Extension (${low})",
+                target: if r.target.trim().is_empty() { "system" } else { r.target.trim() },
+                allow_builtin: true,
+                removable: true,
+                candidates: open_with_candidates_for(s, low),
+            })
+        }
+    }
+
+    let tidy_rows: Vec<NativeTidyRow> = []
+    for cat in cp.core.FileCategory.tidy_categories() {
+        let rule = cp.fs.resolve_tidy_rule(cat, s.settings.tidy_rules)
+        tidy_rows.push(NativeTidyRow {
+            cat: tidy_cat_wire_key(cat),
+            label: cp.core.FileCategory.plural_label(cat),
+            kind: tidy_kind_wire_str(rule.kind),
+            target: rule.target.clone(),
+            default_sub: cp.core.FileCategory.default_tidy_subfolder(cat),
+            own_sub: cp.core.FileCategory.own_tidy_subfolder(cat),
+        })
+    }
+
+    let dl_disp = cp.core.compact_path(s.settings.downloads_dir, s.home_dir)
+    let payload = NativeSettingsPayload {
+        appearance_mode: settings_appearance_mode_to_i32(settings_effective_appearance_mode(s)),
+        start_in_last_folder: s.settings.start_in_last_folder,
+        default_view: view_mode_to_i32(s.settings.default_view),
+        default_sort_key: sort_key_to_i32(s.settings.default_sort_key),
+        show_hidden: s.settings.show_hidden,
+        sidebar_hidden: s.settings.sidebar_hidden,
+        show_path_bar: s.settings.show_path_bar,
+        show_status_bar: s.settings.show_status_bar,
+        show_extensions: s.settings.show_extensions,
+        confirm_empty_trash: s.settings.confirm_empty_trash,
+        text_scale: s.settings.text_scale,
+        icon_scale: icon_scale_to_i32(s.settings.icon_scale),
+        downloads_dir: s.settings.downloads_dir.clone(),
+        downloads_display: if dl_disp.is_empty() { "~/Downloads" } else { dl_disp },
+        terminal_app: devtools_resolved_terminal_app(s),
+        editor_app: s.settings.editor_app.clone(),
+        installed_terminals: s.devtools.installed_terminals.clone(),
+        installed_editors: s.devtools.installed_editors.clone(),
+        hidden_sidebar_items: s.settings.hidden_sidebar_items.clone(),
+        favorites: fav_rows,
+        tags: tag_rows,
+        tint_folders_by_tag: s.settings.tint_folders_by_tag,
+        open_with_rows: ow_rows,
+        tidy_rows,
+        frame: s.settings.settings_win_frame.clone(),
+    }
+    std.json.encode(payload)
+}
+
+// ---------- Desktop Runtime Sync & Event Drain ----------
+
+pub fn settings_window_sync_native(
+    mut s: AppState,
+) needs { std.sys.Fs, CpSettings, CpDevtools } {
+    if !s.settings_win.native_ready { return }
+
+    if s.settings_win.needs_close {
+        s.settings_win.needs_close = false
+        s.settings_win.needs_open = false
+        let _ = CpSettings.close()
+        s.settings_win.cg_wid = 0
+        s.settings_win.last_sync_json = ""
+        s.settings_win.live_count = CpSettings.live_count()
+        return
+    }
+
+    if s.settings_win.needs_open || (s.settings_open && CpSettings.is_open() == 0) {
+        s.settings_win.needs_open = false
+        devtools_probe_apps_native(mut s)
+        let json = settings_build_native_json(s)
+        let jb = std.bytes.of_str(json)
+        let wid = CpSettings.open(jb.view_of(), s.settings_win.active_tab_idx)
+        s.settings_win.cg_wid = wid
+        s.settings_win.last_sync_json = json
+        s.settings_win.needs_sync = false
+    } else if s.settings_open {
+        let json = settings_build_native_json(s)
+        if s.settings_win.needs_sync || json != s.settings_win.last_sync_json {
+            s.settings_win.needs_sync = false
+            let jb = std.bytes.of_str(json)
+            let wid = CpSettings.sync(jb.view_of())
+            s.settings_win.cg_wid = wid
+            s.settings_win.last_sync_json = json
+        }
+    }
+
+    if s.settings_open {
+        if std.mem.take(mut s.settings_win.pending_select_tab) is .Some(tidx) {
+            let _ = CpSettings.select_tab(tidx)
+            s.settings_win.active_tab_idx = tidx
+        }
+        if std.mem.take(mut s.settings_win.pending_move) is .Some((mx, my)) {
+            let _ = CpSettings.move_win(mx, my)
+        }
+        if std.mem.take(mut s.settings_win.pending_active) is .Some(act) {
+            let _ = CpSettings.set_active(if act { 1 } else { 0 })
+        }
+        if std.mem.take(mut s.settings_win.pending_capture_path) is .Some(cpath) {
+            let cb = std.bytes.of_str(cpath)
+            s.settings_win.last_capture_ok = CpSettings.capture_png(cb.view_of()) != 0
+        }
+        let fx: f32 = 0.0
+        let fy: f32 = 0.0
+        let fw: f32 = 0.0
+        let fh: f32 = 0.0
+        if CpSettings.get_frame(mut fx, mut fy, mut fw, mut fh) != 0 {
+            s.settings_win.frame_x = fx
+            s.settings_win.frame_y = fy
+            s.settings_win.frame_w = fw
+            s.settings_win.frame_h = fh
+        }
+        s.settings_win.cg_wid = CpSettings.cg_wid()
+    } else {
+        s.settings_win.cg_wid = 0
+    }
+    s.settings_win.live_count = CpSettings.live_count()
+}
+
+priv fn parse_kv_bool(payload: str) -> Option<(str, bool)> {
+    let i = payload.len()
+    let split_pos: Option<u64> = .None
+    while i > 0u64 {
+        i -= 1u64
+        if payload.byte(i) == '=' {
+            split_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(eq_pos) = split_pos else { return .None }
+    if !payload.is_char_boundary(eq_pos) || !payload.is_char_boundary(eq_pos + 1u64) {
+        return .None
+    }
+    let key_v: view str = payload[..eq_pos]
+    let val_v: view str = payload[(eq_pos + 1u64)..]
+    .Some((key_v.to_owned().trim(), val_v.to_owned().trim() == "1"))
+}
+
+pub fn settings_window_drain_events(
+    mut s: AppState,
+    mut r: ui.app.Runner<WinId, AppMsg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, CpSettings, CpGlass } {
+    if !s.settings_win.native_ready { return }
+    let buf = std.Vec.zeroed_u8(2048u64)
+    let kind: i32 = 0
+    let any_dirty = false
+
+    while true {
+        let n = CpSettings.poll_event(mut kind, mut buf.view_of_mut())
+        if n < 0 { break }
+        let payload = if n > 0 {
+            std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        } else {
+            ""
+        }
+        let cmds = ui.Cmds.new<AppMsg>()
+        if kind == SETTINGS_EVT_CLOSED {
+            s.settings_open = false
+            s.settings_win.cg_wid = 0
+            s.settings_win.last_sync_json = ""
+            any_dirty = true
+        } else if kind == SETTINGS_EVT_TAB_CHANGED {
+            let ti_opt: Option<i64> = try std.num.parse_i64(payload.trim())
+            if ti_opt is .Some(ti) {
+                s.settings_win.active_tab_idx = ti.to_i32()
+            }
+        } else if kind == SETTINGS_EVT_APPEARANCE {
+            if settings_appearance_mode_from_str(payload) is .Some(mode) {
+                update(mut s, .SettingsWin(.SetAppearanceMode(mode)), mut cmds)
+                settings_sync_system_appearance_live(mut s)
+                any_dirty = true
+            }
+        } else if kind == SETTINGS_EVT_BOOL {
+            if parse_kv_bool(payload) is .Some((key, val)) {
+                if key == "start_in_last_folder" {
+                    if s.settings.start_in_last_folder != val {
+                        update(mut s, .SettingsTidy(.ToggleStartInLastFolder), mut cmds)
+                    }
+                } else if key == "show_hidden" {
+                    if s.settings.show_hidden != val {
+                        update(mut s, .ToggleShowHidden, mut cmds)
+                    }
+                } else if key == "show_sidebar" {
+                    let want_hidden = !val
+                    if s.settings.sidebar_hidden != want_hidden {
+                        update(mut s, .ToggleSidebar, mut cmds)
+                    }
+                } else if key == "show_path_bar" {
+                    update(mut s, .SettingsWin(.SetShowPathBar(val)), mut cmds)
+                } else if key == "show_status_bar" {
+                    update(mut s, .SettingsWin(.SetShowStatusBar(val)), mut cmds)
+                } else if key == "show_extensions" {
+                    update(mut s, .SettingsWin(.SetShowExtensions(val)), mut cmds)
+                } else if key == "confirm_empty_trash" {
+                    update(mut s, .SettingsWin(.SetConfirmEmptyTrash(val)), mut cmds)
+                }
+                any_dirty = true
+            }
+        } else if kind == SETTINGS_EVT_DEFAULT_VIEW {
+            let vi_opt: Option<i64> = try std.num.parse_i64(payload.trim())
+            if vi_opt is .Some(vi) {
+                update(mut s, .SettingsTidy(.SetDefaultView(view_mode_from_i32(vi.to_i32()))), mut cmds)
+                any_dirty = true
+            }
+        } else if kind == SETTINGS_EVT_DEFAULT_SORT {
+            let si_opt: Option<i64> = try std.num.parse_i64(payload.trim())
+            if si_opt is .Some(si) {
+                update(mut s, .SettingsWin(.SetDefaultSortKey(sort_key_from_i32(si.to_i32()))), mut cmds)
+                any_dirty = true
+            }
+        } else if kind == SETTINGS_EVT_ICON_SCALE {
+            let ii_opt: Option<i64> = try std.num.parse_i64(payload.trim())
+            if ii_opt is .Some(ii) {
+                update(mut s, .SettingsTidy(.SetIconScale(icon_scale_from_i32(ii.to_i32()))), mut cmds)
+                any_dirty = true
+            }
+        } else if kind == SETTINGS_EVT_TEXT_SCALE {
+            let sc_opt: Option<f64> = try std.num.parse_f64(payload.trim())
+            if sc_opt is .Some(sc) {
+                update(mut s, .SetTextScale(sc.to_f32()), mut cmds)
+                any_dirty = true
+            }
+        } else if kind == SETTINGS_EVT_TERMINAL_APP {
+            update(mut s, .SetTerminalApp(payload.trim()), mut cmds)
+            any_dirty = true
+        } else if kind == SETTINGS_EVT_EDITOR_APP {
+            update(mut s, .SetEditorApp(payload.trim()), mut cmds)
+            any_dirty = true
+        } else if kind == SETTINGS_EVT_OPEN_WITH_RULE {
+            let parts = payload.split("\t")
+            if parts.len() >= 2u64 {
+                update(mut s, .SettingsWin(.SetOpenWithRule { file_type: parts[0u64].trim(), target: parts[1u64].trim() }), mut cmds)
+                any_dirty = true
+            }
+        } else if kind == SETTINGS_EVT_OPEN_WITH_REMOVE {
+            update(mut s, .SettingsWin(.RemoveOpenWithRule(payload.trim())), mut cmds)
+            any_dirty = true
+        } else if kind == SETTINGS_EVT_OPEN_WITH_RESET {
+            update(mut s, .SettingsWin(.ResetOpenWithRules), mut cmds)
+            any_dirty = true
+        } else if kind == SETTINGS_EVT_DOWNLOADS_DIR {
+            let dir = payload.trim()
+            if !dir.is_empty() && dir_exists(dir) {
+                update(mut s, .SetDownloadsDir(dir), mut cmds)
+                any_dirty = true
+            }
+        } else if kind == SETTINGS_EVT_TIDY_RULE {
+            let parts = payload.split("\t")
+            if parts.len() >= 2u64 && tidy_category_from_name(parts[0u64]) is .Some(cat) {
+                let kstr = cp.core.ascii_lower(parts[1u64].trim())
+                let tgt = if parts.len() >= 3u64 { parts[2u64].trim() } else { "" }
+                let tkind: cp.core.TidyDestKind = if kstr == "subfolder" { .CustomSubfolder }
+                    else if kstr == "folder" { .CustomFolder }
+                    else if kstr == "leave" { .LeaveInDownloads }
+                    else { .DefaultSubfolder }
+                update(mut s, .SettingsTidy(.SetTidyRuleKind { cat, kind: tkind }), mut cmds)
+                if !tgt.is_empty() && (tkind == .CustomSubfolder || tkind == .CustomFolder) {
+                    update(mut s, .SettingsTidy(.SetTidyRuleTarget { cat, target: tgt }), mut cmds)
+                }
+                any_dirty = true
+            }
+        } else if kind == SETTINGS_EVT_TIDY_SPLIT {
+            update(mut s, .SettingsTidy(.ApplyTidySplitPreset), mut cmds)
+            any_dirty = true
+        } else if kind == SETTINGS_EVT_TIDY_RESET {
+            update(mut s, .SettingsTidy(.ResetTidyRules), mut cmds)
+            any_dirty = true
+        } else if kind == SETTINGS_EVT_SIDEBAR_ITEM {
+            if parse_kv_bool(payload) is .Some((key, vis)) {
+                update(mut s, .SettingsWin(.SetSidebarItemVisible { key, visible: vis }), mut cmds)
+                any_dirty = true
+            }
+        } else if kind == SETTINGS_EVT_TAG_VISIBLE {
+            if parse_kv_bool(payload) is .Some((tag, vis)) {
+                update(mut s, .SettingsWin(.SetSidebarTagVisible { tag, visible: vis }), mut cmds)
+                any_dirty = true
+            }
+        } else if kind == SETTINGS_EVT_TAGS_SHOW_ALL {
+            update(mut s, .SettingsWin(.ShowAllSidebarTags), mut cmds)
+            any_dirty = true
+        } else if kind == SETTINGS_EVT_TAG_ADD {
+            let parts = payload.split("\t")
+            let nm = parts[0u64].trim()
+            let col = if parts.len() >= 2u64 { ((try std.num.parse_u64(parts[1u64].trim())).ok() ?? 0u64).to_u8() } else { 0u8 }
+            if !nm.is_empty() {
+                update(mut s, .Tag(.AddRegistryTag { name: nm, color: col, show_in_sidebar: true, favorite: false }), mut cmds)
+                any_dirty = true
+            }
+        } else if kind == SETTINGS_EVT_TAG_REMOVE {
+            let nm = payload.trim()
+            if !nm.is_empty() {
+                update(mut s, .Tag(.RemoveRegistryTag(nm)), mut cmds)
+                any_dirty = true
+            }
+        } else if kind == SETTINGS_EVT_TAG_COLOR {
+            let parts = payload.split("\t")
+            if parts.len() >= 2u64 {
+                let nm = parts[0u64].trim()
+                let col = ((try std.num.parse_u64(parts[1u64].trim())).ok() ?? 0u64).to_u8()
+                if !nm.is_empty() {
+                    update(mut s, .Tag(.SetRegistryTagColor { name: nm, color: col }), mut cmds)
+                    any_dirty = true
+                }
+            }
+        } else if kind == SETTINGS_EVT_TAG_FAVORITE {
+            if parse_kv_bool(payload) is .Some((tag, fav)) {
+                update(mut s, .Tag(.SetRegistryTagFavorite { name: tag, favorite: fav }), mut cmds)
+                any_dirty = true
+            }
+        } else if kind == SETTINGS_EVT_TINT_FOLDERS {
+            let on = payload.trim() == "1" || cp.core.ascii_lower(payload.trim()) == "true"
+            update(mut s, .Tag(.SetTintFoldersByTag(on)), mut cmds)
+            any_dirty = true
+        } else if kind == SETTINGS_EVT_CLEAR_CACHES {
+            update(mut s, .SettingsWin(.ClearCaches), mut cmds)
+            any_dirty = true
+        } else if kind == SETTINGS_EVT_FRAME_MOVED {
+            update(mut s, .SettingsWin(.SetSettingsWinFrame(payload.trim())), mut cmds)
+        }
+    }
+
+    if any_dirty || s.win_mgr.dirty_all_windows {
+        s.win_mgr.dirty_all_windows = false
+        s.win_mgr.dirty_windows.clear()
+        r.invalidate_all()
+    }
+}
+
+// ---------- QA Server Integration ----------
+
+pub fn settings_tab_index_from_name(raw: str) -> i32 {
+    match cp.core.ascii_lower(raw.trim()) {
+        "general" | "0" => 0
+        "tags" | "1" => 1
+        "sidebar" | "2" => 2
+        "apps" | "3" => 3
+        "downloads" | "tidy" | "tidy_downloads" | "4" => 4
+        "advanced" | "5" => 5
+        _ => 0
+    }
+}
+
+pub fn settings_window_append_qa_state(s: AppState, mut w: std.json.Writer) {
+    w.field_i64("settings_cg_wid", s.settings_win.cg_wid.to_i64())
+    w.field_i64("settings_live_count", s.settings_win.live_count.to_i64())
+    w.field_bool("settings_last_capture_ok", s.settings_win.last_capture_ok)
+    w.field_i64("settings_tab_idx", s.settings_win.active_tab_idx.to_i64())
+    w.field_f32("settings_frame_x", s.settings_win.frame_x)
+    w.field_f32("settings_frame_y", s.settings_win.frame_y)
+    w.field_f32("settings_frame_w", s.settings_win.frame_w)
+    w.field_f32("settings_frame_h", s.settings_win.frame_h)
+    w.field_str("appearance_mode", settings_appearance_mode_label(s.settings.appearance_mode))
+    w.field_str("effective_appearance_mode", settings_appearance_mode_label(settings_effective_appearance_mode(s)))
+    w.field_u64("open_with_rules_count", s.settings.open_with_rules.len())
+    w.field_str("qa_last_open_with_path", s.settings_win.qa_last_open_with_path)
+    w.field_str("qa_last_open_with_app", s.settings_win.qa_last_open_with_app)
+}
+
+pub fn settings_window_handle_qa_action(
+    a: str,
+    arg: str,
+    arg2: str,
+    mut s: AppState,
+    mut cmds: ui.Cmds<AppMsg>,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if a == "close_settings" {
+        update(mut s, .CloseSettings, mut cmds)
+        return .Some((true, "settings closed"))
+    }
+    if a == "settings_select_tab" {
+        let idx = settings_tab_index_from_name(arg)
+        update(mut s, .SettingsWin(.SelectNativeTab(idx)), mut cmds)
+        return .Some((true, "settings tab selected"))
+    }
+    if a == "settings_move" {
+        let parts = arg.split(",")
+        if parts.len() == 2u64 {
+            let x = (try std.num.parse_f64(parts[0u64].trim())).ok() ?? 200.0
+            let y = (try std.num.parse_f64(parts[1u64].trim())).ok() ?? 200.0
+            s.settings_win.pending_move = .Some((x.to_f32(), y.to_f32()))
+            return .Some((true, "settings move queued"))
+        }
+        return .Some((false, "expected x,y"))
+    }
+    if a == "settings_set_active" {
+        let act = arg.trim() != "0" && cp.core.ascii_lower(arg.trim()) != "false"
+        s.settings_win.pending_active = .Some(act)
+        return .Some((true, "settings active queued"))
+    }
+    if a == "settings_capture_png" {
+        let p = arg.trim()
+        if !p.is_empty() {
+            s.settings_win.pending_capture_path = .Some(p)
+            return .Some((true, "settings capture queued"))
+        }
+        return .Some((false, "missing output path"))
+    }
+    if a == "set_appearance" {
+        if settings_appearance_mode_from_str(arg) is .Some(mode) {
+            update(mut s, .SettingsWin(.SetAppearanceMode(mode)), mut cmds)
+            return .Some((true, "appearance set"))
+        }
+        return .Some((false, "expected system|light|dark"))
+    }
+    if a == "set_open_with_rule" {
+        update(mut s, .SettingsWin(.SetOpenWithRule { file_type: arg.clone(), target: arg2.clone() }), mut cmds)
+        return .Some((true, "open with rule updated"))
+    }
+    if a == "reset_open_with_rules" {
+        update(mut s, .SettingsWin(.ResetOpenWithRules), mut cmds)
+        return .Some((true, "open with rules reset"))
+    }
+    .None
+}

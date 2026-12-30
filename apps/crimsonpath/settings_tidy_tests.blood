@@ -1,0 +1,166 @@
+namespace crimsonpath
+
+priv fn st_test_on(
+    mut st: AppState,
+    move msg: AppMsg,
+    move c: ui.Cmds<AppMsg>,
+) -> ui.Cmds<AppMsg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    update(mut st, move msg, mut c)
+    c
+}
+
+priv fn st_render_once(s: AppState, check_toolbar_audit: bool) {
+    let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    assert shell.quads > 0u64
+    assert shell.runs > 0u64
+    if check_toolbar_audit {
+        assert run_layout_audit(s).is_empty()
+    }
+}
+
+test "settings tabs render in light, dark, and small window, and Cmd-, Esc, Return work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_settings_ui")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state(db, root, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Cmd-, opens native Settings window (non-modal so main window stays interactive)
+        let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        assert !s.settings_open
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 44u32 }, mods: ui.Mods { cmd: true } }, draw_app, st_test_on)
+        assert s.settings_open
+        assert !any_modal_open(s)
+
+        // Closing Settings updates state cleanly
+        update(mut s, .CloseSettings, mut cmds)
+        assert !s.settings_open
+
+        // Reopen with Cmd-,
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Char { ch: 44u32 }, mods: ui.Mods { cmd: true } }, draw_app, st_test_on)
+        assert s.settings_open
+        update(mut s, .CloseSettings, mut cmds)
+        assert !s.settings_open
+
+        // Render every Settings tab in Light, Dark, and small window (920x600 & 640x420)
+        update(mut s, .OpenSettings, mut cmds)
+        let tabs: Vec<SettingsTab> = [.General, .Appearance, .TidyDownloads, .Apps]
+        for tab in tabs {
+            update(mut s, .SettingsTidy(.SetTab(tab)), mut cmds)
+            if tab == .TidyDownloads {
+                update(mut s, .SettingsTidy(.ToggleEditSettingsRule(.Code)), mut cmds)
+            }
+            s.theme = Theme.light()
+            s.win_w = 1280.0
+            s.win_h = 800.0
+            st_render_once(s, true)
+
+            s.theme = Theme.dark()
+            st_render_once(s, true)
+
+            s.win_w = 920.0
+            s.win_h = 600.0
+            st_render_once(s, true)
+
+            s.win_w = 640.0
+            s.win_h = 420.0
+            st_render_once(s, false)
+        }
+
+        // Verify start_in_last_folder and icon_scale persist via settings messages
+        update(mut s, .SettingsTidy(.ToggleStartInLastFolder), mut cmds)
+        update(mut s, .SettingsTidy(.SetIconScale(.Large)), mut cmds)
+        assert !s.settings.start_in_last_folder
+        assert s.settings.icon_scale == .Large
+
+        let reloaded = open_app_state(db, root, 1_767_000_000_000_000_000i64, true)
+        assert !reloaded.settings.start_in_last_folder
+        assert reloaded.settings.icon_scale == .Large
+    }
+}
+
+test "tidy preview customizes rules, unticks files and types, applies, and restores in one undo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_tidy_ui")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = cp.core.join_path(root, "home")
+        let dl = cp.core.join_path(home, "Downloads")
+        let ext_code = cp.core.join_path(home, "DevInbox")
+        let db = cp.core.join_path(root, "prof.db")
+        std.sys.Fs.make_dir_all(dl)?
+        std.sys.Fs.make_dir_all(ext_code)?
+
+        std.sys.write_text("${dl}/brief.docx", "doc")?
+        std.sys.write_text("${dl}/q4.xlsx", "sheet")?
+        std.sys.write_text("${dl}/skip.xlsx", "skip-sheet")?
+        std.sys.write_text("${dl}/deck.pptx", "slides")?
+        std.sys.write_text("${dl}/notes.md", "md")?
+        std.sys.write_text("${dl}/tool.py", "py")?
+
+        let s = open_app_state(db, home, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(dl.clone()), mut cmds)
+        update(mut s, .OpenTidyDownloads, mut cmds)
+        assert s.tidy_open
+        st_render_once(s, true)
+
+        // Customize rules directly from preview:
+        // - Spreadsheets -> custom subfolder "Sheets"
+        // - Code -> external folder ext_code
+        // - Markdown -> Leave in Downloads
+        // - Presentations -> untick whole type
+        // - skip.xlsx -> untick individual file
+        update(mut s, .SettingsTidy(.ToggleEditPreviewRule(.Code)), mut cmds)
+        update(mut s, .SettingsTidy(.SetTidyRuleKind { cat: .Spreadsheet, kind: .CustomSubfolder }), mut cmds)
+        update(mut s, .SettingsTidy(.SetTidyRuleTarget { cat: .Spreadsheet, target: "Sheets" }), mut cmds)
+        update(mut s, .SettingsTidy(.SetTidyRuleKind { cat: .Code, kind: .CustomFolder }), mut cmds)
+        update(mut s, .SettingsTidy(.SetTidyRuleTarget { cat: .Code, target: ext_code.clone() }), mut cmds)
+        update(mut s, .SettingsTidy(.SetTidyRuleKind { cat: .Markdown, kind: .LeaveInDownloads }), mut cmds)
+        update(mut s, .SettingsTidy(.ToggleTidyCategory(.Presentation)), mut cmds)
+        update(mut s, .SettingsTidy(.ToggleTidyFile("${dl}/skip.xlsx")), mut cmds)
+
+        st_render_once(s, true)
+        s.theme = Theme.light()
+        st_render_once(s, true)
+
+        // Apply tidy
+        update(mut s, .ApplyTidyDownloads, mut cmds)
+        assert !s.tidy_open
+        assert (std.sys.Fs.read_text("${dl}/Documents/brief.docx")?) == "doc"
+        assert (std.sys.Fs.read_text("${dl}/Sheets/q4.xlsx")?) == "sheet"
+        assert (std.sys.Fs.read_text("${ext_code}/tool.py")?) == "py"
+        assert (std.sys.Fs.read_text("${dl}/skip.xlsx")?) == "skip-sheet"
+        assert (std.sys.Fs.read_text("${dl}/deck.pptx")?) == "slides"
+        assert (std.sys.Fs.read_text("${dl}/notes.md")?) == "md"
+
+        // Single undo restores everything including external Code folder move!
+        update(mut s, .UndoLastOp, mut cmds)
+        assert (std.sys.Fs.read_text("${dl}/brief.docx")?) == "doc"
+        assert (std.sys.Fs.read_text("${dl}/q4.xlsx")?) == "sheet"
+        assert (std.sys.Fs.read_text("${dl}/tool.py")?) == "py"
+        assert !(std.sys.Fs.exists("${ext_code}/tool.py")?)
+        assert !(std.sys.Fs.exists("${dl}/Sheets")?)
+        assert !(std.sys.Fs.exists("${dl}/Documents")?)
+
+        // Rules persisted to SQLite settings!
+        let reloaded = open_app_state(db, home, 1_767_000_000_000_000_000i64, true)
+        assert cp.fs.resolve_tidy_rule(.Code, reloaded.settings.tidy_rules).kind == .CustomFolder
+        assert cp.fs.resolve_tidy_rule(.Markdown, reloaded.settings.tidy_rules).kind == .LeaveInDownloads
+        assert cp.fs.resolve_tidy_rule(.Spreadsheet, reloaded.settings.tidy_rules).target == "Sheets"
+    }
+}

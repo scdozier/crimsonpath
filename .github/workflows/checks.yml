@@ -1,0 +1,139 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  repo-hygiene:
+    name: Repo hygiene & link checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Check Markdown links
+        run: node docs/check-links.mjs
+
+      - name: Check shell script syntax
+        run: |
+          set -e
+          for script in bin/app bin/qa-agent mac/*.sh; do
+            bash -n "$script"
+          done
+
+      - name: Validate mac/Info.plist XML
+        run: python3 -c 'import plistlib; plistlib.load(open("mac/Info.plist", "rb"))'
+
+      - name: Scan tracked files for retired branding, personal paths and secrets
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys
+
+          files = [
+              f for f in subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\0")
+              if f
+          ]
+
+          # Reject personal /Users/<name> paths except explicit synthetic doc/test placeholders.
+          user_path_re = re.compile(
+              r"/Users/(?!(?:<|\.\.\.|(?:example(?:_user)?|alice|bob|sam|you|me|a|demo|test|tester)\b))[A-Za-z0-9._-]+"
+          )
+          secret_res = [
+              ("private key header", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+              ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+              ("GitHub token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b")),
+              ("OpenAI/Anthropic key", re.compile(r"\bsk-(?:proj-|ant-)[A-Za-z0-9_-]{20,}\b")),
+          ]
+
+          retired_name = b"file" + b"os"
+          errors = []
+          for path in files:
+              with open(path, "rb") as file:
+                  data = file.read()
+              if retired_name in path.lower().encode() or retired_name in data.lower():
+                  errors.append(f"{path}: retired project name detected")
+              if b"\x00" in data[:8192]:
+                  continue
+              text = data.decode("utf-8", errors="ignore")
+              for i, line in enumerate(text.splitlines(), 1):
+                  if user_path_re.search(line):
+                      errors.append(f"{path}:{i}: personal /Users/ path detected")
+                  for label, rx in secret_res:
+                      if rx.search(line):
+                          errors.append(f"{path}:{i}: {label} detected")
+
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              sys.exit(1)
+          print(f"repo-hygiene: OK ({len(files)} tracked files scanned)")
+          PY
+
+  macos-build-and-test:
+    name: macOS arm64 build, test & dylib audit
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Install and SHA-256 verify Blood 0.0.26
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-macos-arm64.tar.gz \
+            -o blood.tar.gz
+          echo 'd057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028  blood.tar.gz' | shasum -a 256 -c -
+          rm -rf blood-0.0.26
+          mkdir blood-0.0.26
+          tar -xzf blood.tar.gz -C blood-0.0.26
+          "$RUNNER_TEMP/blood-0.0.26/blood" --version
+          echo "$RUNNER_TEMP/blood-0.0.26" >> "$GITHUB_PATH"
+
+      - name: Check and test workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check && blood test
+
+      - name: Build CrimsonPath.app and verify self-containment & signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/app
+          bash mac/audit-dylibs.sh build/CrimsonPath.app
+          codesign --verify --deep --strict --verbose=2 build/CrimsonPath.app
+
+      - name: Smoke-test packaged CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          smoke_dir="$(mktemp -d "$RUNNER_TEMP/crimsonpath-smoke.XXXXXXXX")"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          cd "$smoke_dir"
+          app="$GITHUB_WORKSPACE/build/CrimsonPath.app/Contents/MacOS/CrimsonPath"
+          export HOME="$smoke_dir"
+          "$app" --help
+          expect_qa_rejection() {
+            local rc=0
+            "$app" --qa-port 0 --headless-smoke "$@" >qa-error.log 2>&1 || rc=$?
+            test "$rc" -eq 2
+            grep -F 'requires a separate test --profile-dir' qa-error.log
+          }
+          expect_qa_rejection --root "$smoke_dir"
+          expect_qa_rejection --profile-dir profile
+          expect_qa_rejection --profile-dir "$HOME/Library/Application Support/CrimsonPath/default" --root "$smoke_dir"
+          test ! -e "$HOME/Library"
+          test ! -e profile
+          "$app" --qa-port 0 --headless-smoke --profile-dir profile --root "$smoke_dir" > smoke.json
+          python3 -c 'import json; s = json.load(open("smoke.json")); assert s["ok"] and s["frames"] == 10 and s["quads"] > 0'

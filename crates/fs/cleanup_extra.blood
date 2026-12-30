@@ -1,0 +1,1201 @@
+namespace cp.fs
+
+// Extra Free Up Space Review categories and honest directory sizing:
+// 1. App leftovers (Application Support, Caches, Preferences, Containers) matched strictly by
+//    reverse-DNS bundle identifier, skipping Apple, installed apps (and their nested components),
+//    background helpers (LaunchAgents/Daemons/PrivilegedHelperTools), and command-line tools.
+// 2. Apps not opened for 6 months (Spotlight last-used date; strictly skips apps with no date).
+// 3. Screen recordings and large recordings on Desktop, Movies, and Documents.
+// 4. Honest bounded directory sizing (`complete: bool`) so truncated counts are never shown as complete.
+
+pub const LARGE_RECORDING_MIN_BYTES: u64 = 50u64 * 1000u64 * 1000u64
+pub const CLEANUP_UNUSED_APP_AGE_NS: i64 = SIX_MONTHS_NS
+priv const LEFTOVER_STAT_LIMIT: u64 = 10_000u64
+priv const LEFTOVER_MAX_RESULTS: u64 = 48u64
+priv const RECORDINGS_MAX_DEPTH: u64 = 3u64
+priv const RECORDINGS_MAX_ENTRIES_PER_ROOT: u64 = 5_000u64
+priv const RECORDINGS_MAX_RESULTS: u64 = 32u64
+priv const UNUSED_APPS_MAX_RESULTS: u64 = 32u64
+priv const MONTH_NS: i64 = 30i64 * 86_400i64 * 1_000_000_000i64
+
+// ---------- Honest checked directory stats (no silent truncation) ----------
+
+priv fn is_real_dir_lstat(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind == .Dir
+}
+
+priv fn is_real_file_lstat(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind == .File
+}
+
+/// Counts regular files and bytes under `dir` up to `max_entries` without following symlinks.
+/// Returns `(file_count, total_bytes, complete)`. `complete` is `false` if the entry cap was hit
+/// before finishing or if any directory could not be listed (e.g. permission denied).
+pub fn dir_stats_checked_nofollow(dir: str, max_entries: u64) -> (u64, u64, bool) needs { std.sys.Fs } {
+    if dir.is_empty() || max_entries == 0u64 {
+        return (0u64, 0u64, false)
+    }
+    let root_st = try {
+        std.sys.Fs.lstat(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                return (0u64, 0u64, true)
+            }
+            return (0u64, 0u64, false)
+        }
+    }
+    if root_st.kind == .File {
+        return (1u64, root_st.len, true)
+    }
+    if root_st.kind != .Dir {
+        return (0u64, 0u64, true)
+    }
+
+    let stack: Vec<str> = [dir.clone()]
+    let visited = 0u64
+    let file_count = 0u64
+    let total_bytes = 0u64
+    let complete = true
+
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { NotFound => break }
+        let items = try {
+            std.sys.Fs.list(cur)?
+        } catch {
+            std.sys.IoError { .. } => {
+                complete = false
+                continue
+            }
+        }
+        for i in 0u64..items.len() {
+            if visited >= max_entries {
+                complete = false
+                break
+            }
+            let de = items[i]
+            visited += 1u64
+            if de.kind == .Symlink {
+                continue
+            }
+            let full = cp.core.join_path(cur, de.name)
+            let st_opt: Option<std.sys.Stat> = try {
+                Option.Some(std.sys.Fs.lstat(full)?)
+            } catch {
+                std.sys.IoError { .. } => {
+                    complete = false
+                    .None
+                }
+            }
+            if st_opt is .Some(st) {
+                if st.kind == .Dir {
+                    stack.push(move full)
+                } else if st.kind == .File {
+                    file_count += 1u64
+                    total_bytes += st.len
+                }
+            }
+        }
+        if !complete {
+            break
+        }
+    }
+
+    if !complete {
+        return (0u64, 0u64, false)
+    }
+    (file_count, total_bytes, true)
+}
+
+/// Measures a deduplicated set of directories; returns `(total_bytes, true)` only when every
+/// directory finished completely without hitting `max_entries_per_dir` or permission errors.
+pub fn measure_dirs_checked_nofollow(dirs: Vec<str>, max_entries_per_dir: u64) -> (u64, bool) needs { std.sys.Fs } {
+    let seen = Set.new<str>()
+    let total = 0u64
+    for d in dirs {
+        let norm = strip_trailing_slashes(d)
+        if norm.is_empty() || seen.contains(norm) {
+            continue
+        }
+        seen.insert(norm.clone())
+        let (_, bytes, ok) = dir_stats_checked_nofollow(norm, max_entries_per_dir)
+        if !ok {
+            return (0u64, false)
+        }
+        total += bytes
+    }
+    (total, true)
+}
+
+// ---------- Strict bundle-identifier validation ----------
+
+priv fn cl_is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn cl_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn cl_is_valid_bundle_char(b: u8) -> bool {
+    cl_is_ascii_alnum(b) || b == '-' || b == '_'
+}
+
+priv fn is_known_reverse_dns_tld(seg: str) -> bool {
+    seg == "com" || seg == "org" || seg == "net" || seg == "io" || seg == "app"
+        || seg == "dev" || seg == "co" || seg == "me" || seg == "ai" || seg == "gg"
+        || seg == "tv" || seg == "ch" || seg == "de" || seg == "uk" || seg == "fr"
+        || seg == "jp" || seg == "ca" || seg == "au" || seg == "nl" || seg == "se"
+        || seg == "no" || seg == "eu" || seg == "us" || seg == "edu" || seg == "gov"
+        || seg == "info" || seg == "biz" || seg == "xyz" || seg == "pro" || seg == "tech"
+        || seg == "cloud" || seg == "software" || seg == "tools" || seg == "design"
+        || seg == "studio" || seg == "works" || seg == "labs" || seg == "codes"
+        || seg == "sh" || seg == "cc" || seg == "it" || seg == "es" || seg == "pl"
+        || seg == "cz" || seg == "at" || seg == "be" || seg == "dk" || seg == "fi"
+        || seg == "nz" || seg == "kr" || seg == "tw" || seg == "in" || seg == "br"
+        || seg == "mx" || seg == "is" || seg == "li" || seg == "to" || seg == "fm"
+        || seg == "im" || seg == "so" || seg == "rs" || seg == "id" || seg == "my"
+        || seg == "sg" || seg == "hk" || seg == "one" || seg == "pub" || seg == "run"
+        || seg == "ink" || seg == "art" || seg == "fun" || seg == "bot" || seg == "page"
+        || seg == "site" || seg == "zone" || seg == "plus" || seg == "live" || seg == "chat"
+        || seg == "link" || seg == "team" || seg == "space" || seg == "world"
+        || seg == "store" || seg == "games" || seg == "media" || seg == "email"
+        || seg == "audio" || seg == "video" || seg == "music" || seg == "photo"
+        || seg == "build" || seg == "systems" || seg == "digital" || seg == "network"
+}
+
+pub fn is_apple_bundle_id(bid: str) -> bool {
+    let low = cp.core.ascii_lower(bid.trim())
+    low == "com.apple"
+        || low.starts_with("com.apple.")
+        || low.starts_with("apple.")
+        || low.starts_with("group.com.apple.")
+        || low.starts_with("systemgroup.com.apple.")
+        || low.starts_with("com.webkit.")
+        || low.starts_with("org.webkit.")
+        || low.starts_with("com.macos.")
+        || low.starts_with("com.darwin.")
+        || low.starts_with("com.next.")
+        || low.starts_with("com.filemaker.")
+        || low.starts_with("org.cups.")
+        || low.starts_with("com.openssh.")
+        || low.starts_with("org.ntp.")
+}
+
+pub fn is_self_bundle_id(bid: str) -> bool {
+    let low = cp.core.ascii_lower(bid.trim())
+    low == "com.scdozier.crimsonpath"
+        || low.starts_with("com.scdozier.crimsonpath.")
+        || low == "com.crimsonpath.app"
+        || low.starts_with("com.crimsonpath.")
+}
+
+/// Known CLI tools, runtimes, frameworks, crash reporters, and shared updaters that use
+/// reverse-DNS identifiers without having a matching `.app` bundle. When in doubt, skip.
+pub fn is_known_cli_or_shared_bundle_id(bid: str) -> bool {
+    let low = cp.core.ascii_lower(bid.trim())
+    low.starts_with("org.python.")
+        || low.starts_with("org.gnu.")
+        || low.starts_with("org.llvm.")
+        || low.starts_with("org.rust-lang.")
+        || low.starts_with("org.golang.")
+        || low.starts_with("org.nodejs.")
+        || low.starts_with("org.ruby-lang.")
+        || low.starts_with("org.perl.")
+        || low.starts_with("org.apache.")
+        || low.starts_with("org.freedesktop.")
+        || low.starts_with("org.x.")
+        || low.starts_with("org.xquartz.")
+        || low.starts_with("org.macosforge.")
+        || low.starts_with("org.macports.")
+        || low.starts_with("sh.brew.")
+        || low.starts_with("dev.astral.")
+        || low.starts_with("org.gnupg.")
+        || low.starts_with("org.openssl.")
+        || low.starts_with("org.sqlite.")
+        || low.starts_with("org.postgresql.")
+        || low.starts_with("com.oracle.java")
+        || low.starts_with("net.java.")
+        || low.starts_with("org.openjdk.")
+        || low.starts_with("com.hashicorp.")
+        || low.starts_with("io.k8s.")
+        || low.starts_with("com.amazon.aws")
+        || low.starts_with("com.google.cloud")
+        || low.starts_with("com.google.keystone")
+        || low.starts_with("com.google.softwareupdate")
+        || low.starts_with("com.microsoft.autoupdate")
+        || low.starts_with("org.sparkle-project.")
+        || low.starts_with("com.crashlytics.")
+        || low.starts_with("com.plausiblelabs.")
+        || low.starts_with("io.sentry.")
+        || low.starts_with("com.github.")
+        || low.starts_with("org.nixos.")
+        || low.starts_with("org.vim.")
+        || low.starts_with("io.neovim.")
+        || low.starts_with("rs.starship")
+        || low.starts_with("dev.sigstore.")
+        || low.starts_with("org.sigstore.")
+        || low.ends_with("-cli")
+        || low.ends_with("-rust")
+        || low.ends_with("-rs")
+        || low.starts_with("group.")
+        || low.starts_with("systemgroup.")
+}
+
+/// Strictly validates a non-Apple, non-group, >= 3-segment reverse-DNS bundle identifier
+/// such as `com.vendor.AppName`. Rejects plain folder names, CLI tool names, version strings,
+/// TeamID-prefixed group IDs, and Apple/system identifiers.
+pub fn is_strict_bundle_id(raw: str) -> bool {
+    let s = raw.trim()
+    if s.len() < 6u64 || s.len() > 200u64 {
+        return false
+    }
+    if is_apple_bundle_id(s) || is_self_bundle_id(s) || is_known_cli_or_shared_bundle_id(s) {
+        return false
+    }
+    let parts = s.split(".")
+    if parts.len() < 3u64 {
+        return false
+    }
+    let tld = cp.core.ascii_lower(parts[0u64])
+    if !is_known_reverse_dns_tld(tld) {
+        return false
+    }
+    for pi in 0u64..parts.len() {
+        let seg = parts[pi]
+        if seg.is_empty() {
+            return false
+        }
+        let first = seg.byte(0u64)
+        let last = seg.byte(seg.len() - 1u64)
+        if !cl_is_ascii_alnum(first) || !cl_is_ascii_alnum(last) {
+            return false
+        }
+        let has_alpha = false
+        for bi in 0u64..seg.len() {
+            let ch = seg.byte(bi)
+            if !cl_is_valid_bundle_char(ch) {
+                return false
+            }
+            if cl_is_ascii_alpha(ch) {
+                has_alpha = true
+            }
+        }
+        // Vendor segment (index 1) and product segment (index 2) must contain at least one letter.
+        if (pi == 1u64 && (seg.len() < 2u64 || !has_alpha)) || (pi == 2u64 && !has_alpha) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------- Pure-Blood XML plist extraction (fallback for unit tests / XML plists) ----------
+
+pub fn extract_xml_plist_string_value(xml: str, key: str) -> Option<str> {
+    let lines = xml.lines()
+    let want_key = "<key>${key}</key>"
+    let expect_val = false
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if expect_val {
+            if ln.starts_with("<string>") && ln.ends_with("</string>") && ln.len() > 17u64 {
+                let inner: view str = ln[8u64..(ln.len() - 9u64)]
+                let val = inner.to_owned().trim()
+                if !val.is_empty() {
+                    return .Some(val)
+                }
+            }
+            if !ln.is_empty() {
+                expect_val = false
+            }
+        } else if ln == want_key {
+            expect_val = true
+        }
+    }
+    .None
+}
+
+pub fn extract_xml_plist_array_strings(xml: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = xml.lines()
+    let want_key = "<key>${key}</key>"
+    let saw_key = false
+    let in_arr = false
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if in_arr {
+            if ln == "</array>" {
+                break
+            }
+            if ln.starts_with("<string>") && ln.ends_with("</string>") && ln.len() > 17u64 {
+                let inner: view str = ln[8u64..(ln.len() - 9u64)]
+                let val = inner.to_owned().trim()
+                if !val.is_empty() {
+                    out.push(move val)
+                }
+            }
+        } else if saw_key {
+            if ln == "<array>" {
+                in_arr = true
+            } else if !ln.is_empty() {
+                saw_key = false
+            }
+        } else if ln == want_key {
+            saw_key = true
+        }
+    }
+    out
+}
+
+priv fn read_bundle_id_xml_fs(bundle_path: str) -> Option<str> needs { std.sys.Fs } {
+    let p1 = cp.core.join_path(bundle_path, "Contents/Info.plist")
+    let raw_opt: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(p1)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+    if raw_opt is .Some(raw) {
+        if extract_xml_plist_string_value(raw, "CFBundleIdentifier") is .Some(bid) {
+            return .Some(bid)
+        }
+    }
+    let p2 = cp.core.join_path(bundle_path, "Info.plist")
+    let raw2: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(p2)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+    if raw2 is .Some(raw) {
+        return extract_xml_plist_string_value(raw, "CFBundleIdentifier")
+    }
+    .None
+}
+
+priv fn is_bundle_dir_name(name: str) -> bool {
+    let low = cp.core.ascii_lower(name)
+    low.ends_with(".app")
+        || low.ends_with(".prefpane")
+        || low.ends_with(".saver")
+        || low.ends_with(".qlgenerator")
+        || low.ends_with(".mdimporter")
+        || low.ends_with(".appex")
+        || low.ends_with(".xpc")
+        || low.ends_with(".systemextension")
+        || low.ends_with(".plugin")
+        || low.ends_with(".bundle")
+        || low.ends_with(".framework")
+}
+
+priv fn collect_nested_bundle_ids_fs(app_path: str, mut out: Set<str>) needs { std.sys.Fs } {
+    let contents_dir = cp.core.join_path(app_path, "Contents")
+    if !is_real_dir_lstat(contents_dir) {
+        return
+    }
+    let stack_dirs: Vec<str> = [contents_dir]
+    let stack_depths: Vec<u64> = [0u64]
+    let visited = 0u64
+    while !stack_dirs.is_empty() && visited < 400u64 {
+        let cur = stack_dirs.pop() catch { NotFound => break }
+        let depth = stack_depths.pop() catch { NotFound => break }
+        let items = try {
+            std.sys.Fs.list(cur)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for i in 0u64..items.len() {
+            if visited >= 400u64 { break }
+            let de = items[i]
+            visited += 1u64
+            if de.kind == .Symlink || de.name.starts_with(".") {
+                continue
+            }
+            if de.name == "Resources" || de.name == "_CodeSignature" || de.name == "node_modules" || de.name.ends_with(".lproj") {
+                continue
+            }
+            let full = cp.core.join_path(cur, de.name)
+            if !is_real_dir_lstat(full) {
+                continue
+            }
+            if is_bundle_dir_name(de.name) {
+                if read_bundle_id_xml_fs(full) is .Some(bid) {
+                    out.insert(cp.core.ascii_lower(bid))
+                }
+            }
+            if depth < 3u64 {
+                stack_dirs.push(move full)
+                stack_depths.push(depth + 1u64)
+            }
+        }
+    }
+}
+
+/// Pure-Blood fallback that collects installed app & nested component bundle IDs from XML plists.
+/// Native builds supplement this with `cp_cleanup_collect_bundle_ids` (which also reads binary plists).
+pub fn collect_installed_bundle_ids_fs(app_roots: Vec<str>) -> Set<str> needs { std.sys.Fs } {
+    let out = Set.new<str>()
+    for root in app_roots {
+        if root.is_empty() || !is_real_dir_lstat(root) {
+            continue
+        }
+        let items = try {
+            std.sys.Fs.list(root)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for i in 0u64..items.len() {
+            let de = items[i]
+            if de.kind == .Symlink || de.name.starts_with(".") {
+                continue
+            }
+            let full = cp.core.join_path(root, de.name)
+            if !is_real_dir_lstat(full) {
+                continue
+            }
+            if is_bundle_dir_name(de.name) {
+                if read_bundle_id_xml_fs(full) is .Some(bid) {
+                    out.insert(cp.core.ascii_lower(bid))
+                }
+                if cp.core.ascii_lower(de.name).ends_with(".app") {
+                    collect_nested_bundle_ids_fs(full, mut out)
+                }
+            } else {
+                // One level of organization subfolder (e.g. /Applications/Cisco, ~/Applications/Utilities)
+                let sub = try {
+                    std.sys.Fs.list(full)?
+                } catch {
+                    std.sys.IoError { .. } => continue
+                }
+                for si in 0u64..sub.len() {
+                    let sde = sub[si]
+                    if sde.kind == .Symlink || !is_bundle_dir_name(sde.name) {
+                        continue
+                    }
+                    let sfull = cp.core.join_path(full, sde.name)
+                    if is_real_dir_lstat(sfull) {
+                        if read_bundle_id_xml_fs(sfull) is .Some(bid) {
+                            out.insert(cp.core.ascii_lower(bid))
+                        }
+                        if cp.core.ascii_lower(sde.name).ends_with(".app") {
+                            collect_nested_bundle_ids_fs(sfull, mut out)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pure-Blood fallback that collects background helper IDs from LaunchAgents, LaunchDaemons,
+/// PrivilegedHelperTools, and Application Scripts.
+pub fn collect_background_helper_ids_fs(helper_roots: Vec<str>) -> Set<str> needs { std.sys.Fs } {
+    let out = Set.new<str>()
+    for root in helper_roots {
+        if root.is_empty() || !is_real_dir_lstat(root) {
+            continue
+        }
+        let items = try {
+            std.sys.Fs.list(root)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for i in 0u64..items.len() {
+            let de = items[i]
+            if de.name.starts_with(".") {
+                continue
+            }
+            let full = cp.core.join_path(root, de.name)
+            let low = cp.core.ascii_lower(de.name)
+            if low.ends_with(".plist") && low.len() > 6u64 {
+                let stem_v: view str = low[0u64..(low.len() - 6u64)]
+                out.insert(stem_v.to_owned())
+                let raw_opt: Option<str> = try {
+                    Option.Some(std.sys.Fs.read_text(full)?)
+                } catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => .None
+                }
+                if raw_opt is .Some(raw) {
+                    if extract_xml_plist_string_value(raw, "Label") is .Some(lbl) {
+                        out.insert(cp.core.ascii_lower(lbl))
+                    }
+                    let assoc = extract_xml_plist_array_strings(raw, "AssociatedBundleIdentifiers")
+                    for ab in assoc {
+                        out.insert(cp.core.ascii_lower(ab))
+                    }
+                }
+            } else {
+                // PrivilegedHelperTools binaries and Application Scripts folders are named by bundle ID
+                out.insert(low)
+            }
+        }
+    }
+    out
+}
+
+/// Collects installed CLI tool binary/formula names so reverse-DNS caches belonging to active
+/// command-line tools are skipped.
+pub fn collect_cli_binary_names_fs(home: str) -> Set<str> needs { std.sys.Fs } {
+    let out = Set.new<str>()
+    let roots: Vec<str> = [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/opt/homebrew/Cellar",
+        "/usr/local/Cellar",
+        cp.core.join_path(home, ".cargo/bin"),
+        cp.core.join_path(home, ".local/bin"),
+        cp.core.join_path(home, "go/bin"),
+    ]
+    for root in roots {
+        if root.is_empty() || !is_real_dir_lstat(root) {
+            continue
+        }
+        let items = try {
+            std.sys.Fs.list(root)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for i in 0u64..items.len() {
+            let name = cp.core.ascii_lower(items[i].name)
+            if name.len() >= 2u64 && !name.starts_with(".") {
+                out.insert(move name)
+            }
+        }
+    }
+    out
+}
+
+priv fn is_generic_shared_segment(seg: str) -> bool {
+    seg == "shared" || seg == "common" || seg == "updater" || seg == "autoupdate"
+        || seg == "update" || seg == "helper" || seg == "agent" || seg == "daemon"
+        || seg == "service" || seg == "services" || seg == "sync" || seg == "cloud"
+        || seg == "crashreporter" || seg == "telemetry" || seg == "metrics"
+        || seg == "analytics" || seg == "licensing" || seg == "license"
+        || seg == "installer" || seg == "setup" || seg == "launcher"
+        || seg == "loginhelper" || seg == "keystone" || seg == "sparkle"
+        || seg == "framework" || seg == "runtime" || seg == "core" || seg == "sdk"
+        || seg == "cli" || seg == "ipc" || seg == "xpc" || seg == "plugin"
+        || seg == "plugins" || seg == "extension" || seg == "extensions"
+        || seg == "browser" || seg == "native-messaging" || seg == "shipit"
+        || seg.ends_with("updater") || seg.ends_with("helper")
+        || seg.ends_with("daemon") || seg.ends_with("agent")
+        || seg.ends_with("service") || seg.ends_with("launcher")
+}
+
+priv fn matches_known_set(low_bid: str, vendor_prefix: str, has_shared_seg: bool, known: Set<str>) -> bool {
+    if known.contains(low_bid) {
+        return true
+    }
+    let bid_dot = "${low_bid}."
+    let bid_dash = "${low_bid}-"
+    let items = known.items_view()
+    for i in 0u64..items.len() {
+        let k = items[i]
+        if k.is_empty() {
+            continue
+        }
+        // Bidirectional prefix match:
+        // - com.vendor.App.ShipIt matches installed com.vendor.App
+        // - com.vendor.App matches installed com.vendor.App.helper
+        if low_bid.starts_with("${k}.") || low_bid.starts_with("${k}-") {
+            return true
+        }
+        if k.starts_with(bid_dot) || k.starts_with(bid_dash) {
+            return true
+        }
+        // Generic shared/helper suffix under the same vendor as an installed app/helper.
+        if has_shared_seg && !vendor_prefix.is_empty() && k.starts_with(vendor_prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `bid` belongs to an installed app, background helper, or installed CLI tool.
+pub fn bundle_id_belongs_to_known(
+    bid: str,
+    installed_ids: Set<str>,
+    helper_ids: Set<str>,
+    cli_names: Set<str>,
+) -> bool {
+    let low = cp.core.ascii_lower(bid.trim())
+    if low.is_empty() {
+        return true
+    }
+    let parts = low.split(".")
+    let vendor_prefix = if parts.len() >= 2u64 {
+        "${parts[0u64]}.${parts[1u64]}."
+    } else {
+        ""
+    }
+    let has_shared_seg = false
+    for pi in 2u64..parts.len() {
+        if is_generic_shared_segment(parts[pi]) {
+            has_shared_seg = true
+            break
+        }
+    }
+    if matches_known_set(low, vendor_prefix, has_shared_seg, installed_ids) {
+        return true
+    }
+    if matches_known_set(low, vendor_prefix, has_shared_seg, helper_ids) {
+        return true
+    }
+    // Check if the product segment matches an installed CLI tool binary (e.g. dev.foo.ripgrep).
+    if parts.len() >= 3u64 {
+        let last_seg = parts[parts.len() - 1u64]
+        let prod_seg = parts[2u64]
+        if cli_names.contains(last_seg) || cli_names.contains(prod_seg) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------- App leftovers scanner ----------
+
+priv struct LeftoverGroup {
+    bundle_id: str
+    locations: Vec<str>
+    paths: Vec<str>
+    total_bytes: u64
+}
+
+priv fn add_leftover_hit(
+    mut groups: Vec<LeftoverGroup>,
+    mut index_by_low: Map<str, u64>,
+    bundle_id: str,
+    location_label: str,
+    path: str,
+    bytes: u64,
+) {
+    if bytes == 0u64 {
+        return
+    }
+    let low = cp.core.ascii_lower(bundle_id)
+    if index_by_low.lookup(low) is .Some(idx) && idx < groups.len() {
+        if !groups[idx].paths.contains(path) {
+            groups[idx].paths.push(path.clone())
+            groups[idx].total_bytes += bytes
+        }
+        if !groups[idx].locations.contains(location_label) {
+            groups[idx].locations.push(location_label.clone())
+        }
+    } else {
+        let idx = groups.len()
+        index_by_low.insert(low, idx)
+        groups.push(LeftoverGroup {
+            bundle_id: bundle_id.clone(),
+            locations: [location_label.clone()],
+            paths: [path.clone()],
+            total_bytes: bytes,
+        })
+    }
+}
+
+/// Scans `~/Library/{Application Support, Caches, Preferences, Containers}` for leftovers of apps
+/// that are no longer installed, matching strictly by bundle identifier.
+/// Every returned candidate is in the Review group (`.YourCall`), never ticked by default, and
+/// carries an explicit reason naming the bundle identifier and locations.
+pub fn scan_app_leftovers_with_known(
+    home: str,
+    installed_ids: Set<str>,
+    helper_ids: Set<str>,
+    cli_names: Set<str>,
+    start_id: u64,
+) -> Vec<cp.core.CleanCandidate> needs { std.sys.Fs } {
+    if home.is_empty() || !is_real_dir_lstat(home) {
+        return []
+    }
+    let groups: Vec<LeftoverGroup> = []
+    let index_by_low: Map<str, u64> = Map.new()
+
+    // 1. Directory-based locations: Application Support, Caches, Containers
+    let dir_locs: Vec<(str, str)> = [
+        (cp.core.join_path(home, "Library/Application Support"), "Application Support"),
+        (cp.core.join_path(home, "Library/Caches"), "Caches"),
+        (cp.core.join_path(home, "Library/Containers"), "Containers"),
+    ]
+    for (base_dir, loc_label) in dir_locs {
+        if !is_real_dir_lstat(base_dir) {
+            continue
+        }
+        let items = try {
+            std.sys.Fs.list(base_dir)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for i in 0u64..items.len() {
+            let de = items[i]
+            if de.kind == .Symlink || de.name.starts_with(".") {
+                continue
+            }
+            // Strict filter BEFORE touching the entry's contents (prevents TCC prompts & false positives).
+            if !is_strict_bundle_id(de.name) {
+                continue
+            }
+            if bundle_id_belongs_to_known(de.name, installed_ids, helper_ids, cli_names) {
+                continue
+            }
+            let full = cp.core.join_path(base_dir, de.name)
+            if !is_real_dir_lstat(full) {
+                continue
+            }
+            let (_, bytes) = dir_stats_bounded_nofollow(full, LEFTOVER_STAT_LIMIT)
+            if bytes > 0u64 {
+                add_leftover_hit(mut groups, mut index_by_low, de.name, loc_label, full, bytes)
+            }
+        }
+    }
+
+    // 2. Preferences: top-level `<bundle-id>.plist` regular files only
+    let prefs_dir = cp.core.join_path(home, "Library/Preferences")
+    if is_real_dir_lstat(prefs_dir) {
+        let items = try {
+            std.sys.Fs.list(prefs_dir)?
+        } catch {
+            std.sys.IoError { .. } => []
+        }
+        for i in 0u64..items.len() {
+            let de = items[i]
+            if de.kind == .Symlink || de.name.starts_with(".") {
+                continue
+            }
+            let low_name = cp.core.ascii_lower(de.name)
+            if !low_name.ends_with(".plist") || de.name.len() <= 6u64 {
+                continue
+            }
+            let stem_v: view str = de.name[0u64..(de.name.len() - 6u64)]
+            let stem = stem_v.to_owned()
+            if !is_strict_bundle_id(stem) {
+                continue
+            }
+            if bundle_id_belongs_to_known(stem, installed_ids, helper_ids, cli_names) {
+                continue
+            }
+            let full = cp.core.join_path(prefs_dir, de.name)
+            if !is_real_file_lstat(full) {
+                continue
+            }
+            let st_opt: Option<std.sys.Stat> = try {
+                Option.Some(std.sys.Fs.lstat(full)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if st_opt is .Some(st) && st.kind == .File && st.len > 0u64 {
+                add_leftover_hit(mut groups, mut index_by_low, stem, "Preferences", full, st.len)
+            }
+        }
+    }
+
+    groups.sort_by { a, b =>
+        let by_b = cmp_u64(b.total_bytes, a.total_bytes)
+        if by_b != .Equal { return by_b }
+        cmp_str(a.bundle_id, b.bundle_id)
+    }
+
+    let limit = std.num.min(groups.len(), LEFTOVER_MAX_RESULTS)
+    let out: Vec<cp.core.CleanCandidate> = []
+    for i in 0u64..limit {
+        let g = groups[i]
+        let locs = std.text.join(g.locations, ", ")
+        out.push(cp.core.CleanCandidate {
+            id: start_id + i,
+            title: "App leftover — ${g.bundle_id}",
+            reason: "No installed app matches bundle ${g.bundle_id} · found in ${locs}",
+            category: .AppLeftovers,
+            safety: .YourCall,
+            total_bytes: g.total_bytes,
+            paths: g.paths.clone(),
+            kept_paths: [],
+            selected: false,
+            expanded: false,
+        })
+    }
+    out
+}
+
+// ---------- Apps not opened for 6 months ----------
+
+@derive(Eq, Show)
+pub struct AppLastUsedSample {
+    pub path: str = ""
+    pub name: str = ""
+    pub bundle_id: str = ""
+    pub last_used_ns: i64 = 0i64
+    pub bytes: u64 = 0u64
+    pub is_running: bool = false
+}
+
+/// Lists real (non-symlink) `.app` bundles under `roots` (top-level and one subfolder deep).
+pub fn list_user_app_bundles(roots: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let seen = Set.new<str>()
+    for root in roots {
+        if root.is_empty() || !is_real_dir_lstat(root) {
+            continue
+        }
+        let items = try {
+            std.sys.Fs.list(root)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for i in 0u64..items.len() {
+            let de = items[i]
+            if de.kind == .Symlink || de.name.starts_with(".") {
+                continue
+            }
+            let full = cp.core.join_path(root, de.name)
+            if !is_real_dir_lstat(full) {
+                continue
+            }
+            if cp.core.ascii_lower(de.name).ends_with(".app") {
+                if !seen.contains(full) {
+                    seen.insert(full.clone())
+                    let disp_v: view str = de.name[0u64..(de.name.len() - 4u64)]
+                    out.push((full, disp_v.to_owned()))
+                }
+            } else {
+                let sub = try {
+                    std.sys.Fs.list(full)?
+                } catch {
+                    std.sys.IoError { .. } => continue
+                }
+                for si in 0u64..sub.len() {
+                    let sde = sub[si]
+                    if sde.kind == .Symlink || !cp.core.ascii_lower(sde.name).ends_with(".app") {
+                        continue
+                    }
+                    let sfull = cp.core.join_path(full, sde.name)
+                    if is_real_dir_lstat(sfull) && !seen.contains(sfull) {
+                        seen.insert(sfull.clone())
+                        let disp_v: view str = sde.name[0u64..(sde.name.len() - 4u64)]
+                        out.push((sfull, disp_v.to_owned()))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Builds Review candidates for apps whose Spotlight last-used date is at least 6 months old.
+/// Strictly skips apps with no Spotlight date (`last_used_ns <= 0`), Apple apps, CrimsonPath,
+/// and currently running apps. Never ticked by default.
+pub fn build_unused_app_candidates(
+    samples: Vec<AppLastUsedSample>,
+    home: str,
+    now_ns: i64,
+    start_id: u64,
+) -> Vec<cp.core.CleanCandidate> {
+    if now_ns <= 0i64 {
+        return []
+    }
+    let filtered: Vec<AppLastUsedSample> = []
+    for s in samples {
+        if s.path.is_empty() || s.last_used_ns <= 0i64 || s.bytes == 0u64 || s.is_running {
+            continue
+        }
+        if !s.bundle_id.is_empty() && (is_apple_bundle_id(s.bundle_id) || is_self_bundle_id(s.bundle_id)) {
+            continue
+        }
+        if now_ns <= s.last_used_ns || (now_ns - s.last_used_ns) < CLEANUP_UNUSED_APP_AGE_NS {
+            continue
+        }
+        filtered.push(s.clone())
+    }
+    filtered.sort_by { a, b =>
+        let by_b = cmp_u64(b.bytes, a.bytes)
+        if by_b != .Equal { return by_b }
+        cmp_str(a.name, b.name)
+    }
+    let limit = std.num.min(filtered.len(), UNUSED_APPS_MAX_RESULTS)
+    let out: Vec<cp.core.CleanCandidate> = []
+    for i in 0u64..limit {
+        let s = filtered[i]
+        let age_ns = now_ns - s.last_used_ns
+        let months = std.num.max(6i64, age_ns / MONTH_NS)
+        let date_str = cp.core.format_date_ns(s.last_used_ns)
+        let compact = cp.core.compact_path(s.path, home)
+        let disp = if s.name.is_empty() { cp.core.path_basename(s.path) } else { s.name.clone() }
+        out.push(cp.core.CleanCandidate {
+            id: start_id + i,
+            title: "Unused app — ${disp}",
+            reason: "Not opened for ${months} months (last used ${date_str}) · ${compact}",
+            category: .UnusedApps,
+            safety: .YourCall,
+            total_bytes: s.bytes,
+            paths: [s.path.clone()],
+            kept_paths: [],
+            selected: false,
+            expanded: false,
+        })
+    }
+    out
+}
+
+// ---------- Screen recordings and large recordings on Desktop, Movies, Documents ----------
+
+pub fn is_video_recording_ext(name: str) -> bool {
+    let low = cp.core.ascii_lower(name)
+    low.ends_with(".mov")
+        || low.ends_with(".mp4")
+        || low.ends_with(".m4v")
+        || low.ends_with(".mkv")
+        || low.ends_with(".webm")
+        || low.ends_with(".avi")
+        || low.ends_with(".ts")
+        || low.ends_with(".mts")
+        || low.ends_with(".m2ts")
+        || low.ends_with(".wmv")
+        || low.ends_with(".flv")
+        || low.ends_with(".ogv")
+}
+
+pub fn is_audio_recording_ext(name: str) -> bool {
+    let low = cp.core.ascii_lower(name)
+    low.ends_with(".wav")
+        || low.ends_with(".aiff")
+        || low.ends_with(".aif")
+        || low.ends_with(".caf")
+        || low.ends_with(".m4a")
+        || low.ends_with(".flac")
+}
+
+pub fn is_screen_recording_filename(name: str) -> bool {
+    if !is_video_recording_ext(name) {
+        return false
+    }
+    let low = cp.core.ascii_lower(name)
+    low.starts_with("screen recording")
+        || low.starts_with("screen-recording")
+        || low.starts_with("screen_recording")
+        || low.starts_with("screen capture")
+        || low.starts_with("screen-capture")
+        || low.starts_with("screen_capture")
+        || low.starts_with("screenrec")
+        || low.starts_with("screencast")
+        || low.contains("screen recording")
+        || low.contains("screen-recording")
+        || low.contains("screen_recording")
+}
+
+pub fn is_recording_package_dir(name: str) -> bool {
+    let low = cp.core.ascii_lower(name)
+    low.ends_with(".app")
+        || low.ends_with(".fcpbundle")
+        || low.ends_with(".imovielibrary")
+        || low.ends_with(".photoslibrary")
+        || low.ends_with(".tvlibrary")
+        || low.ends_with(".musiclibrary")
+        || low.ends_with(".theater")
+        || low.ends_with(".pkg")
+        || low.ends_with(".bundle")
+        || low.ends_with(".xcodeproj")
+        || low.ends_with(".xcworkspace")
+        || low.ends_with(".rtfd")
+}
+
+priv struct RecordingHit {
+    path: str
+    name: str
+    folder_label: str
+    is_screen_rec: bool
+    bytes: u64
+    modified_ns: i64
+}
+
+/// Scans `~/Desktop`, `~/Movies`, and `~/Documents` for screen recordings and large recordings.
+/// Never follows symlinks, skips hidden files, `.icloud` placeholders, and media/app packages.
+/// Every returned candidate is in Review (`.YourCall`), never ticked by default, and states why.
+pub fn scan_recordings_in_home(
+    home: str,
+    min_large_bytes: u64,
+    extra_screen_capture_paths: Set<str>,
+    start_id: u64,
+) -> Vec<cp.core.CleanCandidate> needs { std.sys.Fs } {
+    if home.is_empty() || !is_real_dir_lstat(home) {
+        return []
+    }
+    let roots: Vec<(str, str)> = [
+        (cp.core.join_path(home, "Desktop"), "Desktop"),
+        (cp.core.join_path(home, "Movies"), "Movies"),
+        (cp.core.join_path(home, "Documents"), "Documents"),
+    ]
+    let seen_roots = Set.new<str>()
+    let hits: Vec<RecordingHit> = []
+
+    for (root_dir, folder_label) in roots {
+        let norm_root = strip_trailing_slashes(root_dir)
+        if norm_root.is_empty() || seen_roots.contains(norm_root) || !is_real_dir_lstat(norm_root) {
+            continue
+        }
+        seen_roots.insert(norm_root.clone())
+
+        let stack_dirs: Vec<str> = [norm_root.clone()]
+        let stack_depths: Vec<u64> = [0u64]
+        let visited = 0u64
+
+        while !stack_dirs.is_empty() && visited < RECORDINGS_MAX_ENTRIES_PER_ROOT {
+            let cur = stack_dirs.pop() catch { NotFound => break }
+            let depth = stack_depths.pop() catch { NotFound => break }
+            let items = try {
+                std.sys.Fs.list(cur)?
+            } catch {
+                std.sys.IoError { .. } => continue
+            }
+            for i in 0u64..items.len() {
+                if visited >= RECORDINGS_MAX_ENTRIES_PER_ROOT {
+                    break
+                }
+                let de = items[i]
+                visited += 1u64
+                if de.kind == .Symlink || de.hidden || de.name.starts_with(".") {
+                    continue
+                }
+                if cp.core.ascii_lower(de.name).ends_with(".icloud") || cp.core.is_in_progress_download(de.name) {
+                    continue
+                }
+                let full = cp.core.join_path(cur, de.name)
+                let st_opt: Option<std.sys.Stat> = try {
+                    Option.Some(std.sys.Fs.lstat(full)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                let .Some(st) = st_opt else { continue }
+                if st.kind == .Dir {
+                    if depth < RECORDINGS_MAX_DEPTH && !is_recording_package_dir(de.name) {
+                        stack_dirs.push(move full)
+                        stack_depths.push(depth + 1u64)
+                    }
+                    continue
+                }
+                if st.kind != .File || st.len == 0u64 {
+                    continue
+                }
+                let is_vid = is_video_recording_ext(de.name)
+                let is_aud = !is_vid && is_audio_recording_ext(de.name)
+                if !is_vid && !is_aud {
+                    continue
+                }
+                let is_screen = is_vid && (is_screen_recording_filename(de.name) || extra_screen_capture_paths.contains(full))
+                let is_large = st.len >= min_large_bytes
+                if is_screen || is_large {
+                    hits.push(RecordingHit {
+                        path: full,
+                        name: de.name.clone(),
+                        folder_label: folder_label.clone(),
+                        is_screen_rec: is_screen,
+                        bytes: st.len,
+                        modified_ns: st.modified.ns,
+                    })
+                }
+            }
+        }
+    }
+
+    hits.sort_by { a, b =>
+        let by_b = cmp_u64(b.bytes, a.bytes)
+        if by_b != .Equal { return by_b }
+        cmp_str(a.path, b.path)
+    }
+
+    let limit = std.num.min(hits.len(), RECORDINGS_MAX_RESULTS)
+    let out: Vec<cp.core.CleanCandidate> = []
+    for i in 0u64..limit {
+        let h = hits[i]
+        let compact = cp.core.compact_path(h.path, home)
+        let title = if h.is_screen_rec {
+            "Screen recording — ${h.name}"
+        } else {
+            "Large recording — ${h.name}"
+        }
+        let reason = if h.is_screen_rec {
+            if h.modified_ns > 0i64 {
+                "Screen recording in ${h.folder_label} · ${compact} · ${cp.core.format_date_ns(h.modified_ns)}"
+            } else {
+                "Screen recording in ${h.folder_label} · ${compact}"
+            }
+        } else {
+            "Large recording (${cp.core.format_bytes(h.bytes)}) in ${h.folder_label} · ${compact}"
+        }
+        out.push(cp.core.CleanCandidate {
+            id: start_id + i,
+            title,
+            reason,
+            category: .Recordings,
+            safety: .YourCall,
+            total_bytes: h.bytes,
+            paths: [h.path.clone()],
+            kept_paths: [],
+            selected: false,
+            expanded: false,
+        })
+    }
+    out
+}
+
+/// Lists candidate video file paths under Desktop, Movies, and Documents so native Spotlight
+/// metadata (`kMDItemIsScreenCapture`) can be queried without repeating filesystem walks.
+pub fn list_recording_video_paths(home: str) -> Vec<str> needs { std.sys.Fs } {
+    if home.is_empty() || !is_real_dir_lstat(home) {
+        return []
+    }
+    let roots: Vec<str> = [
+        cp.core.join_path(home, "Desktop"),
+        cp.core.join_path(home, "Movies"),
+        cp.core.join_path(home, "Documents"),
+    ]
+    let seen_roots = Set.new<str>()
+    let out: Vec<str> = []
+    for root_dir in roots {
+        let norm_root = strip_trailing_slashes(root_dir)
+        if norm_root.is_empty() || seen_roots.contains(norm_root) || !is_real_dir_lstat(norm_root) {
+            continue
+        }
+        seen_roots.insert(norm_root.clone())
+        let stack_dirs: Vec<str> = [norm_root.clone()]
+        let stack_depths: Vec<u64> = [0u64]
+        let visited = 0u64
+        while !stack_dirs.is_empty() && visited < RECORDINGS_MAX_ENTRIES_PER_ROOT {
+            let cur = stack_dirs.pop() catch { NotFound => break }
+            let depth = stack_depths.pop() catch { NotFound => break }
+            let items = try {
+                std.sys.Fs.list(cur)?
+            } catch {
+                std.sys.IoError { .. } => continue
+            }
+            for i in 0u64..items.len() {
+                if visited >= RECORDINGS_MAX_ENTRIES_PER_ROOT { break }
+                let de = items[i]
+                visited += 1u64
+                if de.kind == .Symlink || de.hidden || de.name.starts_with(".") { continue }
+                let full = cp.core.join_path(cur, de.name)
+                let st_opt: Option<std.sys.Stat> = try {
+                    Option.Some(std.sys.Fs.lstat(full)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                let .Some(st) = st_opt else { continue }
+                if st.kind == .Dir {
+                    if depth < RECORDINGS_MAX_DEPTH && !is_recording_package_dir(de.name) {
+                        stack_dirs.push(move full)
+                        stack_depths.push(depth + 1u64)
+                    }
+                } else if st.kind == .File && st.len > 0u64 && is_video_recording_ext(de.name) {
+                    out.push(move full)
+                }
+            }
+        }
+    }
+    out
+}

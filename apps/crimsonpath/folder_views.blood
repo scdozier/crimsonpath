@@ -1,0 +1,577 @@
+namespace crimsonpath
+
+pub const FOLDER_STATS_CACHE_MAX: u64 = 512u64
+pub const FOLDER_TILE_H: f32 = 58.0
+pub const FOLDER_SECTION_H: f32 = 24.0
+
+extern service CpViews {
+    fn init() -> i32 = "cp_views_init"
+    fn poll_wake() -> i32 = "cp_views_poll_wake"
+    fn set_gen(gen: u64) -> i32 = "cp_views_set_gen"
+    fn queue_batch(gen: u64, paths: [u8], home: [u8], show_hidden: i32) -> i32 = "cp_views_queue_batch"
+    fn poll_result(
+        mut out_gen: u64,
+        mut out_bytes: u64,
+        mut out_items: u64,
+        mut out_kind: u32,
+        mut out_valid: u32,
+        mut out_path: [u8],
+    ) -> i32 = "cp_views_poll_result"
+    fn invalidate(prefix: [u8]) -> i32 = "cp_views_invalidate"
+    fn trim_cache(aggressive: i32) -> i32 = "cp_views_trim_cache"
+    fn is_tcc_guarded(path: [u8], home: [u8]) -> i32 = "cp_views_is_tcc_guarded"
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FolderContentKind {
+    Empty
+    Images
+    Documents
+    Code
+    Video
+    Audio
+    Archives
+    Apps
+    Mixed
+}
+
+pub fn FolderContentKind.from_u32(v: u32) -> FolderContentKind {
+    match v {
+        1u32 => .Images
+        2u32 => .Documents
+        3u32 => .Code
+        4u32 => .Video
+        5u32 => .Audio
+        6u32 => .Archives
+        7u32 => .Apps
+        8u32 => .Mixed
+        _ => .Empty
+    }
+}
+
+pub fn FolderContentKind.symbol(k: FolderContentKind) -> str {
+    match k {
+        .Images => "photo"
+        .Documents => "doc.text"
+        .Code => "chevron.left.forwardslash.chevron.right"
+        .Video => "film"
+        .Audio => "music.note"
+        .Archives => "archivebox"
+        .Apps => "square.grid.2x2"
+        .Mixed => "square.stack.3d.up"
+        .Empty => "tray"
+    }
+}
+
+pub fn FolderContentKind.label(k: FolderContentKind) -> str {
+    match k {
+        .Images => "Mostly images"
+        .Documents => "Mostly documents"
+        .Code => "Mostly code"
+        .Video => "Mostly video"
+        .Audio => "Mostly audio"
+        .Archives => "Mostly archives"
+        .Apps => "Mostly apps"
+        .Mixed => "Mixed contents"
+        .Empty => "Empty folder"
+    }
+}
+
+pub fn FolderContentKind.tint_rgb(k: FolderContentKind, dark: bool) -> u32 {
+    if dark {
+        match k {
+            .Images => 0x38bdf8u32
+            .Documents => 0x60a5fau32
+            .Code => 0x2dd4bfu32
+            .Video => 0xf472b6u32
+            .Audio => 0xa78bfau32
+            .Archives => 0xfb923cu32
+            .Apps => 0x818cf8u32
+            .Mixed => 0x4db5e5u32
+            .Empty => 0x94a3b8u32
+        }
+    } else {
+        match k {
+            .Images => 0x0284c7u32
+            .Documents => 0x2563ebu32
+            .Code => 0x0d9488u32
+            .Video => 0xdb2777u32
+            .Audio => 0x7c3aedu32
+            .Archives => 0xd97706u32
+            .Apps => 0x4f46e5u32
+            .Mixed => 0x007affu32
+            .Empty => 0x64748bu32
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FolderStats {
+    pub bytes: u64 = 0u64
+    pub item_count: u64 = 0u64
+    pub kind: FolderContentKind = .Empty
+    pub valid: bool = false
+    pub show_hidden: bool = false
+}
+
+pub struct FolderViewsState {
+    pub wake_fd: Option<i32> = .None
+    pub native_ready: bool = false
+    pub active_gen: u64 = 1u64
+    pub last_pane_key: str = ""
+    pub cache: Map<str, FolderStats> = Map.new()
+    pub cache_order: Vec<str> = []
+    pub queued_paths: Set<str> = Set.new()
+}
+
+pub fn folder_views_cache_put(mut s: AppState, path: str, stats: FolderStats) {
+    if !s.folder_views.cache.contains(path) {
+        if s.folder_views.cache_order.len() >= FOLDER_STATS_CACHE_MAX {
+            let evict_count = std.num.min(64u64, s.folder_views.cache_order.len())
+            let kept: Vec<str> = Vec.with_capacity(s.folder_views.cache_order.len() - evict_count)
+            for i in 0u64..s.folder_views.cache_order.len() {
+                if i < evict_count {
+                    let _ = s.folder_views.cache.remove(s.folder_views.cache_order[i])
+                } else {
+                    kept.push(s.folder_views.cache_order[i].clone())
+                }
+            }
+            s.folder_views.cache_order = kept
+        }
+        s.folder_views.cache_order.push(path.clone())
+    }
+    s.folder_views.cache.insert(path.clone(), stats)
+}
+
+pub fn folder_views_lookup(s: AppState, path: str) -> Option<FolderStats> {
+    if s.folder_views.cache.lookup(path) is .Some(st) {
+        if st.valid && st.show_hidden == s.settings.show_hidden {
+            return .Some(st)
+        }
+    }
+    .None
+}
+
+pub fn folder_views_on_fs_changed(mut s: AppState) needs { CpViews } {
+    for pi in 0u64..s.panes.len() {
+        let dir = s.panes[pi].path
+        if dir.is_empty() || is_virtual_finder_path(dir) {
+            continue
+        }
+        let pb = std.bytes.of_str(dir)
+        let _ = CpViews.invalidate(pb.view_of())
+        let slash = "${dir}/"
+        let kept: Vec<str> = []
+        for k in s.folder_views.cache_order {
+            if k == dir || k.starts_with(slash) {
+                let _ = s.folder_views.cache.remove(k)
+            } else {
+                kept.push(k.clone())
+            }
+        }
+        s.folder_views.cache_order = kept
+        s.panes[pi].dir_bytes = Map.new()
+        s.panes[pi].dir_counts = Map.new()
+    }
+    s.folder_views.active_gen += 1u64
+    s.folder_views.queued_paths = Set.new()
+    let _ = CpViews.set_gen(s.folder_views.active_gen)
+}
+
+pub fn folder_views_on_memory_pressure(mut s: AppState, aggressive: bool) needs { CpViews } {
+    let _ = CpViews.trim_cache(if aggressive { 1 } else { 0 })
+    if aggressive {
+        s.folder_views.cache = Map.new()
+        s.folder_views.cache_order.clear()
+        s.folder_views.queued_paths = Set.new()
+    } else if s.folder_views.cache_order.len() > 64u64 {
+        let keep_from = s.folder_views.cache_order.len() - 64u64
+        let kept: Vec<str> = Vec.with_capacity(64u64)
+        for i in 0u64..s.folder_views.cache_order.len() {
+            if i < keep_from {
+                let _ = s.folder_views.cache.remove(s.folder_views.cache_order[i])
+            } else {
+                kept.push(s.folder_views.cache_order[i].clone())
+            }
+        }
+        s.folder_views.cache_order = kept
+    }
+}
+
+priv fn folder_views_pane_key(s: AppState) -> str {
+    if s.active_tab != .Folder {
+        return "tab:other"
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str(if s.settings.show_hidden { "h1|" } else { "h0|" })
+    for pi in 0u64..s.panes.len() {
+        out.push_str(s.panes[pi].path)
+        out.push_byte('|')
+    }
+    out.to_str() ?? ""
+}
+
+priv fn folder_views_apply_to_panes(mut s: AppState, path: str, stats: FolderStats) -> bool {
+    if !stats.valid {
+        return false
+    }
+    let touched = false
+    for pi in 0u64..s.panes.len() {
+        let has_entry = for ei in 0u64..s.panes[pi].entries.len() {
+            if s.panes[pi].entries[ei].path == path && cp.core.FsEntry.is_expandable_dir(s.panes[pi].entries[ei]) {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_entry {
+            let prev_b = s.panes[pi].dir_bytes.lookup(path)
+            let prev_c = s.panes[pi].dir_counts.lookup(path)
+            if prev_b != .Some(stats.bytes) || prev_c != .Some(stats.item_count) {
+                s.panes[pi].dir_bytes.insert(path.clone(), stats.bytes)
+                s.panes[pi].dir_counts.insert(path.clone(), stats.item_count)
+                touched = true
+            }
+        }
+    }
+    touched
+}
+
+pub fn flush_folder_views_runtime(mut s: AppState) -> bool needs { CpViews } {
+    if !s.folder_views.native_ready {
+        return false
+    }
+    let _ = CpViews.poll_wake()
+    let changed = false
+
+    let key = folder_views_pane_key(s)
+    if key != s.folder_views.last_pane_key {
+        s.folder_views.last_pane_key = key
+        s.folder_views.active_gen += 1u64
+        s.folder_views.queued_paths = Set.new()
+        let _ = CpViews.set_gen(s.folder_views.active_gen)
+    }
+
+    if s.active_tab == .Folder {
+        let to_queue: Vec<str> = []
+        for pi in 0u64..s.panes.len() {
+            let vis = browser_pane_visible_indices(s, pi)
+            let n = s.panes[pi].entries.len()
+            for ei in vis {
+                if ei >= n { continue }
+                let ent = s.panes[pi].entries[ei]
+                if !cp.core.FsEntry.is_expandable_dir(ent) || ent.is_symlink || is_virtual_finder_path(ent.path) {
+                    continue
+                }
+                if s.folder_views.cache.lookup(ent.path) is .Some(cached) {
+                    if cached.show_hidden == s.settings.show_hidden {
+                        if cached.valid && folder_views_apply_to_panes(mut s, ent.path.clone(), cached) {
+                            changed = true
+                        }
+                        continue
+                    }
+                }
+                if !s.folder_views.queued_paths.contains(ent.path) && to_queue.len() < 64u64 {
+                    s.folder_views.queued_paths.insert(ent.path.clone())
+                    to_queue.push(ent.path.clone())
+                }
+            }
+        }
+        if !to_queue.is_empty() {
+            let joined = std.text.join(to_queue, "\n")
+            let pb = std.bytes.of_str(joined)
+            let hb = std.bytes.of_str(s.home_dir)
+            let _ = CpViews.queue_batch(
+                s.folder_views.active_gen,
+                pb.view_of(),
+                hb.view_of(),
+                if s.settings.show_hidden { 1 } else { 0 },
+            )
+        }
+    }
+
+    let pbuf = std.Vec.zeroed_u8(4096u64)
+    for _ in 0u64..64u64 {
+        let rgen: u64 = 0u64
+        let rbytes: u64 = 0u64
+        let ritems: u64 = 0u64
+        let rkind: u32 = 0u32
+        let rvalid: u32 = 0u32
+        let plen = CpViews.poll_result(
+            mut rgen,
+            mut rbytes,
+            mut ritems,
+            mut rkind,
+            mut rvalid,
+            mut pbuf.view_of_mut(),
+        )
+        if plen <= 0 {
+            break
+        }
+        if rgen != s.folder_views.active_gen {
+            continue
+        }
+        let path = std.text.from_utf8_lossy(pbuf.view_of()[..plen.to_u64()])
+        let stats = FolderStats {
+            bytes: rbytes,
+            item_count: ritems,
+            kind: FolderContentKind.from_u32(rkind),
+            valid: rvalid != 0u32,
+            show_hidden: s.settings.show_hidden,
+        }
+        folder_views_cache_put(mut s, path.clone(), stats)
+        if stats.valid && folder_views_apply_to_panes(mut s, path, stats) {
+            changed = true
+        }
+    }
+    changed
+}
+
+// ---------- Size Label (List & Card views) ----------
+
+pub fn views_entry_size_label(s: AppState, pane: PaneState, ent: cp.core.FsEntry) -> str {
+    if ent.is_dir {
+        if pane.dir_bytes.lookup(ent.path) is .Some(b) {
+            return cp.core.format_bytes(b)
+        }
+        if folder_views_lookup(s, ent.path) is .Some(st) {
+            return cp.core.format_bytes(st.bytes)
+        }
+        "--"
+    } else if ent.size_known {
+        if !ent.size_str.is_empty() { ent.size_str.clone() } else { cp.core.format_bytes(ent.size_bytes) }
+    } else {
+        "--"
+    }
+}
+
+// ---------- Tinted Folder Tile ----------
+
+pub fn views_folder_tile_palette(
+    th: Theme,
+    kind: Option<FolderContentKind>,
+    selected: bool,
+    focused: bool,
+) -> (ui.Color, ui.Color, ui.Color, ui.Color, ui.Color, ui.Color) {
+    if !th.dark {
+        let badge_ink = th.text_secondary
+        let badge_bg = ui.Color.from_rgb(0x000000u32, if focused { 0.05 } else { 0.035 })
+        if selected {
+            if focused {
+                return (th.card_selected, th.card_selected, th.selected_content_bg, th.selected_content_bg, badge_bg, badge_ink)
+            }
+            let b = ui.Color.from_rgb(0xc7c7ccu32, 1.0)
+            let bg = th.inactive_selection_bg.with_alpha(0.55)
+            return (bg, bg, b, b, badge_bg, badge_ink)
+        }
+        let bg = th.card_bg
+        let hov_bg = if focused { th.card_hover } else { bg }
+        let border = if th.increase_contrast { th.field_border } else { th.hairline }
+        let hov_border = if focused { th.field_border } else { border }
+        return (bg, hov_bg, border, hov_border, badge_bg, badge_ink)
+    }
+
+    let tint_rgb = match kind {
+        .Some(k) => FolderContentKind.tint_rgb(k, th.dark)
+        .None => 0x4db5e5u32
+    }
+    let tint = ui.Color.from_rgb(tint_rgb, 1.0)
+    let badge_ink = if focused {
+        tint
+    } else {
+        th.text_secondary
+    }
+    let badge_bg = if focused {
+        ui.Color.over_srgb(th.canvas_bg, tint, 0.24)
+    } else {
+        ui.Color.over_srgb(th.canvas_bg, th.text_muted, 0.16)
+    }
+
+    if selected {
+        if focused {
+            return (th.card_selected, th.card_selected, th.selected_content_bg, th.selected_content_bg, badge_bg, badge_ink)
+        }
+        let b = ui.Color.from_rgb(0x5c5c60u32, 1.0)
+        let bg = th.inactive_selection_bg.with_alpha(0.65)
+        return (bg, bg, b, b, badge_bg, badge_ink)
+    }
+
+    let bg_alpha: f32 = if focused { 0.15 } else { 0.10 }
+    let hov_alpha: f32 = 0.21
+    let border_alpha: f32 = if th.increase_contrast { 0.42 } else if focused { 0.30 } else { 0.20 }
+    let hov_border_alpha: f32 = 0.44
+
+    let bg = ui.Color.over_srgb(th.canvas_bg, tint, bg_alpha)
+    let hov_bg = if focused { ui.Color.over_srgb(th.canvas_bg, tint, hov_alpha) } else { bg }
+    let border = ui.Color.over_srgb(th.canvas_bg, tint, border_alpha)
+    let hov_border = if focused { ui.Color.over_srgb(th.canvas_bg, tint, hov_border_alpha) } else { border }
+    (bg, hov_bg, border, hov_border, badge_bg, badge_ink)
+}
+
+pub fn views_draw_folder_tile(s: AppState, pane: PaneState, idx: u64, i: u64, mut v: ui.View<AppMsg>) {
+    let ent = pane.entries[i]
+    let th = s.theme
+    let selected = pane_is_selected(pane, ent.path)
+    let focused = is_active_window_focused(s)
+
+    let stats_opt = folder_views_lookup(s, ent.path)
+    let kind_opt: Option<FolderContentKind> = match stats_opt {
+        .Some(st) => .Some(st.kind)
+        .None => .None
+    }
+    let bytes_opt: Option<u64> = match pane.dir_bytes.lookup(ent.path) {
+        .Some(b) => .Some(b)
+        .None => match stats_opt { .Some(st) => .Some(st.bytes), .None => .None }
+    }
+    let count_opt: Option<u64> = match pane.dir_counts.lookup(ent.path) {
+        .Some(c) => .Some(c)
+        .None => match stats_opt { .Some(st) => .Some(st.item_count), .None => ent.item_count }
+    }
+
+    let (card_bg, hover_bg, card_border, hover_border, badge_bg, badge_ink) =
+        views_folder_tile_palette(th, kind_opt, selected, focused)
+
+    let style = v.style(ui.Style {
+        bg: .Some(card_bg),
+        hover_bg: .Some(hover_bg),
+        border_w: 1.0,
+        border: .Some(card_border),
+        hover_border: .Some(hover_border),
+        corners: .Squircle,
+        radius: 11.0,
+        clip_children: true,
+    })
+
+    let size_text = match bytes_opt {
+        .Some(b) => cp.core.format_bytes(b)
+        .None => "--"
+    }
+    let caption = match count_opt {
+        .Some(n) => {
+            let item_word = if n == 1u64 { "item" } else { "items" }
+            "${size_text} · ${browser_count(n)} ${item_word}"
+        }
+        .None => size_text.clone()
+    }
+
+    let shown = cp.core.FsEntry.shown_name(ent)
+    let a11y = match kind_opt {
+        .Some(k) => "${shown}, ${caption}, ${FolderContentKind.label(k)}"
+        .None => "${shown}, ${caption}"
+    }
+
+    v.row("fcard_${i}", ui.Box { style, h: ui.Sizing.fixed(FOLDER_TILE_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(11.0, 6.0) }) { mut v =>
+        browser_entry_art(s, ent, 36.0, 32.0, false, mut v)
+        v.col("meta", ui.Box { gap: 2.0 }) { mut v =>
+            browser_entry_name(s, pane, ent, false, false, mut v)
+            let cap_st = v.style(ui.Style {
+                color: .Some(th.text_secondary),
+                text_trim: .Cap,
+                font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+            })
+            v.text_box("caption", caption, ui.Sizing.fill(), ui.Sizing.fixed(15.0), cap_st)
+        }
+        let ftags = list_cols_tags_for_entry(s, ent)
+        for ti in 0u64..std.num.min(3u64, ftags.len()) {
+            tags_draw_dot(mut v, th, "tag_${ti}", tag_color_for_name(s, ftags[ti]), 7.0, false, false)
+        }
+        browser_git_mark(th, ent, true, false, mut v)
+        if kind_opt is .Some(k) {
+            let pill_st = v.style(ui.Style {
+                bg: .Some(badge_bg),
+                corners: .Squircle,
+                radius: 6.0,
+            })
+            v.row("kind_badge", ui.Box { style: pill_st, w: ui.Sizing.fixed(22.0), h: ui.Sizing.fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                v.system_symbol("kind_sym", FolderContentKind.symbol(k), 13.0, 11.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: badge_ink })
+            }
+            v.describe(0u8, FolderContentKind.label(k))
+        }
+    }
+    v.describe(0u8, a11y)
+    browser_entry_input(mut v, idx, ent.path, ent.is_dir)
+}
+
+// ---------- Light Section Heading (replaces heavy filled section bands) ----------
+
+pub fn views_draw_section_heading(
+    mut v: ui.View<AppMsg>,
+    th: Theme,
+    pane: PaneState,
+    idx: u64,
+    group: str,
+    count: u64,
+) {
+    let collapsed = pane.collapsed_groups.contains(group)
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(th.sidebar_hover),
+        radius: 6.0,
+    })
+    let verb = if collapsed { "Expand" } else { "Collapse" }
+    let item_word = if count == 1u64 { "item" } else { "items" }
+    v.row(group, ui.Box { style, h: ui.Sizing.fixed(FOLDER_SECTION_H), align: .Center, gap: 5.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.on_click(.ToggleGroupCollapse { pane: idx, group: group.clone() })
+        icon_view(mut v, "disclosure", if collapsed { .ChevronRight } else { .ChevronDown }, 10.5, th.text_muted)
+        chrome_text(mut v, "group", group, ui.Sizing.hug(), th.text_secondary, 11.5, ui.FACE_SEMIBOLD)
+        chrome_text(mut v, "count", "${count}", ui.Sizing.hug(), th.text_muted, 11.0, ui.FACE_REGULAR)
+    }
+    v.describe(0u8, "${verb} ${group}, ${count} ${item_word}")
+}
+
+// ---------- Single Empty Workspace State ----------
+
+pub fn views_draw_empty_workspace(s: AppState, ws: cp.core.WorkspaceDef, mut v: ui.View<AppMsg>) {
+    let t = s.theme
+    let ws_tint = parse_hex_color(ws.color_hex, t.accent)
+    let card_bg = ui.Color.over_srgb(t.canvas_bg, ws_tint, if t.dark { 0.08 } else { 0.045 })
+    let card_border = ui.Color.over_srgb(t.canvas_bg, ws_tint, if t.dark { 0.24 } else { 0.16 })
+    let icon_bg = ui.Color.over_srgb(t.canvas_bg, ws_tint, if t.dark { 0.22 } else { 0.13 })
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(card_bg),
+        border: .Some(card_border),
+        border_w: 1.0,
+        corners: .Squircle,
+        radius: 14.0,
+    })
+    let icon_st = v.style(ui.Style {
+        bg: .Some(icon_bg),
+        corners: .Squircle,
+        radius: 12.0,
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(t.text),
+        text_align: .Some(.Center),
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(t.text_secondary),
+        text_align: .Some(.Center),
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(t.primary_fill),
+        color: .Some(t.on_accent),
+        hover_bg: .Some(t.accent_bright),
+        corners: .Squircle,
+        radius: 8.0,
+        pad: ui.Insets.xy(16.0, 7.0),
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM),
+    })
+
+    v.col("ws_empty_wrap", ui.Box { w: ui.Sizing.fill(), align: .Center, pad: ui.Insets { top: 28.0, bottom: 20.0, left: 12.0, right: 12.0, specified: true } }) { mut v =>
+        v.col("ws_empty_card", ui.Box { style: card_st, w: ui.Sizing.fixed(420.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(28.0, 28.0) }) { mut v =>
+            v.row("icon_wrap", ui.Box { style: icon_st, w: ui.Sizing.fixed(46.0), h: ui.Sizing.fixed(46.0), align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                icon_view(mut v, "empty_icon", .FolderPlus, 24.0, ws_tint)
+            }
+            v.text_box("empty_title", "No folders or files yet", ui.Sizing.fill(), ui.Sizing.hug(), title_st)
+            v.text_box("empty_desc", "Add folders to gather related projects, documents, and images in one place.", ui.Sizing.fill(), ui.Sizing.hug(), body_st)
+            v.col("cta_wrap", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 6.0, bottom: 0.0, left: 0.0, right: 0.0, specified: true } }) { mut v =>
+                v.button_styled("add_folders", "Add Folders...", btn_st, .AddSelectedToWorkspace(ws.id))
+                v.describe(0u8, "Add folders to ${ws.name}")
+            }
+        }
+    }
+}

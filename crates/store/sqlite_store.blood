@@ -1,0 +1,310 @@
+namespace cp.store
+
+priv const SETTINGS_KEY: str = "settings"
+
+/// Persistent CrimsonPath store backed by pure-Blood `bsqlite`.
+/// Linear so callers always release the SQLite database handle via `CrimsonStore.close(move s)`.
+pub linear struct CrimsonStore {
+    priv db: bsqlite.Database
+}
+
+priv fn sql_err(ctx: str, e: bsqlite.Error) -> StoreError {
+    StoreError { message: "$ctx: ${std.text.show(e)}" }
+}
+
+priv fn json_err(ctx: str, e: std.json.Bad) -> StoreError {
+    StoreError { message: "$ctx: ${e.format()}" }
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64, fallback: i64 = 0) -> i64 {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_i64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64, fallback: str = "") -> str {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_str() ?? fallback.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn exec_sql(mut db: bsqlite.Database, ctx: str, sql: str) needs { std.sys.Fs } fails { StoreError } {
+    let _ = db.exec(sql) catch { e => fail sql_err(ctx, e) }
+}
+
+priv fn exec_sql_params(
+    mut db: bsqlite.Database,
+    ctx: str,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    db.exec_params(sql, params) catch { e => fail sql_err(ctx, e) }
+}
+
+priv fn query_sql(
+    mut db: bsqlite.Database,
+    ctx: str,
+    sql: str,
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { StoreError } {
+    db.query(sql) catch { e => fail sql_err(ctx, e) }
+}
+
+priv fn query_sql_params(
+    mut db: bsqlite.Database,
+    ctx: str,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { StoreError } {
+    db.query_params(sql, params) catch { e => fail sql_err(ctx, e) }
+}
+
+priv fn init_schema(mut db: bsqlite.Database, is_disk: bool) needs { std.sys.Fs } fails { StoreError } {
+    if is_disk {
+        exec_sql(mut db, "set busy_timeout", "PRAGMA busy_timeout = 5000")?
+        exec_sql(mut db, "set journal_mode", "PRAGMA journal_mode = WAL")?
+        exec_sql(mut db, "set synchronous", "PRAGMA synchronous = NORMAL")?
+    }
+    exec_sql(
+        mut db,
+        "create config table",
+        "CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, json TEXT NOT NULL)",
+    )?
+    exec_sql(
+        mut db,
+        "create workspaces table",
+        "CREATE TABLE IF NOT EXISTS workspaces(id INTEGER PRIMARY KEY, json TEXT NOT NULL)",
+    )?
+    exec_sql(
+        mut db,
+        "create bookmarks table",
+        "CREATE TABLE IF NOT EXISTS bookmarks(id INTEGER PRIMARY KEY, json TEXT NOT NULL)",
+    )?
+    exec_sql(
+        mut db,
+        "create layouts table",
+        "CREATE TABLE IF NOT EXISTS layouts(id INTEGER PRIMARY KEY, json TEXT NOT NULL)",
+    )?
+    exec_sql(
+        mut db,
+        "create file_tags table",
+        "CREATE TABLE IF NOT EXISTS file_tags(path TEXT PRIMARY KEY, json TEXT NOT NULL)",
+    )?
+}
+
+/// Opens (or creates) the persistent CrimsonPath database at `path`, creating its parent directory first.
+pub fn CrimsonStore.open(path: str) -> CrimsonStore needs { std.sys.Fs } fails { StoreError } {
+    let parent = cp.core.path_parent(path)
+    std.sys.Fs.make_dir_all(parent) catch {
+        e => fail StoreError { message: "make_dir_all store dir ($parent): ${std.text.show(e.kind)}" }
+    }
+    let db = bsqlite.Database.open_rw(path) catch {
+        e => fail sql_err("open $path failed", e)
+    }
+    let init_res = try { init_schema(mut db, true)? }
+    if init_res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail StoreError { message: e.message.clone() }
+    }
+    CrimsonStore { db }
+}
+
+/// Opens a pure in-memory CrimsonPath store.
+pub fn CrimsonStore.open_memory() -> CrimsonStore needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open_memory_rw() catch {
+        e => fail sql_err("open_memory_rw failed", e)
+    }
+    let init_res = try { init_schema(mut db, false)? }
+    if init_res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail StoreError { message: e.message.clone() }
+    }
+    CrimsonStore { db }
+}
+
+/// Closes the underlying SQLite database cleanly.
+pub fn CrimsonStore.close(move s: CrimsonStore) needs { std.sys.Fs } {
+    let CrimsonStore { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+priv fn load_config_json(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let rows = query_sql_params(mut db, "load config", "SELECT json FROM config WHERE key = ?", p.view_of())?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(cell_str(rows, 0, 0))
+}
+
+priv fn save_config_json(mut db: bsqlite.Database, key: str, json: str) needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(json)]
+    let _ = exec_sql_params(
+        mut db,
+        "save config",
+        "INSERT OR REPLACE INTO config(key, json) VALUES(?, ?)",
+        p.view_of(),
+    )?
+}
+
+/// Returns the persisted settings, or `AppSettings` defaults when none were saved yet.
+pub fn CrimsonStore.load_settings(mut s: CrimsonStore) -> cp.core.AppSettings needs { std.sys.Fs } fails { StoreError } {
+    match load_config_json(mut s.db, SETTINGS_KEY)? {
+        .Some(j) => std.json.decode<cp.core.AppSettings>(j) catch { e => fail json_err("decode settings", e) },
+        .None => cp.core.AppSettings {},
+    }
+}
+
+pub fn CrimsonStore.save_settings(
+    mut s: CrimsonStore,
+    cfg: cp.core.AppSettings,
+) needs { std.sys.Fs } fails { StoreError } {
+    save_config_json(mut s.db, SETTINGS_KEY, std.json.encode(cfg))?
+}
+
+priv fn list_json_rows(mut db: bsqlite.Database, table: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_sql(mut db, "list $table", "SELECT json FROM $table ORDER BY id ASC")?
+    let out: Vec<str> = []
+    for i in 0u64..rows.len() {
+        out.push(cell_str(rows, i, 0))
+    }
+    out
+}
+
+priv fn count_rows(mut db: bsqlite.Database, table: str) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_sql(mut db, "count $table", "SELECT COUNT(*) FROM $table")?
+    cell_i64(rows, 0, 0, 0).to_u64()
+}
+
+priv fn next_row_id(mut db: bsqlite.Database, table: str) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_sql(mut db, "next id $table", "SELECT COALESCE(MAX(id), 0) + 1 FROM $table")?
+    cell_i64(rows, 0, 0, 1).to_u64()
+}
+
+priv fn put_json_row(mut db: bsqlite.Database, table: str, id: u64, json: str) needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(id.to_i64()), bsqlite.OwnedVal.text(json)]
+    let _ = exec_sql_params(
+        mut db,
+        "upsert $table",
+        "INSERT OR REPLACE INTO $table(id, json) VALUES(?, ?)",
+        p.view_of(),
+    )?
+}
+
+priv fn delete_row(mut db: bsqlite.Database, table: str, id: u64) needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(id.to_i64())]
+    let _ = exec_sql_params(mut db, "delete $table", "DELETE FROM $table WHERE id = ?", p.view_of())?
+}
+
+pub fn CrimsonStore.list_workspaces(mut s: CrimsonStore) -> Vec<cp.core.WorkspaceDef> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<cp.core.WorkspaceDef> = []
+    for j in list_json_rows(mut s.db, "workspaces")? {
+        out.push(std.json.decode<cp.core.WorkspaceDef>(j) catch { e => fail json_err("decode workspace", e) })
+    }
+    out
+}
+
+/// Inserts or replaces a workspace; assigns a fresh id (> 0) when `w.id == 0`. Returns the stored value.
+pub fn CrimsonStore.upsert_workspace(
+    mut s: CrimsonStore,
+    move w: cp.core.WorkspaceDef,
+) -> cp.core.WorkspaceDef needs { std.sys.Fs } fails { StoreError } {
+    if w.id == 0u64 {
+        w.id = next_row_id(mut s.db, "workspaces")?
+    }
+    put_json_row(mut s.db, "workspaces", w.id, std.json.encode(w))?
+    w
+}
+
+pub fn CrimsonStore.delete_workspace(mut s: CrimsonStore, id: u64) needs { std.sys.Fs } fails { StoreError } {
+    delete_row(mut s.db, "workspaces", id)?
+}
+
+pub fn CrimsonStore.list_bookmarks(mut s: CrimsonStore) -> Vec<cp.core.BookmarkEntry> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<cp.core.BookmarkEntry> = []
+    for j in list_json_rows(mut s.db, "bookmarks")? {
+        out.push(std.json.decode<cp.core.BookmarkEntry>(j) catch { e => fail json_err("decode bookmark", e) })
+    }
+    out
+}
+
+/// Inserts or replaces a bookmark; assigns a fresh id (> 0) when `b.id == 0`. Returns the stored value.
+pub fn CrimsonStore.upsert_bookmark(
+    mut s: CrimsonStore,
+    move b: cp.core.BookmarkEntry,
+) -> cp.core.BookmarkEntry needs { std.sys.Fs } fails { StoreError } {
+    if b.id == 0u64 {
+        b.id = next_row_id(mut s.db, "bookmarks")?
+    }
+    put_json_row(mut s.db, "bookmarks", b.id, std.json.encode(b))?
+    b
+}
+
+pub fn CrimsonStore.delete_bookmark(mut s: CrimsonStore, id: u64) needs { std.sys.Fs } fails { StoreError } {
+    delete_row(mut s.db, "bookmarks", id)?
+}
+
+pub fn CrimsonStore.list_layouts(mut s: CrimsonStore) -> Vec<cp.core.SavedLayout> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<cp.core.SavedLayout> = []
+    for j in list_json_rows(mut s.db, "layouts")? {
+        out.push(std.json.decode<cp.core.SavedLayout>(j) catch { e => fail json_err("decode layout", e) })
+    }
+    out
+}
+
+/// Inserts or replaces a saved layout; assigns a fresh id (> 0) when `l.id == 0`. Returns the stored value.
+pub fn CrimsonStore.upsert_layout(
+    mut s: CrimsonStore,
+    move l: cp.core.SavedLayout,
+) -> cp.core.SavedLayout needs { std.sys.Fs } fails { StoreError } {
+    if l.id == 0u64 {
+        l.id = next_row_id(mut s.db, "layouts")?
+    }
+    put_json_row(mut s.db, "layouts", l.id, std.json.encode(l))?
+    l
+}
+
+pub fn CrimsonStore.delete_layout(mut s: CrimsonStore, id: u64) needs { std.sys.Fs } fails { StoreError } {
+    delete_row(mut s.db, "layouts", id)?
+}
+
+pub fn CrimsonStore.get_tags(mut s: CrimsonStore, path: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(path)]
+    let rows = query_sql_params(mut s.db, "get tags", "SELECT json FROM file_tags WHERE path = ?", p.view_of())?
+    if rows.is_empty() {
+        return []
+    }
+    std.json.decode<Vec<str>>(cell_str(rows, 0, 0)) catch { e => fail json_err("decode tags", e) }
+}
+
+/// Every tagged path with its tags, so a directory listing reads the database once.
+pub fn CrimsonStore.all_tags(mut s: CrimsonStore) -> Map<str, Vec<str>> needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_sql(mut s.db, "all tags", "SELECT path, json FROM file_tags")?
+    let out: Map<str, Vec<str>> = Map.new()
+    for i in 0u64..rows.len() {
+        let tags: Vec<str> = std.json.decode<Vec<str>>(cell_str(rows, i, 1)) catch { e => fail json_err("decode tags", e) }
+        out.insert(cell_str(rows, i, 0), tags)
+    }
+    out
+}
+
+/// Replaces the tags of `path`; an empty tag list removes the row.
+pub fn CrimsonStore.set_tags(
+    mut s: CrimsonStore,
+    path: str,
+    tags: Vec<str>,
+) needs { std.sys.Fs } fails { StoreError } {
+    if tags.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(path)]
+        let _ = exec_sql_params(mut s.db, "clear tags", "DELETE FROM file_tags WHERE path = ?", p.view_of())?
+        return
+    }
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(path), bsqlite.OwnedVal.text(std.json.encode(tags))]
+    let _ = exec_sql_params(
+        mut s.db,
+        "set tags",
+        "INSERT OR REPLACE INTO file_tags(path, json) VALUES(?, ?)",
+        p.view_of(),
+    )?
+}

@@ -1,0 +1,534 @@
+namespace cp.fs
+
+// Developer features in cp.fs:
+// 1. Read-only Git status counting matching `git status --porcelain` (changed / new / deleted,
+//    staged and unstaged, each file once, respecting .gitignore). Never fetches, pulls, or writes.
+// 2. Strict-list developer cache candidates (Xcode DeviceSupport, Simulator Caches, Yarn, CocoaPods).
+// 3. Bounded, symlink-safe stale `node_modules` scanner (projects untouched >= 6 months).
+
+pub const SIX_MONTHS_NS: i64 = 180i64 * 86_400i64 * 1_000_000_000i64
+priv const DEV_CACHE_STAT_LIMIT: u64 = 5_000u64
+priv const NM_SCAN_MAX_DIRS: u64 = 4_000u64
+priv const NM_SCAN_MAX_DEPTH: u64 = 6u64
+priv const NM_PROJ_FILE_LIMIT: u64 = 1_500u64
+priv const NM_PROJ_MAX_DEPTH: u64 = 6u64
+priv const NM_MAX_RESULTS: u64 = 32u64
+
+@derive(Copy, Eq, Show)
+pub struct GitStatusCounts {
+    pub total: u64 = 0u64
+    pub changed: u64 = 0u64
+    pub new_files: u64 = 0u64
+    pub deleted: u64 = 0u64
+}
+
+priv fn git_branch_label(repo: git.Repo) -> str needs { std.sys.Fs } {
+    let branch_res: Option<Option<str>> = try git.refs.head_branch(repo)
+    if branch_res is .Some(opt_b) {
+        if opt_b is .Some(b) {
+            return b
+        }
+    }
+    let head_res: Option<Option<git.Oid>> = try git.refs.resolve_head(repo)
+    if head_res is .Some(opt_oid) {
+        if opt_oid is .Some(oid) {
+            return oid.short_hex(7u64)
+        }
+    }
+    "HEAD"
+}
+
+priv fn git_root_path(repo: git.Repo) -> str {
+    if repo.bare || repo.root.is_empty() {
+        repo.git_dir.clone()
+    } else {
+        repo.root.clone()
+    }
+}
+
+/// Counts changed, new (untracked / staged added), and deleted files across staged and unstaged
+/// status entries, counting each path at most once.
+pub fn count_git_status_entries(entries: Vec<git.status.Entry>) -> GitStatusCounts {
+    // 1 = changed, 2 = new, 3 = deleted
+    let seen: Map<str, u8> = Map.new()
+    for e in entries {
+        if e.conflict == .None && e.index == .Unchanged && e.worktree == .Ignored {
+            continue
+        }
+        let prev = seen.lookup(e.path) ?? 0u8
+        let kind: u8 = if e.conflict != .None {
+            match e.conflict {
+                .BothDeleted => 3u8
+                .BothAdded | .AddedByUs | .AddedByThem => 2u8
+                _ => 1u8
+            }
+        } else if e.worktree == .Untracked {
+            // Staged deletion whose file was recreated on disk (`D  p` + `?? p`) -> changed, once.
+            if prev == 3u8 { 1u8 } else { 2u8 }
+        } else if e.index == .Deleted {
+            if prev == 2u8 { 1u8 } else { 3u8 }
+        } else if e.worktree == .Deleted {
+            3u8
+        } else if e.index == .Added || e.worktree == .Added {
+            2u8
+        } else {
+            1u8
+        }
+        seen.insert(e.path.clone(), kind)
+    }
+
+    let changed = 0u64
+    let new_files = 0u64
+    let deleted = 0u64
+    for k in seen.keys_view() {
+        let v = seen.lookup(k) ?? 0u8
+        if v == 1u8 {
+            changed += 1u64
+        } else if v == 2u8 {
+            new_files += 1u64
+        } else if v == 3u8 {
+            deleted += 1u64
+        }
+    }
+    GitStatusCounts {
+        total: changed + new_files + deleted,
+        changed,
+        new_files,
+        deleted,
+    }
+}
+
+/// Fast read-only repo discovery (reads `.git/HEAD` only; never walks the worktree).
+pub fn detect_git_repo_fast(dir: str) -> Option<cp.core.GitRepoInfo> needs { std.sys.Fs } {
+    let repo_opt: Option<git.Repo> = try git.discover(dir)
+    let .Some(repo) = repo_opt else { return .None }
+    let branch = git_branch_label(repo)
+    let root_path = git_root_path(repo)
+    .Some(cp.core.GitRepoInfo {
+        root: root_path,
+        branch,
+        dirty_count: 0u64,
+        changed_count: 0u64,
+        new_count: 0u64,
+        deleted_count: 0u64,
+        status_pending: !repo.bare,
+        ahead: 0u64,
+        behind: 0u64,
+    })
+}
+
+/// Lightweight mtime stamp of `.git/HEAD` and `.git/index` for bounded status cache validation.
+pub fn git_repo_stamp(dir: str) -> str needs { std.sys.Fs } {
+    let repo_opt: Option<git.Repo> = try git.discover(dir)
+    let .Some(repo) = repo_opt else { return "" }
+    let head_ns = try {
+        std.sys.Fs.lstat(cp.core.join_path(repo.git_dir, "HEAD"))?.modified.ns
+    } catch {
+        std.sys.IoError { .. } => 0i64
+    }
+    let idx_ns = try {
+        std.sys.Fs.lstat(repo.index_path())?.modified.ns
+    } catch {
+        std.sys.IoError { .. } => 0i64
+    }
+    "${head_ns}:${idx_ns}"
+}
+
+/// Full read-only Git repo status matching `git status --porcelain`.
+/// Never fetches, pulls, locks, or writes anything in the repository.
+pub fn compute_git_repo_status(dir: str) -> Option<cp.core.GitRepoInfo> needs { std.sys.Fs } {
+    let repo_opt: Option<git.Repo> = try git.discover(dir)
+    let .Some(repo) = repo_opt else { return .None }
+    let branch = git_branch_label(repo)
+    let counts = GitStatusCounts {}
+    if !repo.bare {
+        let opts = git.status.Options {
+            include_untracked: true,
+            include_ignored: false,
+            respect_ignore: true,
+            recurse_untracked_dirs: false,
+        }
+        let entries_opt: Option<Vec<git.status.Entry>> = try git.status.status(repo, opts)
+        let entries = entries_opt ?? []
+        counts = count_git_status_entries(entries)
+    }
+    let root_path = git_root_path(repo)
+    .Some(cp.core.GitRepoInfo {
+        root: root_path,
+        branch,
+        dirty_count: counts.total,
+        changed_count: counts.changed,
+        new_count: counts.new_files,
+        deleted_count: counts.deleted,
+        status_pending: false,
+        ahead: 0u64,
+        behind: 0u64,
+    })
+}
+
+// ---------- Symlink-safe bounded directory stats ----------
+
+priv fn is_real_dir_nofollow(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind == .Dir
+}
+
+/// Counts files and bytes under `dir` up to `max_entries`, never following symlinks.
+pub fn dir_stats_bounded_nofollow(dir: str, max_entries: u64) -> (u64, u64) needs { std.sys.Fs } {
+    if max_entries == 0u64 {
+        return (0u64, 0u64)
+    }
+    let root_st = try {
+        std.sys.Fs.lstat(dir)?
+    } catch {
+        std.sys.IoError { .. } => return (0u64, 0u64)
+    }
+    if root_st.kind == .File {
+        return (1u64, root_st.len)
+    }
+    if root_st.kind != .Dir {
+        return (0u64, 0u64)
+    }
+
+    let stack: Vec<str> = [dir.clone()]
+    let visited = 0u64
+    let file_count = 0u64
+    let total_bytes = 0u64
+
+    while !stack.is_empty() && visited < max_entries {
+        let cur = stack.pop() catch { NotFound => break }
+        let items = try {
+            std.sys.Fs.list(cur)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for i in 0u64..items.len() {
+            if visited >= max_entries {
+                break
+            }
+            let de = items[i]
+            visited += 1u64
+            if de.kind == .Symlink {
+                continue
+            }
+            let full = cp.core.join_path(cur, de.name)
+            let st_opt: Option<std.sys.Stat> = try {
+                Option.Some(std.sys.Fs.lstat(full)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if st_opt is .Some(st) {
+                if st.kind == .Dir {
+                    stack.push(move full)
+                } else if st.kind == .File {
+                    file_count += 1u64
+                    total_bytes += st.len
+                }
+            }
+        }
+    }
+
+    (file_count, total_bytes)
+}
+
+// ---------- Strict-list extra developer caches ----------
+
+priv fn push_dev_cache_candidate_nofollow(
+    mut candidates: Vec<cp.core.CleanCandidate>,
+    mut next_id: u64,
+    title: str,
+    reason: str,
+    paths_to_check: Vec<str>,
+) needs { std.sys.Fs } {
+    let found_paths: Vec<str> = []
+    let total_bytes = 0u64
+    for i in 0u64..paths_to_check.len() {
+        let p = paths_to_check[i]
+        if is_real_dir_nofollow(p) {
+            let (_, bytes) = dir_stats_bounded_nofollow(p, DEV_CACHE_STAT_LIMIT)
+            if bytes > 0u64 {
+                found_paths.push(p.clone())
+                total_bytes += bytes
+            }
+        }
+    }
+    if !found_paths.is_empty() {
+        candidates.push(cp.core.CleanCandidate {
+            id: next_id,
+            title: title.clone(),
+            reason: reason.clone(),
+            category: .DeveloperCaches,
+            safety: .SafeToClear,
+            total_bytes,
+            paths: found_paths,
+            selected: true,
+            expanded: false,
+        })
+        next_id += 1u64
+    }
+}
+
+/// Appends the additional strict-list developer caches:
+/// - Xcode Device Support (`~/Library/Developer/Xcode/*DeviceSupport`)
+/// - Simulator Caches (`~/Library/Developer/CoreSimulator/Caches`, never Devices or their data)
+/// - Yarn cache
+/// - CocoaPods cache
+pub fn append_extra_dev_cache_candidates(
+    home: str,
+    mut candidates: Vec<cp.core.CleanCandidate>,
+    mut next_id: u64,
+) needs { std.sys.Fs } {
+    // Xcode Device Support: ~/Library/Developer/Xcode/*DeviceSupport
+    let xcode_dir = cp.core.join_path(home, "Library/Developer/Xcode")
+    let device_support_paths: Vec<str> = []
+    if is_real_dir_nofollow(xcode_dir) {
+        let items = try {
+            std.sys.Fs.list(xcode_dir)?
+        } catch {
+            std.sys.IoError { .. } => []
+        }
+        for i in 0u64..items.len() {
+            let de = items[i]
+            if de.kind != .Symlink && de.name.ends_with("DeviceSupport") {
+                let full = cp.core.join_path(xcode_dir, de.name)
+                if is_real_dir_nofollow(full) {
+                    device_support_paths.push(move full)
+                }
+            }
+        }
+    }
+    push_dev_cache_candidate_nofollow(
+        mut candidates,
+        mut next_id,
+        "Xcode Device Support",
+        "Cached device symbol files in ~/Library/Developer/Xcode/*DeviceSupport; recreated when a device connects",
+        device_support_paths,
+    )
+
+    // Simulator Caches ONLY (never CoreSimulator/Devices or simulator user data)
+    push_dev_cache_candidate_nofollow(
+        mut candidates,
+        mut next_id,
+        "Simulator caches",
+        "CoreSimulator runtime and dyld caches; simulator devices and data are untouched",
+        [cp.core.join_path(home, "Library/Developer/CoreSimulator/Caches")],
+    )
+
+    // Yarn cache
+    push_dev_cache_candidate_nofollow(
+        mut candidates,
+        mut next_id,
+        "Yarn cache",
+        "Cached Yarn package archives; re-downloaded on demand",
+        [
+            cp.core.join_path(home, "Library/Caches/Yarn"),
+            cp.core.join_path(home, ".cache/yarn"),
+            cp.core.join_path(home, ".yarn/cache"),
+        ],
+    )
+
+    // CocoaPods cache
+    push_dev_cache_candidate_nofollow(
+        mut candidates,
+        mut next_id,
+        "CocoaPods cache",
+        "Cached CocoaPods specs and pod archives; rebuilt on pod install",
+        [cp.core.join_path(home, "Library/Caches/CocoaPods")],
+    )
+}
+
+// ---------- Stale node_modules (>6 months untouched) ----------
+
+priv fn skip_home_top_dir(name: str) -> bool {
+    name.starts_with(".")
+        || name == "Library"
+        || name == "Applications"
+        || name == "Pictures"
+        || name == "Movies"
+        || name == "Music"
+        || name == "Public"
+        || name == "System"
+}
+
+priv fn skip_nested_walk_dir(name: str) -> bool {
+    name == "node_modules"
+        || name == ".git"
+        || name == ".hg"
+        || name == ".svn"
+        || name == ".Trash"
+        || name == "target"
+        || name == ".venv"
+        || name == "venv"
+        || name == "__pycache__"
+        || name == "Pods"
+        || name == "DerivedData"
+        || name == ".build"
+        || name == ".gradle"
+        || name == ".idea"
+}
+
+/// Computes the newest modification time (ns) among the project's own regular files,
+/// excluding `node_modules` and never following symlinks.
+pub fn project_last_touched_ns(project_dir: str) -> i64 needs { std.sys.Fs } {
+    if !is_real_dir_nofollow(project_dir) {
+        return 0i64
+    }
+    let stack_dirs: Vec<str> = [project_dir.clone()]
+    let stack_depths: Vec<u64> = [0u64]
+    let visited = 0u64
+    let newest_file_ns: i64 = 0i64
+
+    while !stack_dirs.is_empty() && visited < NM_PROJ_FILE_LIMIT {
+        let cur = stack_dirs.pop() catch { NotFound => break }
+        let depth = stack_depths.pop() catch { NotFound => break }
+        let items = try {
+            std.sys.Fs.list(cur)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for i in 0u64..items.len() {
+            if visited >= NM_PROJ_FILE_LIMIT {
+                break
+            }
+            let de = items[i]
+            if de.name == "node_modules" || de.kind == .Symlink {
+                continue
+            }
+            visited += 1u64
+            let full = cp.core.join_path(cur, de.name)
+            let st_opt: Option<std.sys.Stat> = try {
+                Option.Some(std.sys.Fs.lstat(full)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if st_opt is .Some(st) {
+                if st.kind == .File {
+                    if st.modified.ns > newest_file_ns {
+                        newest_file_ns = st.modified.ns
+                    }
+                } else if st.kind == .Dir && depth < NM_PROJ_MAX_DEPTH && de.name != ".git" {
+                    stack_dirs.push(move full)
+                    stack_depths.push(depth + 1u64)
+                }
+            }
+        }
+    }
+
+    if newest_file_ns > 0i64 {
+        return newest_file_ns
+    }
+    try {
+        std.sys.Fs.lstat(project_dir)?.modified.ns
+    } catch {
+        std.sys.IoError { .. } => 0i64
+    }
+}
+
+/// Scans under `home` for `node_modules` directories inside projects not touched for at least
+/// 6 months (180 days). Bounded, never follows symlinks, returns candidates with `selected: false`
+/// and `safety: .YourCall` (never ticked by default).
+pub fn scan_stale_node_modules(
+    home: str,
+    now_ns: i64,
+    start_id: u64,
+) -> Vec<cp.core.CleanCandidate> needs { std.sys.Fs } {
+    if home.is_empty() || now_ns <= 0i64 || !is_real_dir_nofollow(home) {
+        return []
+    }
+    let out: Vec<cp.core.CleanCandidate> = []
+    let stack_dirs: Vec<str> = [home.clone()]
+    let stack_depths: Vec<u64> = [0u64]
+    let dirs_visited = 0u64
+
+    while !stack_dirs.is_empty() && dirs_visited < NM_SCAN_MAX_DIRS && out.len() < NM_MAX_RESULTS {
+        let cur = stack_dirs.pop() catch { NotFound => break }
+        let depth = stack_depths.pop() catch { NotFound => break }
+        dirs_visited += 1u64
+
+        let items = try {
+            std.sys.Fs.list(cur)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+
+        // Check if this directory directly contains a real `node_modules` directory.
+        let has_nm = false
+        let nm_path = ""
+        if depth > 0u64 {
+            for i in 0u64..items.len() {
+                let de = items[i]
+                if de.name == "node_modules" && de.kind != .Symlink {
+                    let candidate_nm = cp.core.join_path(cur, "node_modules")
+                    if is_real_dir_nofollow(candidate_nm) {
+                        has_nm = true
+                        nm_path = candidate_nm
+                        break
+                    }
+                }
+            }
+        }
+
+        if has_nm {
+            let last_touched = project_last_touched_ns(cur)
+            if last_touched > 0i64 && now_ns > last_touched && (now_ns - last_touched) >= SIX_MONTHS_NS {
+                let (_, nm_bytes) = dir_stats_bounded_nofollow(nm_path, DEV_CACHE_STAT_LIMIT)
+                if nm_bytes > 0u64 {
+                    let proj_name = cp.core.path_basename(cur)
+                    let proj_label = if proj_name.is_empty() { cur.clone() } else { proj_name }
+                    let compact_proj = cp.core.compact_path(cur, home)
+                    let date_str = cp.core.format_date_ns_in_tz(last_touched, cp.core.LocalTimeZone.load_from_etc())
+                    out.push(cp.core.CleanCandidate {
+                        id: start_id + out.len(),
+                        title: "node_modules — ${proj_label}",
+                        reason: "Project ${compact_proj} · Last touched ${date_str}",
+                        category: .DeveloperCaches,
+                        safety: .YourCall,
+                        total_bytes: nm_bytes,
+                        paths: [nm_path],
+                        kept_paths: [],
+                        selected: false,
+                        expanded: false,
+                    })
+                }
+            }
+        }
+
+        if depth >= NM_SCAN_MAX_DEPTH {
+            continue
+        }
+
+        for i in 0u64..items.len() {
+            let de = items[i]
+            if de.kind == .Symlink {
+                continue
+            }
+            if depth == 0u64 && skip_home_top_dir(de.name) {
+                continue
+            }
+            if skip_nested_walk_dir(de.name) {
+                continue
+            }
+            let child = cp.core.join_path(cur, de.name)
+            if is_real_dir_nofollow(child) {
+                stack_dirs.push(move child)
+                stack_depths.push(depth + 1u64)
+            }
+        }
+    }
+
+    out.sort_by { a, b =>
+        let by_bytes = cmp_u64(b.total_bytes, a.total_bytes)
+        if by_bytes != .Equal {
+            return by_bytes
+        }
+        cmp_str(a.title, b.title)
+    }
+    for i in 0u64..out.len() {
+        out[i].id = start_id + i
+    }
+    out
+}

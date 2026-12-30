@@ -1,0 +1,1218 @@
+namespace crimsonpath
+
+pub const PLACES_EVT_NONE: i32 = 0
+pub const PLACES_EVT_VOLUMES_CHANGED: i32 = 1
+pub const PLACES_EVT_EJECT_DONE: i32 = 2
+pub const PLACES_EVT_EMPTY_TRASH: i32 = 3
+
+extern service CpPlaces {
+    fn init() -> i32 = "cp_places_init"
+    fn poll_event(mut out_kind: i32, mut out_cg_wid: i32) -> i32 = "cp_places_poll_event"
+    fn ensure_menus() -> i32 = "cp_places_ensure_menus"
+    fn list_volumes(mut out_buf: [u8]) -> i32 = "cp_places_list_volumes"
+    fn eject_volume_async(path: [u8]) -> i32 = "cp_places_eject_volume_async"
+    fn take_eject_result(mut out_ok: i32, mut out_buf: [u8]) -> i32 = "cp_places_take_eject_result"
+    fn discover_cloud_drives(home: [u8], mut out_buf: [u8]) -> i32 = "cp_places_discover_cloud_drives"
+    fn stat_trash_dir(dir: [u8], mut out_items: u64, mut out_bytes: u64) -> i32 = "cp_places_stat_trash_dir"
+    fn empty_trash_dir(dir: [u8], allow_real_trash: i32, mut out_buf: [u8]) -> i32 = "cp_places_empty_trash_dir"
+    fn read_where_froms(path: [u8], mut out_buf: [u8]) -> i32 = "cp_places_read_where_froms"
+}
+
+@derive(Eq, Show)
+pub struct MountedVolume {
+    pub name: str = ""
+    pub path: str = ""
+    pub is_network: bool = false
+    pub ejectable: bool = true
+}
+
+@derive(Eq, Show)
+pub struct CloudDriveEntry {
+    pub provider: str = ""
+    pub label: str = ""
+    pub path: str = ""
+}
+
+@derive(Eq, Show)
+pub struct EmptyTrashFailure {
+    pub item: str = ""
+    pub reason: str = ""
+}
+
+pub struct PlacesState {
+    pub wake_fd: Option<i32> = .None
+    pub native_ready: bool = false
+    // Fail-closed: only normal desktop mode (no --qa-port, no unit tests) sets this to true.
+    pub allow_real_trash: bool = false
+
+    pub volumes: Vec<MountedVolume> = []
+    pub ejecting_paths: Vec<str> = []
+    pub cloud_drives: Vec<CloudDriveEntry> = []
+    pub volume_refresh_count: u64 = 0u64
+
+    pub empty_trash_confirm_open: bool = false
+    pub empty_trash_item_count: u64 = 0u64
+    pub empty_trash_total_bytes: u64 = 0u64
+    pub empty_trash_target_dirs: Vec<str> = []
+
+    pub last_empty_trash_deleted: u64 = 0u64
+    pub last_empty_trash_failures: Vec<EmptyTrashFailure> = []
+    pub last_empty_trash_purged_undo: u64 = 0u64
+    pub last_eject_error: str = ""
+    pub last_eject_ok_path: str = ""
+
+    pub error_modal_open: bool = false
+    pub error_modal_title: str = ""
+    pub error_modal_body: str = ""
+    pub error_modal_items: Vec<str> = []
+
+    pub where_from_path: str = ""
+    pub where_from_urls: Vec<str> = []
+    pub where_from_pending: bool = false
+    pub last_copied_where_from: str = ""
+
+    pub pending_eject_paths: Vec<str> = []
+    pub pending_empty_trash_confirm: bool = false
+    pub pending_empty_trash_exec: bool = false
+    pub pending_refresh_volumes: bool = false
+    pub pending_refresh_cloud: bool = false
+}
+
+pub enum PlacesMsg {
+    RefreshVolumes
+    RefreshCloudDrives
+    EjectVolume(str)
+    RequestEmptyTrash
+    CancelEmptyTrash
+    ConfirmEmptyTrash
+    DismissErrorModal
+    CopyWhereFrom(str)
+}
+
+// ---------- Path & Trash Enforcement Helpers ----------
+
+pub fn places_clean_path(raw: str) -> str {
+    let p = raw.trim()
+    while p.len() > 1u64 && p.ends_with("/") {
+        p = p[0u64..(p.len() - 1u64)].clone()
+    }
+    p
+}
+
+pub fn places_path_is_inside_dir(path: str, dir: str) -> bool {
+    let p = places_clean_path(path)
+    let d = places_clean_path(dir)
+    if p.is_empty() || d.is_empty() {
+        return false
+    }
+    if d == "/" {
+        return p.starts_with("/")
+    }
+    p == d || p.starts_with("${d}/")
+}
+
+/// True ONLY in normal interactive user mode (never in unit tests or --qa-port mode).
+pub fn places_can_use_real_trash(s: AppState) -> bool {
+    !s.qa_audit_mode && s.places.allow_real_trash
+}
+
+/// Always returns a throwaway Trash directory inside the profile directory (never ~/.Trash).
+pub fn places_profile_trash_dir(s: AppState) -> str {
+    let candidate = places_clean_path(local_trash_dir(s))
+    let real_trash = if !s.home_dir.trim().is_empty() {
+        places_clean_path(cp.core.join_path(s.home_dir, ".Trash"))
+    } else {
+        ""
+    }
+    if candidate.is_empty() || candidate == "/" || (!real_trash.is_empty() && candidate == real_trash) || candidate.ends_with("/.Trash") {
+        return "/tmp/crimsonpath-qa-trash/Trash"
+    }
+    candidate
+}
+
+/// Resolves the Trash directory(ies) that CrimsonPath is allowed to inspect or empty.
+/// In unit tests and `--qa-port` mode, this is strictly enforced to ONLY the profile throwaway folder;
+/// `~/.Trash` can NEVER be returned.
+pub fn places_effective_trash_dirs(s: AppState) -> Vec<str> {
+    let prof_trash = places_profile_trash_dir(s)
+    if !places_can_use_real_trash(s) {
+        return [prof_trash]
+    }
+    let out: Vec<str> = []
+    if !s.home_dir.trim().is_empty() {
+        let real_trash = places_clean_path(cp.core.join_path(s.home_dir, ".Trash"))
+        if !real_trash.is_empty() {
+            out.push(real_trash)
+        }
+    }
+    if !prof_trash.is_empty() && !out.contains(prof_trash) {
+        out.push(prof_trash)
+    }
+    out
+}
+
+pub fn places_primary_trash_path(s: AppState) -> str {
+    if !places_can_use_real_trash(s) {
+        return places_profile_trash_dir(s)
+    }
+    if !s.home_dir.trim().is_empty() {
+        return places_clean_path(cp.core.join_path(s.home_dir, ".Trash"))
+    }
+    places_profile_trash_dir(s)
+}
+
+pub fn places_is_trash_path(s: AppState, path: str) -> bool {
+    let p = places_clean_path(path)
+    if p == finder_trash_uri() {
+        return true
+    }
+    if p == places_profile_trash_dir(s) {
+        return true
+    }
+    if !s.home_dir.trim().is_empty() && p == places_clean_path(cp.core.join_path(s.home_dir, ".Trash")) {
+        return true
+    }
+    false
+}
+
+/// Lists Trash entries for `sync_pane`: in test/QA mode lists ONLY the profile throwaway folder.
+pub fn places_list_trash_entries(mut s: AppState, idx: u64) needs { std.sys.Fs } {
+    let entries: Vec<cp.core.FsEntry> = []
+    s.panes[idx].trash_tcc_blocked = false
+    let dirs = places_effective_trash_dirs(s)
+    let seen: Map<str, bool> = Map.new()
+    let real_trash = if !s.home_dir.trim().is_empty() {
+        places_clean_path(cp.core.join_path(s.home_dir, ".Trash"))
+    } else {
+        ""
+    }
+    for d in dirs {
+        if dir_exists(d) {
+            if cp.fs.can_list_directory(d) {
+                for ent in cp.fs.list_directory(d, s.settings.show_hidden, s.panes[idx].sort_key, s.panes[idx].sort_asc, "") {
+                    if !seen.contains_str(ent.path) {
+                        seen.insert(ent.path.clone(), true)
+                        entries.push(ent.clone())
+                    }
+                }
+            } else if !real_trash.is_empty() && places_clean_path(d) == real_trash {
+                s.panes[idx].trash_tcc_blocked = true
+            }
+        }
+    }
+    entries = cp.fs.sort_entries_by(move entries, s.panes[idx].sort_key, s.panes[idx].sort_asc)
+    if entries.is_empty() && s.panes[idx].trash_tcc_blocked {
+        s.panes[idx].empty_notice = "macOS Trash is protected by privacy permissions. Grant Full Disk Access or open Trash in Finder."
+    } else if entries.is_empty() {
+        s.panes[idx].empty_notice = "Trash is empty."
+    } else {
+        s.panes[idx].empty_notice = ""
+    }
+    fill_entry_local_dates(mut entries, s.now_ns, s.local_tz)
+    s.panes[idx].entries = entries
+    s.panes[idx].macos_meta_done = true
+}
+
+pub fn places_location_title(s: AppState, path: str) -> Option<str> {
+    let p = places_clean_path(path)
+    if places_is_trash_path(s, p) {
+        return .Some("Trash")
+    }
+    for vol in s.places.volumes {
+        if places_clean_path(vol.path) == p {
+            return .Some(vol.name.clone())
+        }
+    }
+    for cd in s.places.cloud_drives {
+        if places_clean_path(cd.path) == p {
+            return .Some(cd.label.clone())
+        }
+    }
+    .None
+}
+
+// ---------- Parsing Native TSV Results ----------
+
+pub fn parse_mounted_volumes_tsv(raw: str) -> Vec<MountedVolume> {
+    let out: Vec<MountedVolume> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let cols = trimmed.split("\t")
+        if cols.len() < 4u64 { continue }
+        let name = cols[0u64].trim()
+        let path = places_clean_path(cols[1u64])
+        if name.is_empty() || path.is_empty() { continue }
+        out.push(MountedVolume {
+            name,
+            path,
+            is_network: cols[2u64].trim() == "1",
+            ejectable: cols[3u64].trim() != "0",
+        })
+    }
+    out
+}
+
+pub fn parse_cloud_drives_tsv(raw: str) -> Vec<CloudDriveEntry> {
+    let out: Vec<CloudDriveEntry> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let cols = trimmed.split("\t")
+        if cols.len() < 3u64 { continue }
+        let provider = cols[0u64].trim()
+        let label = cols[1u64].trim()
+        let path = places_clean_path(cols[2u64])
+        if provider.is_empty() || label.is_empty() || path.is_empty() { continue }
+        out.push(CloudDriveEntry { provider, label, path })
+    }
+    out
+}
+
+pub fn parse_where_froms_lines(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() && !out.contains(trimmed) {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+// ---------- Undo Purge on Empty Trash ----------
+
+pub fn places_op_touches_any_dir(op: cp.core.UndoFileOp, dirs: Vec<str>) -> bool {
+    for d in dirs {
+        let hit = match op {
+            .Trash { original, trashed } => places_path_is_inside_dir(trashed, d) || places_path_is_inside_dir(original, d)
+            .Move { from, to } => places_path_is_inside_dir(from, d) || places_path_is_inside_dir(to, d)
+            .CopyCreated { created } => places_path_is_inside_dir(created, d)
+            .CopyItem { src, created } => places_path_is_inside_dir(src, d) || places_path_is_inside_dir(created, d)
+            .CreateDir { dir } => places_path_is_inside_dir(dir, d)
+            .Rename { from, to } => places_path_is_inside_dir(from, d) || places_path_is_inside_dir(to, d)
+            .WriteText { path, .. } => places_path_is_inside_dir(path, d)
+            .CreateAlias { target, alias_path } => places_path_is_inside_dir(target, d) || places_path_is_inside_dir(alias_path, d)
+            .SetTags { path, .. } => places_path_is_inside_dir(path, d)
+        }
+        if hit {
+            return true
+        }
+    }
+    false
+}
+
+pub fn places_record_touches_any_dir(rec: cp.core.UndoRecord, dirs: Vec<str>) -> bool {
+    for op in rec.ops {
+        if places_op_touches_any_dir(op, dirs) {
+            return true
+        }
+    }
+    false
+}
+
+/// Removes every Undo and Redo entry that points into any emptied Trash folder,
+/// preserving unrelated Undo/Redo history intact.
+pub fn places_purge_trash_undo_entries(mut s: AppState, trash_dirs: Vec<str>) -> u64 {
+    if trash_dirs.is_empty() {
+        return 0u64
+    }
+    let purged: u64 = 0u64
+
+    let kept_undo: Vec<cp.core.UndoRecord> = []
+    let old_undo = std.mem.take(mut s.undo_stack)
+    for rec in old_undo {
+        if places_record_touches_any_dir(rec, trash_dirs) {
+            let _ = s.undo.meta.remove(rec.id)
+            purged += 1u64
+        } else {
+            kept_undo.push(rec.clone())
+        }
+    }
+    s.undo_stack = move kept_undo
+
+    let kept_redo: Vec<cp.core.UndoRecord> = []
+    let old_redo = std.mem.take(mut s.redo_stack)
+    for rec in old_redo {
+        if places_record_touches_any_dir(rec, trash_dirs) {
+            let _ = s.undo.meta.remove(rec.id)
+            purged += 1u64
+        } else {
+            kept_redo.push(rec.clone())
+        }
+    }
+    s.redo_stack = move kept_redo
+
+    if purged > 0u64 {
+        s.toast_can_undo = false
+    }
+    purged
+}
+
+// ---------- State Lifecycle & Messages ----------
+
+pub fn places_init_state(mut s: AppState) {
+    // Always default fail-closed: only normal desktop runner (no --qa-port) enables real ~/.Trash.
+    s.places.allow_real_trash = false
+    s.places.pending_refresh_volumes = true
+    s.places.pending_refresh_cloud = true
+}
+
+pub fn places_sync_inspector_where_from(mut s: AppState, path: str) {
+    let p = places_clean_path(path)
+    if p.is_empty() {
+        s.places.where_from_path = ""
+        s.places.where_from_urls = []
+        s.places.where_from_pending = false
+        return
+    }
+    if p != s.places.where_from_path {
+        s.places.where_from_path = p
+        s.places.where_from_urls = []
+        s.places.where_from_pending = true
+    }
+}
+
+pub fn places_close_overlays(mut s: AppState) {
+    s.places.empty_trash_confirm_open = false
+    s.places.error_modal_open = false
+}
+
+pub fn update_places_msg(
+    mut s: AppState,
+    move msg: PlacesMsg,
+) {
+    match msg {
+        .RefreshVolumes => {
+            s.places.pending_refresh_volumes = true
+        }
+        .RefreshCloudDrives => {
+            s.places.pending_refresh_cloud = true
+        }
+        .EjectVolume(path) => {
+            let clean = places_clean_path(path)
+            if !clean.is_empty() && !s.places.ejecting_paths.contains(clean) && !s.places.pending_eject_paths.contains(clean) {
+                s.places.pending_eject_paths.push(clean)
+            }
+        }
+        .RequestEmptyTrash => {
+            close_transient_menus(mut s)
+            if s.settings.confirm_empty_trash {
+                s.places.pending_empty_trash_confirm = true
+            } else {
+                s.places.empty_trash_confirm_open = false
+                s.places.pending_empty_trash_confirm = false
+                s.places.pending_empty_trash_exec = true
+            }
+        }
+        .CancelEmptyTrash => {
+            s.places.empty_trash_confirm_open = false
+            s.places.pending_empty_trash_confirm = false
+            s.places.pending_empty_trash_exec = false
+        }
+        .ConfirmEmptyTrash => {
+            if !s.places.empty_trash_confirm_open {
+                // Safety invariant: Empty Trash can NEVER execute unless the confirmation dialog is open!
+                s.places.pending_empty_trash_confirm = true
+                return
+            }
+            s.places.empty_trash_confirm_open = false
+            s.places.pending_empty_trash_exec = true
+        }
+        .DismissErrorModal => {
+            s.places.error_modal_open = false
+            s.places.error_modal_title = ""
+            s.places.error_modal_body = ""
+            s.places.error_modal_items = []
+        }
+        .CopyWhereFrom(url) => {
+            let u = url.trim()
+            if !u.is_empty() {
+                s.places.last_copied_where_from = u.clone()
+                s.pending_clipboard_write = .Some(u)
+                push_toast(mut s, "Copied Where from URL", false)
+            }
+        }
+    }
+}
+
+// ---------- Native Runtime Execution (CpPlaces) ----------
+
+pub fn places_refresh_volumes_now(mut s: AppState) needs { CpPlaces } {
+    let buf = std.Vec.zeroed_u8(16384u64)
+    let n = CpPlaces.list_volumes(mut buf.view_of_mut())
+    if n > 0 {
+        let raw = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        s.places.volumes = parse_mounted_volumes_tsv(raw)
+    } else {
+        s.places.volumes = []
+    }
+    s.places.volume_refresh_count += 1u64
+}
+
+pub fn places_refresh_cloud_drives_now(mut s: AppState) needs { CpPlaces } {
+    let hb = std.bytes.of_str(s.home_dir)
+    let buf = std.Vec.zeroed_u8(8192u64)
+    let n = CpPlaces.discover_cloud_drives(hb.view_of(), mut buf.view_of_mut())
+    if n > 0 {
+        let raw = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        s.places.cloud_drives = parse_cloud_drives_tsv(raw)
+    } else {
+        s.places.cloud_drives = []
+    }
+}
+
+pub fn places_read_where_from_now(mut s: AppState, path: str) needs { CpPlaces } {
+    let p = places_clean_path(path)
+    s.places.where_from_path = p.clone()
+    s.places.where_from_pending = false
+    if p.is_empty() {
+        s.places.where_from_urls = []
+        return
+    }
+    let pb = std.bytes.of_str(p)
+    let buf = std.Vec.zeroed_u8(16384u64)
+    let n = CpPlaces.read_where_froms(pb.view_of(), mut buf.view_of_mut())
+    if n > 0 {
+        let raw = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        s.places.where_from_urls = parse_where_froms_lines(raw)
+    } else {
+        s.places.where_from_urls = []
+    }
+}
+
+pub fn places_prepare_empty_trash_confirm_now(mut s: AppState) needs { CpPlaces } {
+    let dirs = places_effective_trash_dirs(s)
+    let total_items: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let blocked = false
+    for d in dirs {
+        let db = std.bytes.of_str(d)
+        let items: u64 = 0u64
+        let bytes: u64 = 0u64
+        let rc = CpPlaces.stat_trash_dir(db.view_of(), mut items, mut bytes)
+        if rc > 0 {
+            total_items += items
+            total_bytes += bytes
+        } else if rc < 0 {
+            blocked = true
+        }
+    }
+    s.places.empty_trash_item_count = total_items
+    s.places.empty_trash_total_bytes = total_bytes
+    s.places.empty_trash_target_dirs = dirs
+    if total_items == 0u64 {
+        s.places.empty_trash_confirm_open = false
+        // macOS hides ~/.Trash without Full Disk Access; that is not the same as empty.
+        let msg = if blocked { "Can't read the Trash. Grant Full Disk Access, or empty it in Finder." } else { "Trash is already empty" }
+        push_toast(mut s, msg, blocked)
+    } else {
+        s.places.empty_trash_confirm_open = true
+    }
+}
+
+pub fn places_execute_empty_trash_now(mut s: AppState) needs { std.sys.Fs, CpPlaces } {
+    let dirs = places_effective_trash_dirs(s)
+    let allow_real: i32 = if places_can_use_real_trash(s) { 1 } else { 0 }
+    let deleted_total: u64 = 0u64
+    let failures: Vec<EmptyTrashFailure> = []
+    let emptied: Vec<str> = []
+    let out_buf = std.Vec.zeroed_u8(32768u64)
+
+    for d in dirs {
+        let db = std.bytes.of_str(d)
+        let rc = CpPlaces.empty_trash_dir(db.view_of(), allow_real, mut out_buf.view_of_mut())
+        if rc >= 0 { emptied.push(d.clone()) }
+        if rc < 0 {
+            let reason = if rc == -2 {
+                "Refused: real ~/.Trash cannot be emptied in test/QA mode"
+            } else if rc == -3 {
+                "Refused: Trash path is a symlink or not a directory"
+            } else if rc == -4 {
+                "Refused: path is outside Trash"
+            } else {
+                "Could not open Trash folder"
+            }
+            failures.push(EmptyTrashFailure { item: d.clone(), reason })
+        } else if rc > 0 {
+            let raw = std.text.from_utf8_lossy(out_buf.view_of()[..rc.to_u64()])
+            let lines = raw.lines()
+            if !lines.is_empty() {
+                let hdr = lines[0u64].split("\t")
+                if !hdr.is_empty() {
+                    let parsed: Option<u64> = try std.num.parse_u64(hdr[0u64].trim())
+                    deleted_total += parsed ?? 0u64
+                }
+            }
+            for li in 1u64..lines.len() {
+                let l = lines[li].trim()
+                if l.is_empty() { continue }
+                let cols = l.split("\t")
+                if cols.len() >= 2u64 {
+                    failures.push(EmptyTrashFailure { item: cols[0u64].clone(), reason: cols[1u64].clone() })
+                } else {
+                    failures.push(EmptyTrashFailure { item: l, reason: "Could not be removed" })
+                }
+            }
+        }
+    }
+
+    let purged = places_purge_trash_undo_entries(mut s, emptied)
+    s.places.last_empty_trash_deleted = deleted_total
+    s.places.last_empty_trash_failures = failures.clone()
+    s.places.last_empty_trash_purged_undo = purged
+    s.places.empty_trash_item_count = 0u64
+    s.places.empty_trash_total_bytes = 0u64
+
+    // Refresh any open Trash panes immediately.
+    for pi in 0u64..s.panes.len() {
+        if places_is_trash_path(s, s.panes[pi].path) {
+            places_list_trash_entries(mut s, pi)
+            s.panes[pi].selected_paths.clear()
+            s.panes[pi].last_clicked_idx = .None
+        }
+    }
+    if s.win_mgr.initialized {
+        s.win_mgr.dirty_all_windows = true
+    }
+
+    if failures.is_empty() {
+        let word = if deleted_total == 1u64 { "item" } else { "items" }
+        push_toast(mut s, "Emptied Trash (${deleted_total} ${word} permanently erased)", false)
+    } else {
+        let fcnt = failures.len()
+        let fword = if fcnt == 1u64 { "item" } else { "items" }
+        let items_txt: Vec<str> = []
+        for f in failures {
+            items_txt.push("${f.item}: ${f.reason}")
+        }
+        s.places.error_modal_open = true
+        s.places.error_modal_title = "Some items could not be removed from Trash"
+        s.places.error_modal_body = "${fcnt} ${fword} could not be permanently erased."
+        s.places.error_modal_items = move items_txt
+        push_toast(mut s, "Empty Trash finished with ${fcnt} ${fword} not removed", false)
+    }
+}
+
+priv fn places_navigate_away_from_ejected(mut s: AppState, ejected_path: str) needs { std.sys.Fs } {
+    let home = if !s.home_dir.trim().is_empty() && dir_exists(s.home_dir) {
+        s.home_dir.clone()
+    } else {
+        "/"
+    }
+    for pi in 0u64..s.panes.len() {
+        if places_path_is_inside_dir(s.panes[pi].path, ejected_path) {
+            s.panes[pi].path = home.clone()
+            s.panes[pi].selected_paths.clear()
+            s.panes[pi].last_clicked_idx = .None
+            sync_pane(mut s, pi)
+        }
+    }
+}
+
+pub fn drain_places_bridge_events(
+    mut s: AppState,
+    mut r: ui.app.Runner<WinId, AppMsg>,
+) needs { std.sys.Fs, CpPlaces } {
+    if !s.places.native_ready { return }
+    let kind: i32 = 0
+    let cg_wid: i32 = 0
+    let changed = false
+
+    while CpPlaces.poll_event(mut kind, mut cg_wid) != 0 {
+        if kind == PLACES_EVT_VOLUMES_CHANGED {
+            let prev_paths: Vec<str> = []
+            for v in s.places.volumes {
+                prev_paths.push(v.path.clone())
+            }
+            places_refresh_volumes_now(mut s)
+            network_sync_mounts_from_places(mut s)
+            s.network.pending_refresh_mounts = true
+            // If a previously mounted volume disappeared and a pane was inside it, navigate to Home.
+            for old_p in prev_paths {
+                let still_mounted = for cur in s.places.volumes {
+                    if cur.path == old_p {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !still_mounted {
+                    places_navigate_away_from_ejected(mut s, old_p)
+                }
+            }
+            changed = true
+        } else if kind == PLACES_EVT_EJECT_DONE {
+            let ok_i: i32 = 0
+            let buf = std.Vec.zeroed_u8(4096u64)
+            while true {
+                let n = CpPlaces.take_eject_result(mut ok_i, mut buf.view_of_mut())
+                if n <= 0 { break }
+                let raw = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+                let cols = raw.split("\t")
+                let epath = if cols.len() >= 1u64 { places_clean_path(cols[0u64]) } else { "" }
+                let ename = if cols.len() >= 2u64 { cols[1u64].trim() } else { cp.core.path_basename(epath) }
+                let eerr = if cols.len() >= 3u64 { cols[2u64].trim() } else { "" }
+
+                let next_ej: Vec<str> = []
+                for p in s.places.ejecting_paths {
+                    if p != epath { next_ej.push(p.clone()) }
+                }
+                s.places.ejecting_paths = next_ej
+
+                if ok_i != 0 {
+                    s.places.last_eject_error = ""
+                    s.places.last_eject_ok_path = epath.clone()
+                    places_refresh_volumes_now(mut s)
+                    network_sync_mounts_from_places(mut s)
+                    s.network.pending_refresh_mounts = true
+                    places_navigate_away_from_ejected(mut s, epath)
+                    push_toast(mut s, "Ejected \"${ename}\"", false)
+                } else {
+                    let msg = if eerr.is_empty() {
+                        "Could not eject \"${ename}\" because it is in use."
+                    } else {
+                        eerr
+                    }
+                    s.places.last_eject_error = msg.clone()
+                    s.places.error_modal_open = true
+                    s.places.error_modal_title = "Could Not Eject Volume"
+                    s.places.error_modal_body = msg.clone()
+                    s.places.error_modal_items = []
+                    push_toast(mut s, msg, false)
+                }
+                changed = true
+            }
+        } else if kind == PLACES_EVT_EMPTY_TRASH {
+            let target_wid = find_window_by_cg_wid(s, cg_wid) ?? s.win_mgr.focused_win
+            if find_window_idx(s, target_wid).is_some() {
+                activate_window_into_state(mut s, target_wid)
+            }
+            places_prepare_empty_trash_confirm_now(mut s)
+            changed = true
+        }
+    }
+
+    if changed {
+        r.invalidate_all()
+    }
+}
+
+pub fn flush_places_runtime(mut s: AppState) -> bool needs { std.sys.Fs, CpPlaces } {
+    if !s.places.native_ready { return false }
+    let changed = false
+
+    if s.places.pending_refresh_volumes {
+        s.places.pending_refresh_volumes = false
+        places_refresh_volumes_now(mut s)
+        changed = true
+    }
+
+    if s.places.pending_refresh_cloud {
+        s.places.pending_refresh_cloud = false
+        places_refresh_cloud_drives_now(mut s)
+        changed = true
+    }
+
+    if !s.places.pending_eject_paths.is_empty() {
+        let to_eject = std.mem.take(mut s.places.pending_eject_paths)
+        for p in to_eject {
+            let clean = places_clean_path(p)
+            if clean.is_empty() || s.places.ejecting_paths.contains(clean) { continue }
+            s.places.ejecting_paths.push(clean.clone())
+            let pb = std.bytes.of_str(clean)
+            let rc = CpPlaces.eject_volume_async(pb.view_of())
+            if rc <= 0 {
+                let next_ej: Vec<str> = []
+                for x in s.places.ejecting_paths {
+                    if x != clean { next_ej.push(x.clone()) }
+                }
+                s.places.ejecting_paths = next_ej
+                let msg = "Could not eject \"${cp.core.path_basename(clean)}\"."
+                s.places.last_eject_error = msg.clone()
+                push_toast(mut s, msg, false)
+            }
+            changed = true
+        }
+    }
+
+    if s.places.pending_empty_trash_confirm {
+        s.places.pending_empty_trash_confirm = false
+        places_prepare_empty_trash_confirm_now(mut s)
+        changed = true
+    }
+
+    if s.places.pending_empty_trash_exec {
+        s.places.pending_empty_trash_exec = false
+        places_execute_empty_trash_now(mut s)
+        changed = true
+    }
+
+    if s.places.where_from_pending {
+        let wp = s.places.where_from_path.clone()
+        places_read_where_from_now(mut s, wp)
+        changed = true
+    }
+
+    changed
+}
+
+// ---------- Sidebar UI: Cloud Drives & External/Network Volumes ----------
+
+pub fn places_draw_sidebar_locations(s: AppState, focused: bool, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let active_p = places_clean_path(active_pane_path(s))
+
+    // 1. Dropbox & Google Drive entries when their folders exist
+    for ci in 0u64..s.places.cloud_drives.len() {
+        let cd = s.places.cloud_drives[ci]
+        let selected = s.active_tab == .Folder && active_p == places_clean_path(cd.path)
+        let sel_bg = appearance_sidebar_selection_bg(th, focused)
+        let hov_bg = appearance_sidebar_hover_bg(th, selected, focused)
+        let ink = appearance_sidebar_row_ink(th, selected, focused)
+        let icon_col = appearance_sidebar_icon_ink(th, appearance_sidebar_location_tint(th), focused)
+        let sym = if cd.provider == "dropbox" { "shippingbox" } else { "externaldrive.badge.icloud" }
+        let row_st = v.style(ui.Style {
+            bg: if selected { .Some(sel_bg) } else { .Some(ui.Color.clear()) },
+            hover_bg: .Some(hov_bg),
+            corners: .Squircle,
+            radius: 8.0,
+        })
+        v.row("cloud_drive_${ci}", ui.Box { style: row_st, h: ui.Sizing.fixed(28.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.describe(0u8, cd.label.clone())
+            v.on_click(.OpenLocation(cd.path.clone()))
+            let wt = if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+            v.system_symbol("icon", sym, 18.0, 14.5, wt, ui.IconTint.Color { color: icon_col })
+            let label_wt = if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+            chrome_text_cap(mut v, "label", cd.label.clone(), ui.Sizing.fill(), ink, 13.0, label_wt)
+        }
+        sidebar_input(mut v, cd.path)
+    }
+
+    // 2. External & Network-mounted volumes with an Eject button
+    for vi in 0u64..s.places.volumes.len() {
+        let vol = s.places.volumes[vi]
+        let vpath = places_clean_path(vol.path)
+        let selected = s.active_tab == .Folder && (active_p == vpath || places_path_is_inside_dir(active_p, vpath))
+        let sel_bg = appearance_sidebar_selection_bg(th, focused)
+        let hov_bg = appearance_sidebar_hover_bg(th, selected, focused)
+        let ink = appearance_sidebar_row_ink(th, selected, focused)
+        let icon_col = appearance_sidebar_icon_ink(th, appearance_sidebar_location_tint(th), focused)
+        let sym = if vol.is_network { "externaldrive.connected.to.line.below" } else { "externaldrive" }
+        let ejecting = s.places.ejecting_paths.contains(vpath)
+
+        let row_st = v.style(ui.Style {
+            bg: if selected { .Some(sel_bg) } else { .Some(ui.Color.clear()) },
+            hover_bg: .Some(hov_bg),
+            corners: .Squircle,
+            radius: 8.0,
+        })
+        v.row("vol_${vi}", ui.Box { style: row_st, h: ui.Sizing.fixed(28.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 8.0, right: 4.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            // Clickable open target is a sibling of Eject so clicking Eject never triggers navigation.
+            v.row("open", ui.Box { w: ui.Sizing.fill(), h: ui.Sizing.fill(), align: .Center, gap: 8.0 }) { mut v =>
+                v.describe(0u8, vol.name.clone())
+                v.on_click(.OpenLocation(vol.path.clone()))
+                let wt = if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+                v.system_symbol("icon", sym, 18.0, 14.5, wt, ui.IconTint.Color { color: icon_col })
+                let label_wt = if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+                chrome_text_cap(mut v, "label", vol.name.clone(), ui.Sizing.fill(), ink, 13.0, label_wt)
+            }
+            if vol.ejectable {
+                let ej_hov = if th.dark { ui.Color.from_rgb(0xffffffu32, 0.14) } else { ui.Color.from_rgb(0x000000u32, 0.09) }
+                let ej_btn_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear()),
+                    hover_bg: .Some(ej_hov),
+                    corners: .Circle,
+                    pad: ui.Insets.zero(),
+                    font: ui.Font.sized(0.0, 0u8),
+                })
+                let ej_ink = if ejecting {
+                    th.text_muted.with_alpha(0.45)
+                } else if selected && focused {
+                    th.text_secondary
+                } else {
+                    th.text_muted
+                }
+                v.stack("eject_${vi}", ui.Box { w: ui.Sizing.fixed(22.0), h: ui.Sizing.fixed(22.0) }) { mut v =>
+                    v.button_box("action", "Eject ${vol.name}", ui.Sizing.fill(), ui.Sizing.fill(), ej_btn_st, .Places(.EjectVolume(vol.path.clone())))
+                    v.col("glyph", ui.Box { h: ui.Sizing.fill(), align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        v.system_symbol("sym", "eject.fill", 14.0, 10.5, ui.FACE_MEDIUM, ui.IconTint.Color { color: ej_ink })
+                    }
+                }
+            }
+        }
+        sidebar_input(mut v, vol.path)
+    }
+}
+
+pub fn places_append_drag_targets(
+    s: AppState,
+    scene: ui.Scene<AppMsg>,
+    nav_id: ui.Id,
+    nav_clip: ui.Rect,
+    mut out: std.bytes.Bytes,
+) {
+    for ci in 0u64..s.places.cloud_drives.len() {
+        let cd = s.places.cloud_drives[ci]
+        if scene.rect_of(nav_id.child("cloud_drive_${ci}")) is .Some(lr) {
+            if drag_clip_rect(lr, nav_clip) is .Some(cr) {
+                push_target_line(mut out, DRAG_TARGET_SIDEBAR_ITEM, cr, 9.0, -1, 0u64, -1, true, cd.path)
+            }
+        }
+    }
+    for vi in 0u64..s.places.volumes.len() {
+        let vol = s.places.volumes[vi]
+        if scene.rect_of(nav_id.child("vol_${vi}")) is .Some(lr) {
+            if drag_clip_rect(lr, nav_clip) is .Some(cr) {
+                push_target_line(mut out, DRAG_TARGET_SIDEBAR_ITEM, cr, 9.0, -1, 0u64, -1, true, vol.path)
+            }
+        }
+    }
+}
+
+// ---------- Trash View Header Bar with Empty Trash Button ----------
+
+pub fn places_draw_trash_bar(s: AppState, pane: PaneState, mut v: ui.View<AppMsg>) {
+    if !places_is_trash_path(s, pane.path) { return }
+    let th = s.theme
+    let n = pane.entries.len()
+    let has_items = n > 0u64
+    let word = if n == 1u64 { "item" } else { "items" }
+    let bar_bg = v.style(ui.Style { bg: .Some(th.card_alt_bg) })
+
+    v.col("trash_header_bar", ui.Box { style: bar_bg }) { mut v =>
+        v.row("trash_bar_row", ui.Box { h: ui.Sizing.fixed(36.0), align: .Center, justify: .SpaceBetween, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            v.row("trash_info", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                icon_view_weighted(mut v, "trash_ic", .Trash2, 16.0, 13.5, ui.FACE_MEDIUM, th.text_secondary)
+                let summary = if has_items {
+                    "${n} ${word} in Trash"
+                } else {
+                    "Trash is empty"
+                }
+                chrome_text_cap(mut v, "trash_count", summary, ui.Sizing.hug(), th.text_secondary, 12.0, ui.FACE_MEDIUM)
+            }
+            let btn_bg = if has_items {
+                th.card_alt_bg
+            } else {
+                th.card_bg
+            }
+            let btn_hov = if has_items {
+                th.card_hover
+            } else {
+                btn_bg
+            }
+            let btn_prs = if has_items {
+                th.text.with_alpha(0.16)
+            } else {
+                btn_bg
+            }
+            let btn_bdr = if has_items {
+                th.text.with_alpha(0.13)
+            } else {
+                chrome_soft_divider(th)
+            }
+            let btn_ink = if has_items { th.text } else { th.text_muted.with_alpha(0.55) }
+            let btn_st = v.style(ui.Style {
+                bg: .Some(btn_bg),
+                hover_bg: .Some(btn_hov),
+                pressed_bg: .Some(btn_prs),
+                border: .Some(btn_bdr),
+                border_w: 0.75,
+                color: .Some(btn_ink),
+                corners: .Capsule,
+                pad: ui.Insets.xy(11.0, 4.0),
+                font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+            })
+            v.button_styled("empty_trash_btn", "Empty Trash…", btn_st, if has_items { .Places(.RequestEmptyTrash) } else { .Noop })
+        }
+        chrome_rule(mut v, th)
+    }
+}
+
+// ---------- Inspector "Where from" (kMDItemWhereFroms) Section ----------
+
+pub fn places_draw_inspector_where_from(s: AppState, ent: cp.core.FsEntry, mut v: ui.View<AppMsg>) {
+    if places_clean_path(s.places.where_from_path) != places_clean_path(ent.path) {
+        return
+    }
+    if s.places.where_from_urls.is_empty() {
+        return
+    }
+    let th = s.theme
+    let k_st = v.style(ui.Style { color: .Some(th.text_muted), text_trim: .Cap, font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let fld_st = v.style(ui.Style {
+        bg: .Some(th.field_bg),
+        border: .Some(chrome_soft_divider(th)),
+        border_w: 0.75,
+        color: .Some(th.text_secondary),
+        caret_ink: .Some(th.accent),
+        radius: 6.0,
+        pad: ui.Insets.xy(7.0, 4.0),
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+    })
+    let copy_hov = if th.dark { ui.Color.from_rgb(0xffffffu32, 0.14) } else { ui.Color.from_rgb(0x000000u32, 0.08) }
+    let copy_btn_st = v.style(ui.Style {
+        bg: .Some(th.card_alt_bg),
+        hover_bg: .Some(copy_hov),
+        border: .Some(chrome_soft_divider(th)),
+        border_w: 0.75,
+        corners: .Squircle,
+        radius: 6.0,
+        pad: ui.Insets.zero(),
+        font: ui.Font.sized(0.0, 0u8),
+    })
+
+    v.col("where_from_section", ui.Box { gap: 5.0, pad: ui.Insets { top: 2.0, bottom: 0.0, left: 0.0, right: 0.0, specified: true } }) { mut v =>
+        v.text_box("where_from_lbl", "Where from", ui.Sizing.fill(), ui.Sizing.hug(), k_st)
+        for i in 0u64..s.places.where_from_urls.len() {
+            let url = s.places.where_from_urls[i]
+            v.row("wf_row_${i}", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                v.field(
+                    "wf_url_${i}",
+                    "Where from URL ${i + 1u64}",
+                    url.clone(),
+                    ui.FieldSpec { style: fld_st, w: ui.Sizing.fill(), h: ui.Sizing.fixed(24.0) },
+                    { move _ => AppMsg.Noop },
+                )
+                v.stack("wf_copy_${i}", ui.Box { w: ui.Sizing.fixed(24.0), h: ui.Sizing.fixed(24.0) }) { mut v =>
+                    v.button_box("action", "Copy Where from URL ${i + 1u64}", ui.Sizing.fill(), ui.Sizing.fill(), copy_btn_st, .Places(.CopyWhereFrom(url.clone())))
+                    v.col("glyph", ui.Box { h: ui.Sizing.fill(), align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        icon_view_weighted(mut v, "ic", .Copy, 13.0, 11.5, ui.FACE_MEDIUM, th.text_secondary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- Overlays: Empty Trash Confirmation (Cancel Default!) & Error Modal ----------
+
+pub fn places_draw_overlays(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+
+    if s.places.empty_trash_confirm_open {
+        let count = s.places.empty_trash_item_count
+        let bytes = s.places.empty_trash_total_bytes
+        let word = if count == 1u64 { "item" } else { "items" }
+        let size_str = cp.core.format_bytes(bytes)
+
+        let scrim_a = if th.dark { 0.44 } else { 0.24 }
+        let veil = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x080810u32, scrim_a)) })
+        let panel_bg = if th.dark { ui.Color.from_rgb(0x222228u32, 0.97) } else { ui.Color.from_rgb(0xfcfcfdu32, 0.98) }
+        let panel = v.style(ui.Style {
+            bg: .Some(panel_bg),
+            border: .Some(chrome_outer_contour(th)),
+            border_w: 1.0,
+            corners: .Squircle,
+            radius: 14.0,
+            shadow_blur: 28.0,
+            shadow_dy: 10.0,
+            shadow_alpha: if th.dark { 0.44 } else { 0.20 },
+        })
+        let w = std.num.min(440.0, std.num.max(260.0, s.win_w - 48.0))
+
+        v.stack("empty_trash_confirm", ui.Box { style: veil, h: ui.Sizing.fill() }) { mut v =>
+            // Cancel is the DEFAULT: both Escape AND Enter cancel instead of permanently erasing!
+            v.key(.Escape, ui.Mods {}, .Places(.CancelEmptyTrash))
+            v.key(.Enter, ui.Mods {}, .Places(.CancelEmptyTrash))
+            v.rect("backdrop", ui.Box { h: ui.Sizing.fill() })
+            v.on_click(.Places(.CancelEmptyTrash))
+            v.col("placement", ui.Box { h: ui.Sizing.fill(), align: .Center, justify: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                v.col("panel", ui.Box { style: panel, w: ui.Sizing.fixed(w), h: ui.Sizing.hug(), gap: 12.0, pad: ui.Insets.all(18.0) }) { mut v =>
+                    v.row("header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                        icon_view_weighted(mut v, "warn_ic", .Trash2, 22.0, 18.0, ui.FACE_SEMIBOLD, th.danger)
+                        chrome_text(mut v, "title", "Empty Trash?", ui.Sizing.fill(), th.text, 15.0, ui.FACE_SEMIBOLD)
+                    }
+                    let msg = "Are you sure you want to permanently erase ${count} ${word} (${size_str}) in the Trash? You can’t undo this action."
+                    chrome_text(mut v, "body", msg, ui.Sizing.fill(), th.text_secondary, 13.0, ui.FACE_REGULAR)
+
+                    // Footer: Cancel is the prominent default button; Empty Trash is destructive non-default.
+                    let cancel_default_st = v.style(ui.Style {
+                        bg: .Some(th.primary_fill),
+                        hover_bg: .Some(th.primary_fill.with_alpha(0.88)),
+                        color: .Some(th.on_accent),
+                        corners: .Squircle,
+                        radius: 8.0,
+                        pad: ui.Insets.xy(14.0, 6.0),
+                        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+                    })
+                    let danger_st = v.style(ui.Style {
+                        bg: .Some(th.danger_soft),
+                        hover_bg: .Some(th.danger.with_alpha(if th.dark { 0.30 } else { 0.18 })),
+                        border: .Some(th.danger.with_alpha(0.40)),
+                        border_w: 1.0,
+                        color: .Some(th.danger),
+                        corners: .Squircle,
+                        radius: 8.0,
+                        pad: ui.Insets.xy(14.0, 6.0),
+                        font: ui.Font.sized(12.5, ui.FACE_MEDIUM),
+                    })
+                    v.row("footer", ui.Box { justify: .End, gap: 8.0, pad: ui.Insets { top: 4.0, bottom: 0.0, left: 0.0, right: 0.0, specified: true } }) { mut v =>
+                        v.button_styled("confirm_empty_trash", "Empty Trash", danger_st, .Places(.ConfirmEmptyTrash))
+                        v.button_styled("cancel_empty_trash", "Cancel", cancel_default_st, .Places(.CancelEmptyTrash))
+                    }
+                }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Key { key: .Escape, .. } => ui.Reply.Send(.Places(.CancelEmptyTrash)),
+                        .Key { key: .Enter, .. } => ui.Reply.Send(.Places(.CancelEmptyTrash)),
+                        .Down { button: .Left, .. } => ui.Reply.Take,
+                        _ => ui.Reply.Pass,
+                    }
+                }
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Key { key: .Escape, .. } => ui.Reply.Send(.Places(.CancelEmptyTrash)),
+                .Key { key: .Enter, .. } => ui.Reply.Send(.Places(.CancelEmptyTrash)),
+                _ => ui.Reply.Pass,
+            }
+        }
+    }
+
+    if s.places.error_modal_open {
+        let scrim_a = if th.dark { 0.44 } else { 0.24 }
+        let veil = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x080810u32, scrim_a)) })
+        let panel_bg = if th.dark { ui.Color.from_rgb(0x222228u32, 0.97) } else { ui.Color.from_rgb(0xfcfcfdu32, 0.98) }
+        let panel = v.style(ui.Style {
+            bg: .Some(panel_bg),
+            border: .Some(chrome_outer_contour(th)),
+            border_w: 1.0,
+            corners: .Squircle,
+            radius: 14.0,
+            shadow_blur: 28.0,
+            shadow_dy: 10.0,
+            shadow_alpha: if th.dark { 0.44 } else { 0.20 },
+        })
+        let w = std.num.min(460.0, std.num.max(260.0, s.win_w - 48.0))
+
+        v.stack("places_error_modal", ui.Box { style: veil, h: ui.Sizing.fill() }) { mut v =>
+            v.key(.Escape, ui.Mods {}, .Places(.DismissErrorModal))
+            v.key(.Enter, ui.Mods {}, .Places(.DismissErrorModal))
+            v.rect("backdrop", ui.Box { h: ui.Sizing.fill() })
+            v.on_click(.Places(.DismissErrorModal))
+            v.col("placement", ui.Box { h: ui.Sizing.fill(), align: .Center, justify: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                v.col("panel", ui.Box { style: panel, w: ui.Sizing.fixed(w), h: ui.Sizing.hug(), gap: 10.0, pad: ui.Insets.all(18.0) }) { mut v =>
+                    chrome_text(mut v, "title", s.places.error_modal_title.clone(), ui.Sizing.fill(), th.text, 15.0, ui.FACE_SEMIBOLD)
+                    chrome_text(mut v, "body", s.places.error_modal_body.clone(), ui.Sizing.fill(), th.text_secondary, 13.0, ui.FACE_REGULAR)
+                    if !s.places.error_modal_items.is_empty() {
+                        let box_st = v.style(ui.Style { bg: .Some(th.canvas_bg), border: .Some(th.hairline), border_w: 1.0, radius: 8.0 })
+                        v.scroll("err_items", ui.Box { style: box_st, h: ui.Sizing.fixed(120.0), gap: 4.0, pad: ui.Insets.all(10.0) }) { mut v =>
+                            for i in 0u64..s.places.error_modal_items.len() {
+                                chrome_text(mut v, "ei_${i}", s.places.error_modal_items[i].clone(), ui.Sizing.fill(), th.danger, 11.5, ui.FACE_REGULAR)
+                            }
+                        }
+                    }
+                    let ok_st = v.style(ui.Style {
+                        bg: .Some(th.primary_fill),
+                        hover_bg: .Some(th.primary_fill.with_alpha(0.88)),
+                        color: .Some(th.on_accent),
+                        corners: .Squircle,
+                        radius: 8.0,
+                        pad: ui.Insets.xy(16.0, 6.0),
+                        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+                    })
+                    v.row("footer", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                        v.button_styled("ok_places_error", "OK", ok_st, .Places(.DismissErrorModal))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- QA Server Integration ----------
+
+pub fn places_append_qa_state(s: AppState, mut w: std.json.Writer) {
+    let vol_names: Vec<str> = []
+    let vol_paths: Vec<str> = []
+    for v in s.places.volumes {
+        vol_names.push(v.name.clone())
+        vol_paths.push(v.path.clone())
+    }
+    let cd_labels: Vec<str> = []
+    let cd_paths: Vec<str> = []
+    for c in s.places.cloud_drives {
+        cd_labels.push(c.label.clone())
+        cd_paths.push(c.path.clone())
+    }
+    let fail_items: Vec<str> = []
+    for f in s.places.last_empty_trash_failures {
+        fail_items.push("${f.item}: ${f.reason}")
+    }
+    w.field_u64("places_volume_count", s.places.volumes.len())
+    w.field_str("places_volumes", std.text.join(vol_names, "|"))
+    w.field_str("places_volume_paths", std.text.join(vol_paths, "|"))
+    w.field_u64("places_volume_refresh_count", s.places.volume_refresh_count)
+    w.field_u64("places_cloud_drive_count", s.places.cloud_drives.len())
+    w.field_str("places_cloud_drives", std.text.join(cd_labels, "|"))
+    w.field_str("places_cloud_drive_paths", std.text.join(cd_paths, "|"))
+    w.field_bool("places_allow_real_trash", places_can_use_real_trash(s))
+    w.field_str("places_trash_dir", places_primary_trash_path(s))
+    w.field_bool("empty_trash_confirm_open", s.places.empty_trash_confirm_open)
+    w.field_u64("empty_trash_item_count", s.places.empty_trash_item_count)
+    w.field_u64("empty_trash_total_bytes", s.places.empty_trash_total_bytes)
+    w.field_u64("empty_trash_last_deleted", s.places.last_empty_trash_deleted)
+    w.field_u64("empty_trash_last_failed", s.places.last_empty_trash_failures.len())
+    w.field_str("empty_trash_failures", std.text.join(fail_items, "|"))
+    w.field_u64("empty_trash_last_purged_undo", s.places.last_empty_trash_purged_undo)
+    w.field_str("places_last_eject_error", s.places.last_eject_error)
+    w.field_str("places_last_eject_ok_path", s.places.last_eject_ok_path)
+    w.field_bool("places_error_modal_open", s.places.error_modal_open)
+    w.field_str("places_error_modal_body", s.places.error_modal_body)
+    w.field_str("where_from_path", s.places.where_from_path)
+    w.field_u64("where_from_count", s.places.where_from_urls.len())
+    w.field_str("where_from_urls", std.text.join(s.places.where_from_urls, "|"))
+    w.field_str("where_from_last_copied", s.places.last_copied_where_from)
+}
+
+pub fn places_dispatch_qa_action(
+    mut s: AppState,
+    mut cmds: ui.Cmds<AppMsg>,
+    action: str,
+    arg: str,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if action == "places_refresh_volumes" {
+        update(mut s, .Places(.RefreshVolumes), mut cmds)
+        return .Some((true, ""))
+    }
+    if action == "places_refresh_cloud" {
+        update(mut s, .Places(.RefreshCloudDrives), mut cmds)
+        return .Some((true, ""))
+    }
+    if action == "places_eject_volume" {
+        update(mut s, .Places(.EjectVolume(arg.clone())), mut cmds)
+        return .Some((true, ""))
+    }
+    if action == "request_empty_trash" {
+        update(mut s, .Places(.RequestEmptyTrash), mut cmds)
+        return .Some((true, ""))
+    }
+    if action == "cancel_empty_trash" {
+        update(mut s, .Places(.CancelEmptyTrash), mut cmds)
+        return .Some((true, ""))
+    }
+    if action == "confirm_empty_trash" {
+        update(mut s, .Places(.ConfirmEmptyTrash), mut cmds)
+        return .Some((true, ""))
+    }
+    if action == "dismiss_places_error" {
+        update(mut s, .Places(.DismissErrorModal), mut cmds)
+        return .Some((true, ""))
+    }
+    if action == "copy_where_from" {
+        let target = if !arg.trim().is_empty() {
+            arg.trim()
+        } else if !s.places.where_from_urls.is_empty() {
+            s.places.where_from_urls[0u64].clone()
+        } else {
+            ""
+        }
+        update(mut s, .Places(.CopyWhereFrom(target)), mut cmds)
+        return .Some((true, ""))
+    }
+    .None
+}

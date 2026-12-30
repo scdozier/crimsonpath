@@ -1,0 +1,323 @@
+name: Release macOS DMG
+
+# Manual, default-branch-only macOS DMG release workflow.
+# Builds CrimsonPath.app and a drag-to-Applications DMG from a verified release tag on main.
+# Supports either unsigned preview builds (sign=false) or Developer ID signed, notarized,
+# and stapled releases using the `macos-release` GitHub Environment (sign=true).
+# Uploads only the verified DMG, SHA256SUMS.txt, and build-info.txt as a workflow artifact.
+# See mac/SIGNING.md for setup and secret formats.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag on main to build (for example v1.0.0)
+        required: true
+        type: string
+      sign:
+        description: Sign, notarize and staple with Developer ID secrets in macos-release environment
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crimsonpath-macos-release
+  cancel-in-progress: false
+
+jobs:
+  build-unsigned:
+    name: Build unsigned preview macOS DMG
+    if: github.ref == 'refs/heads/main' && github.ref_type == 'branch' && !inputs.sign
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Validate default-branch context and tag format
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$GITHUB_REF_TYPE" = "branch"
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || {
+            echo "::error::Tag '$TAG' is not a release tag such as v1.0.0."
+            exit 1
+          }
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag is on origin/main and check out its commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_commit="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          git merge-base --is-ancestor "$tag_commit" refs/remotes/origin/main || {
+            echo "::error::${TAG} (${tag_commit}) is not on origin/main."
+            exit 1
+          }
+          git checkout --detach "$tag_commit"
+          echo "TAG_COMMIT=$tag_commit" >> "$GITHUB_ENV"
+
+      - name: Install and SHA-256 verify Blood 0.0.26
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-macos-arm64.tar.gz \
+            -o blood.tar.gz
+          echo 'd057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028  blood.tar.gz' | shasum -a 256 -c -
+          rm -rf blood-0.0.26
+          mkdir blood-0.0.26
+          tar -xzf blood.tar.gz -C blood-0.0.26
+
+      - name: Run tests and build unsigned preview DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          plist_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' mac/Info.plist)"
+          tag_ver="${TAG#v}"
+          test "$plist_ver" = "$tag_ver" || {
+            echo "::error::mac/Info.plist CFBundleShortVersionString (${plist_ver}) does not match release tag ${TAG}."
+            exit 1
+          }
+          export BLOOD="$RUNNER_TEMP/blood-0.0.26/blood"
+          "$BLOOD" check && "$BLOOD" test
+          rm -rf dist/macos-arm64
+          bash mac/build-dmg.sh
+
+      - name: Verify unsigned preview DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$GITHUB_WORKSPACE/dist/macos-arm64/unsigned"
+          test -f "$dir/SHA256SUMS.txt"
+          test -f "$dir/build-info.txt"
+          (cd "$dir" && shasum -a 256 -c SHA256SUMS.txt)
+          grep -qx 'release_kind=internal' "$dir/build-info.txt"
+          grep -qx "source_commit=${TAG_COMMIT}" "$dir/build-info.txt"
+          grep -qx 'source_changes=0' "$dir/build-info.txt"
+
+      - name: Upload unsigned preview DMG artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crimsonpath-macos-unsigned-${{ inputs.tag }}
+          path: |
+            dist/macos-arm64/unsigned/CrimsonPath-*-macos-arm64-unsigned.dmg
+            dist/macos-arm64/unsigned/SHA256SUMS.txt
+            dist/macos-arm64/unsigned/build-info.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  build-signed:
+    name: Developer ID sign, notarize and staple macOS DMG
+    if: github.ref == 'refs/heads/main' && github.ref_type == 'branch' && inputs.sign
+    runs-on: macos-15
+    timeout-minutes: 45
+    environment: macos-release
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Validate default-branch context and tag format
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$GITHUB_REF_TYPE" = "branch"
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || {
+            echo "::error::Tag '$TAG' is not a release tag such as v1.0.0."
+            exit 1
+          }
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag is on origin/main and check out its commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_commit="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          git merge-base --is-ancestor "$tag_commit" refs/remotes/origin/main || {
+            echo "::error::${TAG} (${tag_commit}) is not on origin/main."
+            exit 1
+          }
+          git checkout --detach "$tag_commit"
+          test -z "$(git status --porcelain)"
+          echo "TAG_COMMIT=$tag_commit" >> "$GITHUB_ENV"
+
+      - name: Create temporary signing keychain and notary profile
+        shell: bash
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+          MACOS_NOTARY_KEY_P8_BASE64: ${{ secrets.MACOS_NOTARY_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          missing=0
+          for name in MACOS_SIGNING_IDENTITY MACOS_SIGNING_P12_BASE64 MACOS_SIGNING_P12_PASSWORD \
+                      MACOS_NOTARY_KEY_ID MACOS_NOTARY_ISSUER_ID MACOS_NOTARY_KEY_P8_BASE64; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing signing secret ${name}; see mac/SIGNING.md."
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          [[ "$MACOS_SIGNING_IDENTITY" == "Developer ID Application: "* ]] || {
+            echo "::error::MACOS_SIGNING_IDENTITY must start with 'Developer ID Application: '."
+            exit 1
+          }
+
+          work="$RUNNER_TEMP/crimsonpath-signing"
+          rm -rf "$work"
+          mkdir -p "$work"
+          keychain="$work/crimsonpath-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 32)"
+          profile="crimsonpath-notary-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          security list-keychains -d user | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//' > "$work/keychains.before"
+
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+
+          printf '%s' "$MACOS_SIGNING_P12_BASE64" | tr -d '[:space:]' | openssl base64 -d -A -out "$work/developer-id.p12"
+          security import "$work/developer-id.p12" -k "$keychain" -P "$MACOS_SIGNING_P12_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/security >/dev/null
+          rm -f "$work/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+
+          identities="$(security find-identity -v -p codesigning "$keychain")"
+          grep -qF -- "$MACOS_SIGNING_IDENTITY" <<< "$identities" || {
+            echo "::error::Imported certificate does not match MACOS_SIGNING_IDENTITY."
+            exit 1
+          }
+
+          printf '%s' "$MACOS_NOTARY_KEY_P8_BASE64" | tr -d '[:space:]' | openssl base64 -d -A -out "$work/AuthKey.p8"
+          xcrun notarytool store-credentials "$profile" --key "$work/AuthKey.p8" \
+            --key-id "$MACOS_NOTARY_KEY_ID" --issuer "$MACOS_NOTARY_ISSUER_ID" \
+            --keychain "$keychain" >/dev/null
+          rm -f "$work/AuthKey.p8"
+
+          keychains=("$keychain")
+          while IFS= read -r existing; do
+            [ -n "$existing" ] && keychains+=("$existing")
+          done < "$work/keychains.before"
+          security list-keychains -d user -s "${keychains[@]}"
+
+          echo "NOTARY_PROFILE=$profile" >> "$GITHUB_ENV"
+          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+      - name: Build, Developer ID sign, notarize and staple with build-dmg.sh
+        shell: bash
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-macos-arm64.tar.gz \
+            -o blood.tar.gz
+          echo 'd057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028  blood.tar.gz' | shasum -a 256 -c -
+          rm -rf blood-0.0.26
+          mkdir blood-0.0.26
+          tar -xzf blood.tar.gz -C blood-0.0.26
+
+          cd "$GITHUB_WORKSPACE"
+          plist_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' mac/Info.plist)"
+          tag_ver="${TAG#v}"
+          test "$plist_ver" = "$tag_ver" || {
+            echo "::error::mac/Info.plist CFBundleShortVersionString (${plist_ver}) does not match release tag ${TAG}."
+            exit 1
+          }
+          "$RUNNER_TEMP/blood-0.0.26/blood" check && "$RUNNER_TEMP/blood-0.0.26/blood" test
+          rm -rf dist/macos-arm64
+          BLOOD="$RUNNER_TEMP/blood-0.0.26/blood" \
+          CRIMSONPATH_SIGN_APP="$MACOS_SIGNING_IDENTITY" \
+          CRIMSONPATH_NOTARY_PROFILE="$NOTARY_PROFILE" \
+          bash mac/build-dmg.sh
+
+      - name: Remove temporary signing keychain and credentials
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/crimsonpath-signing"
+          keychain="${SIGNING_KEYCHAIN:-$work/crimsonpath-signing.keychain-db}"
+          if [ -f "$work/keychains.before" ]; then
+            keychains=()
+            while IFS= read -r existing; do
+              [ -n "$existing" ] && keychains+=("$existing")
+            done < "$work/keychains.before"
+            if [ "${#keychains[@]}" -gt 0 ]; then
+              security list-keychains -d user -s "${keychains[@]}" || true
+            fi
+          fi
+          if [ -f "$keychain" ]; then
+            security delete-keychain "$keychain" || true
+          fi
+          rm -rf "$work"
+
+      - name: Verify stapled release DMG and app inside
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$GITHUB_WORKSPACE/dist/macos-arm64"
+          version="${TAG#v}"
+          dmg="$dir/CrimsonPath-${version}-macos-arm64.dmg"
+          test -f "$dmg"
+          test -f "$dir/SHA256SUMS.txt"
+          test -f "$dir/build-info.txt"
+          (cd "$dir" && shasum -a 256 -c SHA256SUMS.txt)
+
+          grep -qx 'release_kind=public' "$dir/build-info.txt"
+          grep -qx 'signing=developer-id+notarized' "$dir/build-info.txt"
+          grep -qx 'notarized=true' "$dir/build-info.txt"
+          grep -qx "source_commit=${TAG_COMMIT}" "$dir/build-info.txt"
+          grep -qx 'source_changes=0' "$dir/build-info.txt"
+
+          codesign --verify --verbose=2 "$dmg"
+          xcrun stapler validate "$dmg"
+          spctl -a -t open --context context:primary-signature -vv "$dmg"
+
+          mnt="$RUNNER_TEMP/crimsonpath-dmg-mnt"
+          rm -rf "$mnt"
+          mkdir -p "$mnt"
+          hdiutil attach "$dmg" -nobrowse -readonly -noautoopen -mountpoint "$mnt" >/dev/null
+          detach_mnt() { hdiutil detach "$mnt" >/dev/null 2>&1 || hdiutil detach -force "$mnt" >/dev/null 2>&1 || true; }
+          trap detach_mnt EXIT
+
+          app="$mnt/CrimsonPath.app"
+          test -x "$app/Contents/MacOS/CrimsonPath"
+          test -L "$mnt/Applications"
+          test "$(readlink "$mnt/Applications")" = "/Applications"
+          bash mac/audit-dylibs.sh "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          xcrun stapler validate "$app"
+          spctl -a -t exec -vv "$app"
+
+          detach_mnt
+          trap - EXIT
+
+      - name: Upload stapled verified DMG artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crimsonpath-macos-signed-${{ inputs.tag }}
+          path: |
+            dist/macos-arm64/CrimsonPath-*-macos-arm64.dmg
+            dist/macos-arm64/SHA256SUMS.txt
+            dist/macos-arm64/build-info.txt
+          if-no-files-found: error
+          retention-days: 14

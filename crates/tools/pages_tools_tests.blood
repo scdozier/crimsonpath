@@ -1,0 +1,232 @@
+namespace cp.tools
+
+test "Homebrew bulk JSON and local Cellar metadata populate descriptions and reverse dependencies" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_brew_meta")?
+        defer { tmp.close_quiet() }
+        let prefix = tmp.path()
+
+        // Local Cellar fallback fixture for `local-lib` (not present in brew info JSON)
+        let local_ver = "${prefix}/Cellar/local-lib/1.0"
+        std.sys.Fs.make_dir_all("${local_ver}/.brew")?
+        std.sys.write_text("${local_ver}/.brew/local-lib.rb", "class LocalLib < Formula\n  desc \"Fast local compression library\"\n  homepage \"https://example.invalid\"\nend\n")?
+        std.sys.write_text("${local_ver}/INSTALL_RECEIPT.json", "{\"installed_on_request\":false,\"runtime_dependencies\":[]}")?
+
+        let app_ver = "${prefix}/Cellar/local-app/2.0"
+        std.sys.Fs.make_dir_all("${app_ver}/.brew")?
+        std.sys.write_text("${app_ver}/.brew/local-app.rb", "class LocalApp < Formula\n  desc 'CLI built on local-lib'\nend\n")?
+        std.sys.write_text("${app_ver}/INSTALL_RECEIPT.json", "{\"installed_on_request\":true,\"runtime_dependencies\":[{\"full_name\":\"local-lib\",\"declared_directly\":true}]}")?
+
+        let raw_v2 = """
+{
+  "formulae": [
+    {
+      "name": "ripgrep",
+      "desc": "Search tool like grep and The Silver Searcher",
+      "installed": [{
+        "installed_on_request": true,
+        "runtime_dependencies": [
+          {"full_name": "pcre2", "declared_directly": true}
+        ]
+      }]
+    },
+    {
+      "name": "git",
+      "desc": "Distributed revision control system",
+      "installed": [{
+        "installed_on_request": true,
+        "runtime_dependencies": [
+          {"full_name": "pcre2", "declared_directly": true}
+        ]
+      }]
+    },
+    {
+      "name": "fish",
+      "desc": "User-friendly command-line shell",
+      "installed": [{
+        "installed_on_request": true,
+        "runtime_dependencies": [
+          {"full_name": "pcre2", "declared_directly": true}
+        ]
+      }]
+    },
+    {
+      "name": "pcre2",
+      "desc": "Perl compatible regular expressions library",
+      "installed": [{
+        "installed_on_request": false,
+        "runtime_dependencies": []
+      }]
+    }
+  ],
+  "casks": [
+    {
+      "token": "ghostty",
+      "desc": "Terminal emulator that uses platform-native UI and GPU acceleration"
+    }
+  ]
+}
+"""
+        let meta = parse_brew_info_v2(raw_v2)
+        let pkgs: Vec<cp.core.InstalledPkg> = [
+            cp.core.InstalledPkg { name: "ripgrep", version: "14.1", tool: .Homebrew, uninstall_cmd: "brew uninstall ripgrep" },
+            cp.core.InstalledPkg { name: "git", version: "2.47", tool: .Homebrew, uninstall_cmd: "brew uninstall git" },
+            cp.core.InstalledPkg { name: "fish", version: "3.7", tool: .Homebrew, uninstall_cmd: "brew uninstall fish" },
+            cp.core.InstalledPkg { name: "pcre2", version: "10.44", tool: .Homebrew, uninstall_cmd: "brew uninstall pcre2" },
+            cp.core.InstalledPkg { name: "ghostty", version: "1.1", tool: .Homebrew, uninstall_cmd: "brew uninstall --cask ghostty" },
+            cp.core.InstalledPkg { name: "local-app", version: "2.0", tool: .Homebrew, uninstall_cmd: "brew uninstall local-app" },
+            cp.core.InstalledPkg { name: "local-lib", version: "1.0", tool: .Homebrew, uninstall_cmd: "brew uninstall local-lib" },
+        ]
+        enrich_brew_from_local_cellar(prefix, pkgs, mut meta)
+        apply_brew_metadata(mut pkgs, meta, Set.new<str>())
+
+        assert pkgs[0].description == "Search tool like grep and The Silver Searcher"
+        assert pkgs[0].why_here == "Asked for by you" && pkgs[0].you_installed
+
+        assert pkgs[3].description == "Perl compatible regular expressions library"
+        assert pkgs[3].why_here == "Dependency of fish, git + 1 more" && !pkgs[3].you_installed
+
+        assert pkgs[4].description == "Terminal emulator that uses platform-native UI and GPU acceleration"
+        assert pkgs[4].why_here == "Asked for by you (Homebrew Cask)" && pkgs[4].you_installed
+
+        assert pkgs[5].description == "CLI built on local-lib"
+        assert pkgs[5].why_here == "Asked for by you" && pkgs[5].you_installed
+
+        assert pkgs[6].description == "Fast local compression library"
+        assert pkgs[6].why_here == "Dependency of local-app" && !pkgs[6].you_installed
+    }
+}
+
+test "npm local metadata distinguishes bundled tools and user-installed packages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_npm_meta")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let npm_dir = "${root}/npm"
+        let cli_dir = "${root}/@scope/demo-cli"
+        std.sys.Fs.make_dir_all(npm_dir)?
+        std.sys.Fs.make_dir_all(cli_dir)?
+        std.sys.write_text("${npm_dir}/package.json", "{\"name\":\"npm\",\"description\":\"a package manager for JavaScript\"}")?
+        std.sys.write_text("${cli_dir}/package.json", "{\"name\":\"@scope/demo-cli\",\"description\":\"Demo global CLI tool\"}")?
+
+        let pkgs: Vec<cp.core.InstalledPkg> = [
+            cp.core.InstalledPkg { name: "npm", version: "11.0", description: "Global npm package", tool: .Npm },
+            cp.core.InstalledPkg { name: "@scope/demo-cli", version: "2.0", description: "Global npm package", tool: .Npm },
+        ]
+        enrich_npm_packages(mut pkgs, root)
+
+        assert pkgs[0].description == "a package manager for JavaScript"
+        assert pkgs[0].why_here == "Bundled with Node.js" && !pkgs[0].you_installed
+        assert pkgs[1].description == "Demo global CLI tool"
+        assert pkgs[1].why_here == "Asked for by you (npm -g)" && pkgs[1].you_installed
+    }
+}
+
+test "pip dist-info metadata reads Summary, REQUESTED and reverse dependencies" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_pip_meta")?
+        defer { tmp.close_quiet() }
+        let sp = "${tmp.path()}/site-packages"
+        let req_di = "${sp}/requests-2.32.0.dist-info"
+        let url_di = "${sp}/urllib3-2.2.0.dist-info"
+        let dev_di = "${sp}/pytest-8.0.0.dist-info"
+        std.sys.Fs.make_dir_all(req_di)?
+        std.sys.Fs.make_dir_all(url_di)?
+        std.sys.Fs.make_dir_all(dev_di)?
+
+        std.sys.write_text("${req_di}/METADATA", "Metadata-Version: 2.1\nName: requests\nVersion: 2.32.0\nSummary: Python HTTP for Humans.\nRequires-Dist: urllib3 (<3,>=1.21.1)\nRequires-Dist: pytest ; extra == 'dev'\n\nLong body ignored\n")?
+        std.sys.write_text("${req_di}/REQUESTED", "")?
+        std.sys.write_text("${url_di}/METADATA", "Metadata-Version: 2.1\nName: urllib3\nVersion: 2.2.0\nSummary: HTTP library with thread-safe connection pooling.\n\n")?
+        std.sys.write_text("${dev_di}/METADATA", "Metadata-Version: 2.1\nName: pytest\nVersion: 8.0.0\nSummary: Simple powerful testing with Python\n\n")?
+
+        let pkgs = parse_pip_list_json("[{\"name\":\"requests\",\"version\":\"2.32.0\"},{\"name\":\"urllib3\",\"version\":\"2.2.0\"},{\"name\":\"pytest\",\"version\":\"8.0.0\"}]")
+        enrich_pip_packages_from_site_dirs(mut pkgs, [sp], 1_767_000_000_000_000_000i64)
+
+        assert pkgs[0].description == "Python HTTP for Humans."
+        assert pkgs[0].why_here == "Asked for by you" && pkgs[0].you_installed
+
+        assert pkgs[1].description == "HTTP library with thread-safe connection pooling."
+        assert pkgs[1].why_here == "Dependency of requests" && !pkgs[1].you_installed
+
+        // Optional `; extra == 'dev'` requirement must NOT mark pytest as a dependency of requests.
+        assert pkgs[2].description == "Simple powerful testing with Python"
+        assert pkgs[2].why_here == "Asked for by you (pip)" && pkgs[2].you_installed
+    }
+}
+
+test "Cargo scan reads local Cargo.toml description from registry cache and path installs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_cargo_meta")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let cargo_dir = "${home}/.cargo"
+        let bin_dir = "${cargo_dir}/bin"
+        let reg_crate = "${cargo_dir}/registry/src/index.crates.io-1234/fd-find-10.2.0"
+        let local_crate = "${home}/my-local-tool"
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(reg_crate)?
+        std.sys.Fs.make_dir_all(local_crate)?
+
+        std.sys.write_text("${bin_dir}/fd", "binary-bytes")?
+        std.sys.write_text("${bin_dir}/mytool", "binary-bytes")?
+        std.sys.write_text("${reg_crate}/Cargo.toml", "[package]\nname = \"fd-find\"\nversion = \"10.2.0\"\ndescription = \"A simple, fast and user-friendly alternative to find\"\n")?
+        std.sys.write_text("${local_crate}/Cargo.toml", "[package]\nname = \"my-local-tool\"\nversion = \"0.1.0\"\ndescription = \"Custom local Rust helper\"\n")?
+        std.sys.write_text("${cargo_dir}/.crates2.json", "{\"installs\":{\"fd-find 10.2.0 (registry+https://github.com/rust-lang/crates.io-index)\":{\"bins\":[\"fd\"]},\"my-local-tool 0.1.0 (path+file://${local_crate})\":{\"bins\":[\"mytool\"]}}}")?
+
+        let pkgs = scan_cargo_packages(home, 1_767_000_000_000_000_000i64)
+        assert pkgs.len() == 2u64
+        let saw_fd = false
+        let saw_local = false
+        for p in pkgs {
+            if p.name == "fd-find" {
+                saw_fd = true
+                assert p.description == "A simple, fast and user-friendly alternative to find"
+                assert p.why_here == "Asked for by you (cargo install)"
+            } else if p.name == "my-local-tool" {
+                saw_local = true
+                assert p.description == "Custom local Rust helper"
+                assert p.why_here == "Asked for by you (local path)"
+            }
+        }
+        assert saw_fd && saw_local
+    }
+}
+
+test "AI agents scan omits folders with no sessions, no setup files and all zeros" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_ai_empty_filter")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let apps_dir = "${home}/Applications"
+        let desktop_dir = "${home}/Desktop"
+        let real_proj = "${home}/real-repo"
+        std.sys.Fs.make_dir_all(apps_dir)?
+        std.sys.Fs.make_dir_all(desktop_dir)?
+        std.sys.Fs.make_dir_all(real_proj)?
+        std.sys.write_text("${real_proj}/CLAUDE.md", "# Real repo instructions\n")?
+        // Also an empty Claude project cache folder with no .jsonl session files
+        std.sys.Fs.make_dir_all("${home}/.claude/projects/-empty-desktop")?
+
+        let ws = cp.core.WorkspaceDef {
+            id: 1u64,
+            name: "Misc",
+            items: [
+                cp.core.WorkspaceItem { path: apps_dir.clone(), label: "Applications", is_dir: true },
+                cp.core.WorkspaceItem { path: desktop_dir.clone(), label: "Desktop", is_dir: true },
+            ],
+        }
+        let snap = scan_ai_agents(home, [ws], [apps_dir.clone(), desktop_dir.clone(), real_proj.clone()], .Week, 0i64)
+        // Global card + only real_proj (Applications and Desktop must NOT be listed)
+        let saw_apps = false
+        let saw_desktop = false
+        let saw_real = false
+        for p in snap.projects {
+            if p.path == apps_dir { saw_apps = true }
+            if p.path == desktop_dir { saw_desktop = true }
+            if p.path == real_proj { saw_real = true }
+        }
+        assert !saw_apps
+        assert !saw_desktop
+        assert saw_real
+    }
+}

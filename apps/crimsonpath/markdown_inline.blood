@@ -1,0 +1,300 @@
+namespace crimsonpath
+
+// The layout engine draws one style per text box, so a paragraph that mixes styles, links or
+// pictures is wrapped here: split into words, placed on lines, then drawn as one row per line.
+
+priv struct MdAtom {
+    span: u64 = 0u64
+    text: str = ""
+    w: f32 = 0.0
+    /// Width of the space that follows, or zero.
+    space: f32 = 0.0
+    can_break: bool = false
+    hard_break: bool = false
+}
+
+priv fn md_is_bold(span: MdSpan) -> bool {
+    span.bold || span.kind == .Bold || span.kind == .BoldItalic
+}
+
+priv fn md_is_struck(span: MdSpan) -> bool {
+    span.strike || span.kind == .Strike
+}
+
+/// Ordinary text in one style, which the layout engine can wrap itself.
+pub fn md_is_plain(spans: Vec<MdSpan>) -> bool {
+    for sp in spans {
+        if sp.kind == .Code || sp.kind == .Mark || sp.kind == .Image || md_is_bold(sp) || !sp.target.is_empty() || sp.text == "\n" {
+            return false
+        }
+    }
+    true
+}
+
+pub fn md_strike_text(text: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0u64..text.len() {
+        if i > 0u64 && text.is_char_boundary(i) && text.byte(i - 1u64) != ' ' { bytes.push_str("̶") }
+        bytes.push_byte(text.byte(i))
+    }
+    if !text.is_empty() { bytes.push_str("̶") }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Characters are measured one by one, so a long document stays inside the text measurement
+/// cache. The sum ignores kerning and is never much short of the drawn width.
+priv fn md_width(mut v: ui.View<AppMsg>, text: str, pt: f32, face: u8) -> f32 {
+    let font = ui.Font.sized(pt, face)
+    let w: f32 = 0.0
+    let start: u64 = 0u64
+    let n = text.len()
+    for i in 1u64..n + 1u64 {
+        if i < n && !text.is_char_boundary(i) { continue }
+        let lead = text.byte(start)
+        if lead >= 0xe3u8 {
+            // CJK and emoji are about one em wide; measuring each would flood the cache.
+            w += if lead >= 0xf0u8 { pt * 1.3 } else { pt }
+        } else if lead != 0xccu8 && lead != 0xcdu8 {
+            // Combining marks (the strikethrough stroke) take no room of their own.
+            let ch: view str = text[start..i]
+            w += v.measure_text(ch.to_owned(), font)
+        }
+        start = i
+    }
+    w
+}
+
+priv fn md_run_font(span: MdSpan, pt: f32, face: u8) -> (u8, f32) {
+    if span.kind == .Code { return (ui.FACE_MONO, pt * 0.9) }
+    if md_is_bold(span) { return (ui.FACE_BOLD, pt) }
+    (face, pt)
+}
+
+priv fn md_picture_key(s: AppState, span: MdSpan) -> str {
+    let doc = s.md_open_path ?? ""
+    md_image_key(s, md_resolve_target(doc, md_image_source(span, s.theme.dark)))
+}
+
+priv fn md_picture_size(s: AppState, mut v: ui.View<AppMsg>, span: MdSpan, max_w: f32) -> (f32, f32) {
+    if md_shields_badge(md_image_source(span, s.theme.dark)) is .Some(badge) {
+        let w = v.measure_text(badge.message, ui.Font.sized(11.0, ui.FACE_SEMIBOLD)) + 13.0
+        if !badge.label.is_empty() { w += v.measure_text(badge.label, ui.Font.sized(11.0, ui.FACE_REGULAR)) + 13.0 }
+        return (std.num.min(max_w, w), 20.0)
+    }
+    if s.image_dims.lookup(md_picture_key(s, span)) is .Some((tw, th)) && tw > 0u32 && th > 0u32 {
+        let wanted = if span.width > 0u64 { span.width.to_f32() } else { tw.to_f32() }
+        let w = std.num.min(max_w, wanted)
+        return (w, w * th.to_f32() / tw.to_f32())
+    }
+    (std.num.min(max_w, md_width(mut v, span.text, 12.0, ui.FACE_REGULAR) + 36.0), 24.0)
+}
+
+priv fn md_badge(s: AppState, mut v: ui.View<AppMsg>, badge: MdBadge) {
+    let white = ui.Color.from_rgb(0xffffffu32, 1.0)
+    let outer = v.style(ui.Style { radius: 4.0, clip_children: true })
+    let label_bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x555555u32, 1.0)) })
+    let value_bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(badge.color, 1.0)) })
+    let label_ink = v.style(ui.Style { color: .Some(white), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let value_ink = v.style(ui.Style { color: .Some(white), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    v.row("badge", ui.Box { style: outer, w: ui.Sizing.hug(), h: ui.Sizing.fixed(20.0) }) { mut v =>
+        if !badge.label.is_empty() {
+            v.row("label", ui.Box { style: label_bg, w: ui.Sizing.hug(), h: ui.Sizing.fill(), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                v.text_box("t", badge.label, ui.Sizing.hug(), ui.Sizing.hug(), label_ink)
+            }
+        }
+        v.row("value", ui.Box { style: value_bg, w: ui.Sizing.hug(), h: ui.Sizing.fill(), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            v.text_box("t", badge.message, ui.Sizing.hug(), ui.Sizing.hug(), value_ink)
+        }
+    }
+}
+
+/// A badge, a loaded picture, or its alt text while it loads (or when it cannot be shown).
+priv fn md_picture(s: AppState, mut v: ui.View<AppMsg>, key: str, span: MdSpan, max_w: f32) {
+    let (w, h) = md_picture_size(s, mut v, span, max_w)
+    // A badge takes its own width; a picture or placeholder is given one.
+    let badged = md_shields_badge(md_image_source(span, s.theme.dark)).is_some()
+    let across = if badged { ui.Sizing.hug() } else { ui.Sizing.fixed(w) }
+    v.row(key, ui.Box { w: across, h: ui.Sizing.fixed(h), align: .Center }) { mut v =>
+        if md_shields_badge(md_image_source(span, s.theme.dark)) is .Some(badge) {
+            md_badge(s, mut v, badge)
+        } else if s.image_ids.lookup(md_picture_key(s, span)) is .Some(id) {
+            v.image_styled("image", ui.Size { w, h }, id, v.style(ui.Style { radius: 6.0 }))
+        } else {
+            let chip = v.style(ui.Style { bg: .Some(s.theme.card_alt_bg), radius: 6.0 })
+            let ink = v.style(ui.Style { color: .Some(s.theme.text_muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+            v.row("alt", ui.Box { style: chip, h: ui.Sizing.fill(), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.text_box("t", "▧ ${span.text}", ui.Sizing.fill(), ui.Sizing.hug(), ink)
+            }
+        }
+    }
+    if !span.target.is_empty() { v.on_click(.MdOpenLink(span.target.clone())) }
+}
+
+/// A paragraph of pictures only: a badge row or a screenshot.
+pub fn md_picture_rows(s: AppState, mut v: ui.View<AppMsg>, items: Vec<MdSpan>, centered: bool, width: f32) {
+    let starts: Vec<u64> = [0u64]
+    let x: f32 = 0.0
+    for i in 0u64..items.len() {
+        let (w, _h) = md_picture_size(s, mut v, items[i], width)
+        if x > 0.0 && x + 6.0 + w > width {
+            starts.push(i)
+            x = 0.0
+        }
+        x += if x > 0.0 { 6.0 + w } else { w }
+    }
+    v.col("pictures", ui.Box { gap: 6.0 }) { mut v =>
+        for row in 0u64..starts.len() {
+            let end = if row + 1u64 < starts.len() { starts[row + 1u64] } else { items.len() }
+            v.row("row_${row}", ui.Box { gap: 6.0, align: .Center, justify: if centered { .Center } else { .Start } }) { mut v =>
+                for i in starts[row]..end {
+                    md_picture(s, mut v, "picture_${i}", items[i], width)
+                }
+            }
+        }
+    }
+}
+
+priv fn md_atoms(s: AppState, mut v: ui.View<AppMsg>, spans: Vec<MdSpan>, pt: f32, face: u8, checked: bool, limit: f32) -> Vec<MdAtom> {
+    let atoms: Vec<MdAtom> = []
+    for i in 0u64..spans.len() {
+        let span = spans[i]
+        if span.kind == .Image {
+            let (w, _h) = md_picture_size(s, mut v, span, limit)
+            atoms.push(MdAtom { span: i, w })
+            continue
+        }
+        if span.text == "\n" {
+            atoms.push(MdAtom { span: i, hard_break: true })
+            continue
+        }
+        let (run_face, run_pt) = md_run_font(span, pt, face)
+        let space = md_width(mut v, " ", run_pt, run_face)
+        let chip: f32 = if span.kind == .Code || span.kind == .Mark { 6.0 } else { 0.0 }
+        let struck = checked || md_is_struck(span)
+        let words = span.text.replace("\n", " ").replace("\t", " ").split(" ")
+        for j in 0u64..words.len() {
+            if j > 0u64 && !atoms.is_empty() {
+                let last = atoms.len() - 1u64
+                atoms[last].space = space
+                atoms[last].can_break = true
+            }
+            let word = words[j].clone()
+            if word.is_empty() { continue }
+            if struck { word = md_strike_text(word) }
+            let w = md_width(mut v, word, run_pt, run_face) + chip
+            if w <= limit {
+                atoms.push(MdAtom { span: i, text: word, w })
+                continue
+            }
+            // A word wider than the line (a long URL) is cut into pieces that fit.
+            let from: u64 = 0u64
+            let used: f32 = chip
+            for k in 1u64..word.len() + 1u64 {
+                if k < word.len() && !word.is_char_boundary(k) { continue }
+                let prev = word.floor_char_boundary(k - 1u64)
+                let cw = md_width(mut v, word[prev..k].clone(), run_pt, run_face)
+                if used + cw > limit && prev > from {
+                    atoms.push(MdAtom { span: i, text: word[from..prev].clone(), w: used, can_break: true })
+                    from = prev
+                    used = chip
+                }
+                used += cw
+            }
+            atoms.push(MdAtom { span: i, text: word[from..].clone(), w: used })
+        }
+    }
+    atoms
+}
+
+/// Index of the first atom on each line.
+priv fn md_line_starts(atoms: Vec<MdAtom>, limit: f32) -> Vec<u64> {
+    let starts: Vec<u64> = [0u64]
+    let x: f32 = 0.0
+    let space: f32 = 0.0
+    let i: u64 = 0u64
+    let n = atoms.len()
+    while i < n {
+        if atoms[i].hard_break {
+            starts.push(i + 1u64)
+            x = 0.0
+            i += 1u64
+            continue
+        }
+        // Pieces with no space between them (**bold**, then a comma) stay together.
+        let j = i
+        let group: f32 = atoms[i].w
+        while !atoms[j].can_break && j + 1u64 < n && !atoms[j + 1u64].hard_break {
+            j += 1u64
+            group += atoms[j].w
+        }
+        if x > 0.0 && x + space + group > limit {
+            starts.push(i)
+            x = 0.0
+        }
+        x += if x > 0.0 { space + group } else { group }
+        space = atoms[j].space
+        i = j + 1u64
+    }
+    starts
+}
+
+priv fn md_run(s: AppState, mut v: ui.View<AppMsg>, key: str, span: MdSpan, text: str, pt: f32, face: u8, ink: ui.Color) {
+    let linked = !span.target.is_empty()
+    let (run_face, run_pt) = md_run_font(span, pt, face)
+    let st = v.style(ui.Style {
+        color: .Some(if linked { s.theme.accent } else { ink }),
+        hover_bg: if linked { .Some(s.theme.card_hover) } else { .None },
+        radius: 4.0,
+        font: ui.Font.sized(run_pt, run_face),
+    })
+    if span.kind == .Code || span.kind == .Mark {
+        let bg = if span.kind == .Code { s.theme.card_alt_bg } else { s.theme.warning_soft }
+        let chip = v.style(ui.Style { bg: .Some(bg), radius: 4.0 })
+        v.row(key, ui.Box { style: chip, w: ui.Sizing.hug(), pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
+            v.text_box("t", text, ui.Sizing.hug(), ui.Sizing.hug(), st)
+        }
+    } else {
+        v.text_box(key, text, ui.Sizing.hug(), ui.Sizing.hug(), st)
+    }
+    if linked { v.on_click(.MdOpenLink(span.target.clone())) }
+}
+
+/// Wraps mixed styles, links and inline pictures into `width`. `pt` is already text-scaled.
+pub fn md_flow(s: AppState, mut v: ui.View<AppMsg>, spans: Vec<MdSpan>, pt: f32, face: u8, ink: ui.Color, align: ui.TextAlign, checked: bool, width: f32) {
+    // A little slack, because summed character widths ignore kerning and rounding.
+    let limit = std.num.max(60.0, width - 6.0)
+    let atoms = md_atoms(s, mut v, spans, pt, face, checked, limit)
+    let starts = md_line_starts(atoms, limit)
+    let justify: ui.Justify = match align { .Center => .Center, .Right => .End, _ => .Start }
+    v.col("prose", ui.Box { gap: 2.0 }) { mut v =>
+        for line in 0u64..starts.len() {
+            let end = if line + 1u64 < starts.len() { starts[line + 1u64] } else { atoms.len() }
+            v.row("line_${line}", ui.Box { min_h: pt * 1.4, align: .Center, justify }) { mut v =>
+                let i = starts[line]
+                let space: f32 = 0.0
+                while i < end {
+                    if atoms[i].hard_break { break }
+                    if space > 0.0 { v.spacer("space_${i}", ui.Sizing.fixed(space), ui.Sizing.fixed(1.0)) }
+                    let span = spans[atoms[i].span]
+                    if span.kind == .Image {
+                        md_picture(s, mut v, "run_${i}", span, limit)
+                        space = atoms[i].space
+                        i += 1u64
+                        continue
+                    }
+                    // Words of the same span share one text box.
+                    let text = atoms[i].text.clone()
+                    let j = i + 1u64
+                    while j < end && atoms[j].span == atoms[i].span && !atoms[j].hard_break && atoms[j - 1u64].space > 0.0 {
+                        text.push(" ")
+                        text.push(atoms[j].text)
+                        j += 1u64
+                    }
+                    md_run(s, mut v, "run_${i}", span, text, pt, face, ink)
+                    space = atoms[j - 1u64].space
+                    i = j
+                }
+            }
+        }
+    }
+}

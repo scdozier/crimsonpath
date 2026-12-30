@@ -1,0 +1,1318 @@
+namespace crimsonpath
+
+// Unified Custom Tags registry, Finder-compatible "Name\n<colorIdx>" xattr bridge,
+// hollow-ring untinted tag rendering, folder tinting, and right-click/toolbar "Tags…" popover.
+
+pub const TAG_COLOR_NONE: u8   = 0u8
+pub const TAG_COLOR_GRAY: u8   = 1u8
+pub const TAG_COLOR_GREEN: u8  = 2u8
+pub const TAG_COLOR_PURPLE: u8 = 3u8
+pub const TAG_COLOR_BLUE: u8   = 4u8
+pub const TAG_COLOR_YELLOW: u8 = 5u8
+pub const TAG_COLOR_RED: u8    = 6u8
+pub const TAG_COLOR_ORANGE: u8 = 7u8
+
+extern service CpTags {
+    fn init() -> i32 = "cp_tags_init"
+    fn read_raw(path: [u8], mut out_buf: [u8]) -> i32 = "cp_tags_read_raw"
+    fn write_raw(path: [u8], spec: [u8]) -> i32 = "cp_tags_write_raw"
+    fn apply_op(path: [u8], add_spec: [u8], rem_spec: [u8]) -> i32 = "cp_tags_apply_op"
+    fn read_nsurl_names(path: [u8], mut out_buf: [u8]) -> i32 = "cp_tags_read_nsurl_names"
+    fn discover_sync(mut out_buf: [u8]) -> i32 = "cp_tags_discover_sync"
+    fn discover_spotlight_start() -> i32 = "cp_tags_discover_spotlight_start"
+    fn discover_spotlight_poll(mut out_buf: [u8]) -> i32 = "cp_tags_discover_spotlight_poll"
+}
+
+pub struct PendingTagDiskOp {
+    pub path: str = ""
+    pub add_spec: str = ""
+    pub rem_spec: str = ""
+}
+
+pub struct TagUiState {
+    pub popover_open: bool = false
+    pub target_paths: Vec<str> = []
+    pub anchor_x: f32 = 0.0
+    pub anchor_y: f32 = 0.0
+    pub input_text: str = ""
+    pub new_tag_color: u8 = 0u8
+    pub ctx_hover_tag: Option<str> = .None
+    pub wake_fd: Option<i32> = .None
+    pub native_ready: bool = false
+    pub spotlight_started: bool = false
+    pub spotlight_done: bool = false
+    pub last_toolbar_tags_sig: str = ""
+    pub pending_disk_ops: Vec<PendingTagDiskOp> = []
+    pub pending_disk_hydrate: Vec<str> = []
+    pub pending_show_toolbar_tags: bool = false
+    pub pending_capture_toolbar_tags_path: Option<str> = .None
+    pub toolbar_tags_cg_wid: i32 = 0
+}
+
+pub enum TagMsg {
+    OpenPopover { paths: Vec<str>, x: f32, y: f32 }
+    ClosePopover
+    SetPopoverInput(str)
+    SetPopoverNewColor(u8)
+    SubmitPopoverInput
+    ApplyTagToTargets { name: str, color: u8 }
+    RemoveTagFromTargets(str)
+    RemoveFilesTag { paths: Vec<str>, tag: str }
+    SetCtxHoverTag(Option<str>)
+    ClearCtxHoverTag(str)
+    AddRegistryTag { name: str, color: u8, show_in_sidebar: bool, favorite: bool }
+    RemoveRegistryTag(str)
+    SetRegistryTagColor { name: str, color: u8 }
+    SetRegistryTagSidebar { name: str, visible: bool }
+    SetRegistryTagFavorite { name: str, favorite: bool }
+    SetTintFoldersByTag(bool)
+    ToolbarPickTag(str)
+    ToolbarOpenPopover
+}
+
+// ---------- Finder Color Palette & Xattr Format Helpers ----------
+
+pub fn tag_clamp_color(color: u8) -> u8 {
+    if color <= 7u8 { color } else { 0u8 }
+}
+
+/// Ordered palette for color pickers: None (0), Red (6), Orange (7), Yellow (5), Green (2), Blue (4), Purple (3), Gray (1).
+pub fn tag_picker_color_order() -> Vec<u8> {
+    [
+        TAG_COLOR_NONE,
+        TAG_COLOR_RED,
+        TAG_COLOR_ORANGE,
+        TAG_COLOR_YELLOW,
+        TAG_COLOR_GREEN,
+        TAG_COLOR_BLUE,
+        TAG_COLOR_PURPLE,
+        TAG_COLOR_GRAY,
+    ]
+}
+
+/// Returns the hex color for Finder tag color index 1..7, or `""` for untinted (`0`).
+pub fn tag_color_hex(color: u8) -> str {
+    match color {
+        6u8 => "#EF4444"
+        7u8 => "#F97316"
+        5u8 => "#EAB308"
+        2u8 => "#22C55E"
+        4u8 => "#3B82F6"
+        3u8 => "#A855F7"
+        1u8 => "#9CA3AF"
+        _ => ""
+    }
+}
+
+pub fn tag_color_label(color: u8) -> str {
+    match color {
+        6u8 => "Red"
+        7u8 => "Orange"
+        5u8 => "Yellow"
+        2u8 => "Green"
+        4u8 => "Blue"
+        3u8 => "Purple"
+        1u8 => "Gray"
+        _ => "None"
+    }
+}
+
+pub fn tag_color_from_name(name: str) -> u8 {
+    match cp.core.ascii_lower(name.trim()) {
+        "red" => TAG_COLOR_RED
+        "orange" => TAG_COLOR_ORANGE
+        "yellow" => TAG_COLOR_YELLOW
+        "green" => TAG_COLOR_GREEN
+        "blue" => TAG_COLOR_BLUE
+        "purple" => TAG_COLOR_PURPLE
+        "gray" | "grey" => TAG_COLOR_GRAY
+        _ => TAG_COLOR_NONE
+    }
+}
+
+pub fn tag_clean_name(raw: str) -> str {
+    raw.replace("\t", " ").replace("\r", "").replace("\n", "").trim()
+}
+
+/// Formats a Finder `com.apple.metadata:_kMDItemUserTags` plist entry:
+/// `"Name\n<colorIdx>"` for colored tags (1..7), or plain `"Name"` when untinted (0).
+pub fn tag_format_xattr_entry(name: str, color: u8) -> str {
+    let clean = tag_clean_name(name)
+    let c = tag_clamp_color(color)
+    if c >= 1u8 && c <= 7u8 {
+        "${clean}\n${c}"
+    } else {
+        clean
+    }
+}
+
+/// Parses a Finder `_kMDItemUserTags` entry (`"Name\n<colorIdx>"` or `"Name"`).
+pub fn tag_parse_xattr_entry(raw: str) -> (str, u8) {
+    let parts = raw.split("\n")
+    if parts.len() >= 2u64 {
+        let nm = tag_clean_name(parts[0u64])
+        let parsed: Option<u64> = try std.num.parse_u64(parts[1u64].trim())
+        let c = match parsed {
+            .Some(v) if v >= 1u64 && v <= 7u64 => v.to_u8()
+            _ => TAG_COLOR_NONE
+        }
+        (nm, c)
+    } else {
+        (tag_clean_name(raw), TAG_COLOR_NONE)
+    }
+}
+
+// ---------- Unified Tag Registry & Seeding ----------
+
+/// Default initial seed: 7 standard Finder colors (favorites) + Work, Home, Important.
+pub fn tags_default_seed() -> Vec<cp.core.TagDef> {
+    [
+        cp.core.TagDef { name: "Red", color: TAG_COLOR_RED, show_in_sidebar: true, favorite: true },
+        cp.core.TagDef { name: "Orange", color: TAG_COLOR_ORANGE, show_in_sidebar: true, favorite: true },
+        cp.core.TagDef { name: "Yellow", color: TAG_COLOR_YELLOW, show_in_sidebar: true, favorite: true },
+        cp.core.TagDef { name: "Green", color: TAG_COLOR_GREEN, show_in_sidebar: true, favorite: true },
+        cp.core.TagDef { name: "Blue", color: TAG_COLOR_BLUE, show_in_sidebar: true, favorite: true },
+        cp.core.TagDef { name: "Purple", color: TAG_COLOR_PURPLE, show_in_sidebar: true, favorite: true },
+        cp.core.TagDef { name: "Gray", color: TAG_COLOR_GRAY, show_in_sidebar: true, favorite: true },
+        cp.core.TagDef { name: "Work", color: TAG_COLOR_NONE, show_in_sidebar: true, favorite: false },
+        cp.core.TagDef { name: "Home", color: TAG_COLOR_NONE, show_in_sidebar: true, favorite: false },
+        cp.core.TagDef { name: "Important", color: TAG_COLOR_NONE, show_in_sidebar: true, favorite: false },
+    ]
+}
+
+pub fn tags_ensure_seeded(mut cfg: cp.core.AppSettings) {
+    if !cfg.tags_seeded {
+        if cfg.custom_tags.is_empty() {
+            cfg.custom_tags = tags_default_seed()
+        }
+        for i in 0u64..cfg.custom_tags.len() {
+            if cfg.hidden_sidebar_tags.contains(cfg.custom_tags[i].name) {
+                cfg.custom_tags[i].show_in_sidebar = false
+            }
+        }
+        cfg.tags_seeded = true
+    }
+}
+
+/// Merges read-only discovered tags (`Name\t<colorIdx>[\t<fav>\t<vis>]`) without duplicating or clobbering user choices.
+pub fn tags_merge_discovered(mut cfg: cp.core.AppSettings, raw_lines: str) -> bool {
+    let changed = false
+    if raw_lines.trim().is_empty() { return false }
+    for ln in raw_lines.split("\n") {
+        if ln.trim().is_empty() { continue }
+        let parts = ln.split("\t")
+        let nm = tag_clean_name(parts[0u64])
+        if nm.is_empty() { continue }
+        let col_u64: u64 = if parts.len() >= 2u64 {
+            (try std.num.parse_u64(parts[1u64].trim())).ok() ?? 0u64
+        } else {
+            0u64
+        }
+        let col = if col_u64 >= 1u64 && col_u64 <= 7u64 { col_u64.to_u8() } else { tag_color_from_name(nm) }
+        let fav = parts.len() >= 3u64 && parts[2u64].trim() == "1"
+        let vis = if parts.len() >= 4u64 { parts[3u64].trim() != "0" } else { true }
+
+        let low = cp.core.ascii_lower(nm)
+        let found: Option<u64> = .None
+        for i in 0u64..cfg.custom_tags.len() {
+            if cp.core.ascii_lower(cfg.custom_tags[i].name) == low {
+                found = .Some(i)
+                break
+            }
+        }
+        match found {
+            .Some(idx) => {
+                if cfg.custom_tags[idx].color == TAG_COLOR_NONE && col != TAG_COLOR_NONE {
+                    cfg.custom_tags[idx].color = col
+                    changed = true
+                }
+            }
+            .None => {
+                if cfg.custom_tags.len() < 80u64 {
+                    let eff_vis = vis && !cfg.hidden_sidebar_tags.contains(nm)
+                    cfg.custom_tags.push(cp.core.TagDef {
+                        name: nm,
+                        color: col,
+                        show_in_sidebar: eff_vis,
+                        favorite: fav,
+                    })
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Returns the single unified tag list for the entire app.
+pub fn tags_all(s: AppState) -> Vec<cp.core.TagDef> {
+    if s.settings.tags_seeded || !s.settings.custom_tags.is_empty() {
+        s.settings.custom_tags.clone()
+    } else {
+        tags_default_seed()
+    }
+}
+
+pub fn tags_lookup(s: AppState, name: str) -> Option<cp.core.TagDef> {
+    let low = cp.core.ascii_lower(tag_clean_name(name))
+    if low.is_empty() { return .None }
+    for td in tags_all(s) {
+        if cp.core.ascii_lower(td.name) == low {
+            return .Some(td.clone())
+        }
+    }
+    .None
+}
+
+pub fn tag_color_for_name(s: AppState, name: str) -> u8 {
+    match tags_lookup(s, name) {
+        .Some(td) => tag_clamp_color(td.color)
+        .None => tag_color_from_name(name)
+    }
+}
+
+pub fn tag_hex_for_name(s: AppState, name: str) -> str {
+    tag_color_hex(tag_color_for_name(s, name))
+}
+
+pub fn tag_is_untinted(s: AppState, name: str) -> bool {
+    tag_color_for_name(s, name) == TAG_COLOR_NONE
+}
+
+pub fn tags_sidebar_visible(s: AppState) -> Vec<cp.core.TagDef> {
+    let out: Vec<cp.core.TagDef> = []
+    for td in tags_all(s) {
+        if td.show_in_sidebar && !s.settings.hidden_sidebar_tags.contains(td.name) {
+            out.push(td.clone())
+        }
+    }
+    out
+}
+
+pub fn tags_favorites(s: AppState) -> Vec<cp.core.TagDef> {
+    let out: Vec<cp.core.TagDef> = []
+    for td in tags_all(s) {
+        if td.favorite {
+            out.push(td.clone())
+        }
+    }
+    out
+}
+
+pub fn tags_is_sidebar_visible(s: AppState, name: str) -> bool {
+    if s.settings.hidden_sidebar_tags.contains(name) {
+        return false
+    }
+    match tags_lookup(s, name) {
+        .Some(td) => td.show_in_sidebar
+        .None => true
+    }
+}
+
+/// Serializes the unified tag list for the native toolbar menu: `Name\t<colorIdx>\t<favorite:0|1>` per line.
+pub fn tags_toolbar_spec(s: AppState) -> str {
+    let lines: Vec<str> = []
+    for td in tags_all(s) {
+        let fav_i = if td.favorite { "1" } else { "0" }
+        lines.push("${td.name}\t${td.color}\t${fav_i}")
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---------- Registry Mutations (NEVER touch files on disk!) ----------
+
+pub fn tags_registry_add(
+    mut s: AppState,
+    name: str,
+    color: u8,
+    show_in_sidebar: bool,
+    favorite: bool,
+) -> bool needs { std.sys.Fs } {
+    tags_ensure_seeded(mut s.settings)
+    let clean = tag_clean_name(name)
+    if clean.is_empty() { return false }
+    let c = tag_clamp_color(color)
+    let low = cp.core.ascii_lower(clean)
+    for i in 0u64..s.settings.custom_tags.len() {
+        if cp.core.ascii_lower(s.settings.custom_tags[i].name) == low {
+            s.settings.custom_tags[i].color = c
+            s.settings.custom_tags[i].show_in_sidebar = show_in_sidebar
+            s.settings.custom_tags[i].favorite = favorite
+            s.settings.hidden_sidebar_tags = toggle_vec_membership(s.settings.hidden_sidebar_tags, s.settings.custom_tags[i].name, !show_in_sidebar)
+            persist_settings(s)
+            s.win_mgr.dirty_all_windows = true
+            s.settings_win.needs_sync = true
+            return true
+        }
+    }
+    s.settings.custom_tags.push(cp.core.TagDef {
+        name: clean.clone(),
+        color: c,
+        show_in_sidebar,
+        favorite,
+    })
+    s.settings.hidden_sidebar_tags = toggle_vec_membership(s.settings.hidden_sidebar_tags, clean, !show_in_sidebar)
+    persist_settings(s)
+    s.win_mgr.dirty_all_windows = true
+    s.settings_win.needs_sync = true
+    true
+}
+
+/// Removes a tag from the Settings registry list ONLY.
+/// CRITICAL: Never removes the tag from any file on disk!
+pub fn tags_registry_remove(mut s: AppState, name: str) -> bool needs { std.sys.Fs } {
+    tags_ensure_seeded(mut s.settings)
+    let low = cp.core.ascii_lower(tag_clean_name(name))
+    if low.is_empty() { return false }
+    let next: Vec<cp.core.TagDef> = []
+    let removed = false
+    for td in s.settings.custom_tags {
+        if cp.core.ascii_lower(td.name) == low {
+            removed = true
+        } else {
+            next.push(td.clone())
+        }
+    }
+    if !removed { return false }
+    s.settings.custom_tags = next
+    let next_hidden: Vec<str> = []
+    for h in s.settings.hidden_sidebar_tags {
+        if cp.core.ascii_lower(h) != low {
+            next_hidden.push(h.clone())
+        }
+    }
+    s.settings.hidden_sidebar_tags = next_hidden
+    persist_settings(s)
+    s.win_mgr.dirty_all_windows = true
+    s.settings_win.needs_sync = true
+    true
+}
+
+pub fn tags_registry_set_color(mut s: AppState, name: str, color: u8) -> bool needs { std.sys.Fs } {
+    tags_ensure_seeded(mut s.settings)
+    let low = cp.core.ascii_lower(tag_clean_name(name))
+    let c = tag_clamp_color(color)
+    for i in 0u64..s.settings.custom_tags.len() {
+        if cp.core.ascii_lower(s.settings.custom_tags[i].name) == low {
+            s.settings.custom_tags[i].color = c
+            persist_settings(s)
+            s.win_mgr.dirty_all_windows = true
+            s.settings_win.needs_sync = true
+            return true
+        }
+    }
+    false
+}
+
+pub fn tags_registry_set_sidebar(mut s: AppState, name: str, visible: bool) needs { std.sys.Fs } {
+    tags_ensure_seeded(mut s.settings)
+    let low = cp.core.ascii_lower(tag_clean_name(name))
+    for i in 0u64..s.settings.custom_tags.len() {
+        if cp.core.ascii_lower(s.settings.custom_tags[i].name) == low {
+            s.settings.custom_tags[i].show_in_sidebar = visible
+            s.settings.hidden_sidebar_tags = toggle_vec_membership(s.settings.hidden_sidebar_tags, s.settings.custom_tags[i].name, !visible)
+            persist_settings(s)
+            s.win_mgr.dirty_all_windows = true
+            s.settings_win.needs_sync = true
+            return
+        }
+    }
+    s.settings.hidden_sidebar_tags = toggle_vec_membership(s.settings.hidden_sidebar_tags, name, !visible)
+    persist_settings(s)
+    s.win_mgr.dirty_all_windows = true
+    s.settings_win.needs_sync = true
+}
+
+pub fn tags_registry_show_all_sidebar(mut s: AppState) needs { std.sys.Fs } {
+    tags_ensure_seeded(mut s.settings)
+    for i in 0u64..s.settings.custom_tags.len() {
+        s.settings.custom_tags[i].show_in_sidebar = true
+    }
+    s.settings.hidden_sidebar_tags = []
+    persist_settings(s)
+    s.win_mgr.dirty_all_windows = true
+    s.settings_win.needs_sync = true
+}
+
+pub fn tags_registry_set_favorite(mut s: AppState, name: str, favorite: bool) -> bool needs { std.sys.Fs } {
+    tags_ensure_seeded(mut s.settings)
+    let low = cp.core.ascii_lower(tag_clean_name(name))
+    for i in 0u64..s.settings.custom_tags.len() {
+        if cp.core.ascii_lower(s.settings.custom_tags[i].name) == low {
+            s.settings.custom_tags[i].favorite = favorite
+            persist_settings(s)
+            s.win_mgr.dirty_all_windows = true
+            s.settings_win.needs_sync = true
+            return true
+        }
+    }
+    false
+}
+
+// ---------- Disk Tag Delta Queue (Preserves Unrelated Existing Tags) ----------
+
+pub fn tags_enqueue_diff(mut s: AppState, path: str, from_tags: Vec<str>, to_tags: Vec<str>) {
+    let adds: Vec<str> = []
+    let rems: Vec<str> = []
+    for t in to_tags {
+        if !tags_vec_contains_ci(from_tags, t) {
+            let c = tag_color_for_name(s, t)
+            adds.push("${tag_clean_name(t)}\t${c}")
+        }
+    }
+    for t in from_tags {
+        if !tags_vec_contains_ci(to_tags, t) {
+            rems.push(tag_clean_name(t))
+        }
+    }
+    if adds.is_empty() && rems.is_empty() { return }
+    s.tag_ui.pending_disk_ops.push(PendingTagDiskOp {
+        path: path.clone(),
+        add_spec: std.text.join(adds, "\n"),
+        rem_spec: std.text.join(rems, "\n"),
+    })
+}
+
+pub fn tags_enqueue_single_op(mut s: AppState, path: str, name: str, color: u8, add: bool) {
+    let clean = tag_clean_name(name)
+    if clean.is_empty() { return }
+    if add {
+        s.tag_ui.pending_disk_ops.push(PendingTagDiskOp {
+            path: path.clone(),
+            add_spec: "${clean}\t${tag_clamp_color(color)}",
+            rem_spec: "",
+        })
+    } else {
+        s.tag_ui.pending_disk_ops.push(PendingTagDiskOp {
+            path: path.clone(),
+            add_spec: "",
+            rem_spec: clean,
+        })
+    }
+}
+
+pub fn tags_flush_disk_ops(mut s: AppState) needs { CpTags } {
+    if s.tag_ui.pending_disk_ops.is_empty() { return }
+    let ops = std.mem.take(mut s.tag_ui.pending_disk_ops)
+    for op in ops {
+        let pb = std.bytes.of_str(op.path)
+        let ab = std.bytes.of_str(op.add_spec)
+        let rb = std.bytes.of_str(op.rem_spec)
+        let _ = CpTags.apply_op(pb.view_of(), ab.view_of(), rb.view_of())
+    }
+}
+
+/// Starts read-only tag discovery (Finder prefs sync + one-shot background Spotlight MDQuery).
+pub fn tags_init_native_discovery(mut s: AppState, allow_spotlight: bool) needs { std.sys.Fs, CpTags } {
+    let fd = CpTags.init()
+    s.tag_ui.wake_fd = if fd >= 0 { .Some(fd) } else { .None }
+    s.tag_ui.native_ready = true
+
+    if !s.settings.tags_seeded {
+        tags_ensure_seeded(mut s.settings)
+        let buf = std.Vec.zeroed_u8(16384u64)
+        let rc = CpTags.discover_sync(mut buf.view_of_mut())
+        if rc > 0 {
+            let raw = std.text.from_utf8_lossy(buf.view_of()[..rc.to_u64()])
+            let _ = tags_merge_discovered(mut s.settings, raw)
+        }
+        persist_settings(s)
+    }
+
+    if allow_spotlight && !s.tag_ui.spotlight_started {
+        s.tag_ui.spotlight_started = true
+        let _ = CpTags.discover_spotlight_start()
+    }
+}
+
+pub fn tags_drain_discovery(mut s: AppState) -> bool needs { std.sys.Fs, CpTags } {
+    if !s.tag_ui.native_ready || s.tag_ui.spotlight_done { return false }
+    let buf = std.Vec.zeroed_u8(16384u64)
+    let rc = CpTags.discover_spotlight_poll(mut buf.view_of_mut())
+    if rc > 0 {
+        s.tag_ui.spotlight_done = true
+        let raw = std.text.from_utf8_lossy(buf.view_of()[..rc.to_u64()])
+        if tags_merge_discovered(mut s.settings, raw) {
+            persist_settings(s)
+            s.win_mgr.dirty_all_windows = true
+            s.settings_win.needs_sync = true
+            return true
+        }
+    }
+    false
+}
+
+/// Syncs dynamic unified tags into the native toolbar Tags menu (only when list changes).
+pub fn tags_sync_toolbar(mut s: AppState, cg_wid: i32) needs { CpGlass } {
+    let spec = tags_toolbar_spec(s)
+    let sig = "${cg_wid}:${spec}"
+    if s.tag_ui.last_toolbar_tags_sig != sig {
+        s.tag_ui.last_toolbar_tags_sig = sig
+        let sb = std.bytes.of_str(spec)
+        let _ = CpGlass.set_tag_defs(cg_wid, sb.view_of())
+    }
+    if s.tag_ui.pending_show_toolbar_tags {
+        s.tag_ui.pending_show_toolbar_tags = false
+        s.tag_ui.toolbar_tags_cg_wid = CpGlass.show_tags_popover(cg_wid)
+    }
+    if std.mem.take(mut s.tag_ui.pending_capture_toolbar_tags_path) is .Some(cp) {
+        let pb = std.bytes.of_str(cp)
+        let _ = CpGlass.capture_tags_popover_png(cg_wid, pb.view_of())
+    }
+}
+
+// ---------- Entry Tag Helpers & Undoable Apply / Remove ----------
+
+pub fn tags_vec_contains_ci(tags: Vec<str>, name: str) -> bool {
+    let low = cp.core.ascii_lower(tag_clean_name(name))
+    if low.is_empty() { return false }
+    for t in tags {
+        if cp.core.ascii_lower(tag_clean_name(t)) == low { return true }
+    }
+    false
+}
+
+priv fn tags_vecs_equal_ci(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for t in a {
+        if !tags_vec_contains_ci(b, t) { return false }
+    }
+    for t in b {
+        if !tags_vec_contains_ci(a, t) { return false }
+    }
+    true
+}
+
+pub fn tags_known_on_path(s: AppState, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for t in store_get_tags(s.db_path, path) {
+        if !tags_vec_contains_ci(out, t) { out.push(t.clone()) }
+    }
+    for pane in s.panes {
+        for ent in pane.entries {
+            if ent.path == path {
+                for t in ent.tags {
+                    if !tags_vec_contains_ci(out, t) { out.push(t.clone()) }
+                }
+            }
+        }
+    }
+    if s.list_cols.meta_cache.lookup(path) is .Some(m) {
+        for t in m.tags {
+            if !tags_vec_contains_ci(out, t) { out.push(t.clone()) }
+        }
+    }
+    out
+}
+
+pub fn tags_update_live_entries(mut s: AppState, path: str, next_tags: Vec<str>) {
+    for pi in 0u64..s.panes.len() {
+        for ei in 0u64..s.panes[pi].entries.len() {
+            if s.panes[pi].entries[ei].path == path {
+                s.panes[pi].entries[ei].tags = next_tags.clone()
+            }
+        }
+    }
+    for ci in 0u64..s.cloud.dir_cache.len() {
+        for ei in 0u64..s.cloud.dir_cache[ci].entries.len() {
+            if s.cloud.dir_cache[ci].entries[ei].path == path {
+                s.cloud.dir_cache[ci].entries[ei].tags = next_tags.clone()
+            }
+        }
+    }
+    let updated = s.list_cols.meta_cache.lookup(path) ?? LazyColMeta {}
+    updated.tags = next_tags.clone()
+    list_cols_meta_put(mut s, path, move updated)
+    let _ = s.list_cols.colmeta_requested_mask.remove(path)
+    if s.list_cols.colmeta_inflight_gen != 0u64 {
+        s.list_cols.colmeta_gen += 1u64
+        s.list_cols.colmeta_inflight_gen = 0u64
+        s.list_cols.colmeta_inflight_paths.clear()
+    }
+    if !s.search.tag_cache_name.is_empty() || !s.search.tag_cache_entries.is_empty() {
+        s.search.tag_cache_name = ""
+        s.search.tag_cache_entries.clear()
+    }
+}
+
+pub fn tags_applied_on_targets(s: AppState, targets: Vec<str>) -> Vec<(str, bool)> {
+    if targets.is_empty() { return [] }
+    let counts: Map<str, u64> = Map.new()
+    let display: Map<str, str> = Map.new()
+    let order: Vec<str> = []
+    for p in targets {
+        let seen_here: Vec<str> = []
+        for pane in s.panes {
+            for ent in pane.entries {
+                if ent.path == p {
+                    for t in ent.tags {
+                        if !tags_vec_contains_ci(seen_here, t) { seen_here.push(t.clone()) }
+                    }
+                }
+            }
+        }
+        if s.list_cols.meta_cache.lookup(p) is .Some(m) {
+            for t in m.tags {
+                if !tags_vec_contains_ci(seen_here, t) { seen_here.push(t.clone()) }
+            }
+        }
+        for t in seen_here {
+            let low = cp.core.ascii_lower(tag_clean_name(t))
+            if low.is_empty() { continue }
+            let cur = counts.lookup(low) ?? 0u64
+            if cur == 0u64 {
+                order.push(low.clone())
+                display.insert(low.clone(), t.clone())
+            }
+            counts.insert(low, cur + 1u64)
+        }
+    }
+    let out: Vec<(str, bool)> = []
+    for low in order {
+        let cnt = counts.lookup(low) ?? 0u64
+        let nm = display.lookup(low) ?? low.clone()
+        out.push((nm, cnt >= targets.len()))
+    }
+    out
+}
+
+pub fn tags_applied_all(applied: Vec<(str, bool)>, name: str) -> bool {
+    let low = cp.core.ascii_lower(tag_clean_name(name))
+    if low.is_empty() { return false }
+    for (nm, all_on) in applied {
+        if cp.core.ascii_lower(tag_clean_name(nm)) == low {
+            return all_on
+        }
+    }
+    false
+}
+
+pub fn tags_queue_hydrate(mut s: AppState, targets: Vec<str>) needs { std.sys.Fs } {
+    let cap = std.num.min(16u64, targets.len())
+    for i in 0u64..cap {
+        let p = targets[i]
+        if p.is_empty() || is_virtual_finder_path(p) || p.starts_with(workspace_uri_prefix()) {
+            continue
+        }
+        if tags_applied_on_targets(s, [p.clone()]).is_empty() {
+            let db_tags = store_get_tags(s.db_path, p)
+            if !db_tags.is_empty() {
+                tags_update_live_entries(mut s, p, db_tags)
+            }
+        }
+        if !s.tag_ui.pending_disk_hydrate.contains(p) {
+            s.tag_ui.pending_disk_hydrate.push(p.clone())
+        }
+    }
+}
+
+pub fn tags_hydrate_pending_from_disk(mut s: AppState) -> bool needs { std.sys.Fs, CpTags } {
+    if s.tag_ui.pending_disk_hydrate.is_empty() { return false }
+    let paths = std.mem.take(mut s.tag_ui.pending_disk_hydrate)
+    let buf = std.Vec.zeroed_u8(8192u64)
+    let changed = false
+    for p in paths {
+        if p.is_empty() || is_virtual_finder_path(p) || !undo_lstat_exists(p) { continue }
+        let pb = std.bytes.of_str(p)
+        let rc = CpTags.read_raw(pb.view_of(), mut buf.view_of_mut())
+        if rc < 0 { continue }
+        let disk_tags: Vec<str> = []
+        if rc > 0 {
+            let raw = std.text.from_utf8_lossy(buf.view_of()[..rc.to_u64()])
+            for ln in raw.split("\n") {
+                if ln.is_empty() { continue }
+                let cols = ln.split("\t")
+                let nm = tag_clean_name(cols[0u64])
+                if !nm.is_empty() && !tags_vec_contains_ci(disk_tags, nm) {
+                    disk_tags.push(nm)
+                }
+            }
+        }
+        let cur_info = tags_applied_on_targets(s, [p.clone()])
+        let cur_tags: Vec<str> = []
+        for (nm, _) in cur_info { cur_tags.push(nm.clone()) }
+        if !tags_vecs_equal_ci(cur_tags, disk_tags) {
+            store_set_tags(s.db_path, p, disk_tags)
+            tags_update_live_entries(mut s, p, disk_tags)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Applies or removes `tag` across `targets` as a single undoable operation, preserving all unrelated tags.
+pub fn tags_set_on_targets(
+    mut s: AppState,
+    targets: Vec<str>,
+    tag: str,
+    color: u8,
+    add: bool,
+) needs { std.sys.Fs } {
+    let clean = tag_clean_name(tag)
+    if clean.is_empty() || targets.is_empty() { return }
+    let low = cp.core.ascii_lower(clean)
+    let eff_color = if color != TAG_COLOR_NONE { tag_clamp_color(color) } else { tag_color_for_name(s, clean) }
+
+    // If adding a brand-new custom tag, register it in the unified registry so its color & autocomplete persist.
+    if add && tags_lookup(s, clean).is_none() {
+        let _ = tags_registry_add(mut s, clean, eff_color, true, false)
+    }
+
+    let ops: Vec<cp.core.UndoFileOp> = []
+    let touched: Vec<str> = []
+    for p in targets {
+        if !undo_lstat_exists(p) { continue }
+        let prev = tags_known_on_path(s, p)
+        let next: Vec<str> = []
+        if add {
+            for t in prev { next.push(t.clone()) }
+            if !tags_vec_contains_ci(next, clean) { next.push(clean.clone()) }
+        } else {
+            for t in prev {
+                if cp.core.ascii_lower(tag_clean_name(t)) != low { next.push(t.clone()) }
+            }
+        }
+        if prev == next {
+            // Even if memory lacked a Finder-applied disk tag, still enqueue explicit disk removal.
+            if !add {
+                tags_enqueue_single_op(mut s, p, clean, eff_color, false)
+                touched.push(p.clone())
+            }
+            continue
+        }
+        store_set_tags(s.db_path, p, next)
+        tags_update_live_entries(mut s, p, next)
+        tags_enqueue_single_op(mut s, p, clean, eff_color, add)
+        touched.push(p.clone())
+        ops.push(.SetTags { path: p.clone(), prev_tags: prev, next_tags: next })
+    }
+
+    let has_undo = !ops.is_empty()
+    if ops.is_empty() && touched.is_empty() { return }
+    if has_undo {
+        let label = if add {
+            if ops.len() == 1u64 { "Add Tag '${clean}'" } else { "Add Tag '${clean}' (${ops.len()} items)" }
+        } else {
+            if ops.len() == 1u64 { "Remove Tag '${clean}'" } else { "Remove Tag '${clean}' (${ops.len()} items)" }
+        }
+        push_undo(mut s, cp.core.UndoRecord {
+            id: 0u64,
+            label,
+            ops: move ops,
+            created_ns: s.now_ns,
+        })
+        capture_pending_undo_fingerprints(mut s)
+    }
+    if s.cloud.native_ready {
+        for p in touched {
+            let parent = cp.core.path_parent(p)
+            if !parent.is_empty() {
+                cloud_dir_cache_invalidate(mut s, parent)
+            }
+        }
+    }
+    cloud_invalidate_path_icons(mut s, touched)
+    refresh_all_panes(mut s)
+    let toast = if add {
+        if targets.len() == 1u64 { "Tagged '${clean}'" } else { "Tagged ${targets.len()} items '${clean}'" }
+    } else {
+        if targets.len() == 1u64 { "Removed '${clean}' tag" } else { "Removed '${clean}' tag from ${targets.len()} items" }
+    }
+    push_toast(mut s, toast, has_undo)
+}
+
+priv fn tags_resolve_popover_targets(s: AppState, paths: Vec<str>) -> Vec<str> {
+    if !paths.is_empty() {
+        return paths.clone()
+    }
+    let sel = active_pane_selected(s)
+    if !sel.is_empty() {
+        return sel
+    }
+    []
+}
+
+// ---------- Message Handler ----------
+
+pub fn update_tag_msg(mut s: AppState, move msg: TagMsg) needs { std.sys.Fs } {
+    match move msg {
+        .OpenPopover { paths, x, y } => {
+            close_transient_menus(mut s)
+            let targets = tags_resolve_popover_targets(s, paths)
+            if targets.is_empty() { return }
+            tags_queue_hydrate(mut s, targets)
+            s.tag_ui.popover_open = true
+            s.tag_ui.target_paths = targets
+            s.tag_ui.anchor_x = x
+            s.tag_ui.anchor_y = y
+            s.tag_ui.input_text = ""
+            s.tag_ui.new_tag_color = TAG_COLOR_NONE
+        }
+        .ClosePopover => {
+            s.tag_ui.popover_open = false
+            s.tag_ui.input_text = ""
+            s.tag_ui.target_paths.clear()
+        }
+        .SetPopoverInput(txt) => {
+            s.tag_ui.input_text = txt
+        }
+        .SetPopoverNewColor(c) => {
+            s.tag_ui.new_tag_color = tag_clamp_color(c)
+        }
+        .SubmitPopoverInput => {
+            let clean = tag_clean_name(s.tag_ui.input_text)
+            if clean.is_empty() || s.tag_ui.target_paths.is_empty() { return }
+            let col = match tags_lookup(s, clean) {
+                .Some(td) => td.color
+                .None => s.tag_ui.new_tag_color
+            }
+            let targets = s.tag_ui.target_paths.clone()
+            tags_set_on_targets(mut s, targets, clean, col, true)
+            s.tag_ui.input_text = ""
+            s.tag_ui.new_tag_color = TAG_COLOR_NONE
+        }
+        .ApplyTagToTargets { name, color } => {
+            let targets = s.tag_ui.target_paths.clone()
+            if targets.is_empty() { return }
+            // Toggle behavior when clicking an existing tag row in autocomplete
+            let all_have = for p in targets {
+                if !tags_vec_contains_ci(tags_known_on_path(s, p), name) { break false }
+            } else {
+                true
+            }
+            tags_set_on_targets(mut s, targets, name, color, !all_have)
+        }
+        .RemoveTagFromTargets(name) => {
+            let targets = s.tag_ui.target_paths.clone()
+            if targets.is_empty() { return }
+            tags_set_on_targets(mut s, targets, name, TAG_COLOR_NONE, false)
+        }
+        .RemoveFilesTag { paths, tag } => {
+            if paths.is_empty() { return }
+            tags_set_on_targets(mut s, paths, tag, TAG_COLOR_NONE, false)
+        }
+        .SetCtxHoverTag(hov) => {
+            s.tag_ui.ctx_hover_tag = hov
+        }
+        .ClearCtxHoverTag(name) => {
+            if s.tag_ui.ctx_hover_tag is .Some(cur) && cp.core.ascii_lower(cur) == cp.core.ascii_lower(name) {
+                s.tag_ui.ctx_hover_tag = .None
+            }
+        }
+        .AddRegistryTag { name, color, show_in_sidebar, favorite } => {
+            let _ = tags_registry_add(mut s, name, color, show_in_sidebar, favorite)
+        }
+        .RemoveRegistryTag(name) => {
+            let _ = tags_registry_remove(mut s, name)
+        }
+        .SetRegistryTagColor { name, color } => {
+            let _ = tags_registry_set_color(mut s, name, color)
+        }
+        .SetRegistryTagSidebar { name, visible } => {
+            tags_registry_set_sidebar(mut s, name, visible)
+        }
+        .SetRegistryTagFavorite { name, favorite } => {
+            let _ = tags_registry_set_favorite(mut s, name, favorite)
+        }
+        .SetTintFoldersByTag(enabled) => {
+            s.settings.tint_folders_by_tag = enabled
+            persist_settings(s)
+            s.win_mgr.dirty_all_windows = true
+            s.settings_win.needs_sync = true
+        }
+        .ToolbarPickTag(name) => {
+            let sel = active_pane_selected(s)
+            if !sel.is_empty() {
+                undo_toggle_color_tag(mut s, sel[0].clone(), name)
+                cloud_invalidate_path_icons(mut s, sel)
+            }
+        }
+        .ToolbarOpenPopover => {
+            let sel = active_pane_selected(s)
+            if !sel.is_empty() {
+                close_transient_menus(mut s)
+                tags_queue_hydrate(mut s, sel)
+                s.tag_ui.popover_open = true
+                s.tag_ui.target_paths = sel
+                s.tag_ui.anchor_x = std.num.max(240.0, s.win_w - 310.0)
+                s.tag_ui.anchor_y = 58.0
+                s.tag_ui.input_text = ""
+                s.tag_ui.new_tag_color = TAG_COLOR_NONE
+            }
+        }
+    }
+}
+
+// ---------- Shared Tag Dot / Hollow Ring & Folder Tint Drawing ----------
+
+/// Draws either a solid colored tag dot (`color_idx` 1..7) or Finder's hollow gray ring (`color_idx == 0`).
+pub fn tags_draw_dot(
+    mut v: ui.View<AppMsg>,
+    th: Theme,
+    key: str,
+    color_idx: u8,
+    size: f32,
+    selected: bool,
+    hover_ring: bool,
+) {
+    let c = tag_clamp_color(color_idx)
+    if c == TAG_COLOR_NONE {
+        let ring_col = if selected {
+            ui.Color.with_alpha(th.on_accent, 0.88)
+        } else if th.dark {
+            ui.Color.from_rgb(0x98989du32, 0.92)
+        } else {
+            ui.Color.from_rgb(0x8e8e93u32, 0.92)
+        }
+        let bw: f32 = if size >= 10.0 { 1.5 } else { 1.25 }
+        let st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()),
+            border: .Some(ring_col),
+            hover_border: if hover_ring { .Some(th.text) } else { .None },
+            border_w: bw,
+            corners: .Circle,
+            transition: .Snap,
+        })
+        v.rect(key, ui.Box { style: st, w: ui.Sizing.fixed(size), h: ui.Sizing.fixed(size) })
+    } else {
+        let fill = parse_hex_color(tag_color_hex(c), th.accent)
+        let bdr: Option<ui.Color> = if selected { .Some(ui.Color.with_alpha(th.on_accent, 0.55)) } else { .None }
+        let bw: f32 = if selected || hover_ring { 1.0 } else { 0.0 }
+        let st = v.style(ui.Style {
+            bg: .Some(fill),
+            border: bdr,
+            hover_border: if hover_ring { .Some(th.text) } else { .None },
+            border_w: bw,
+            corners: .Circle,
+            transition: .Snap,
+        })
+        v.rect(key, ui.Box { style: st, w: ui.Sizing.fixed(size), h: ui.Sizing.fixed(size) })
+    }
+}
+
+/// Returns a subtle folder icon tint color when "Tint folders based on tags" is enabled
+/// and the folder has at least one colored tag (color 1..7).
+pub fn tags_folder_tint_color(s: AppState, ent: cp.core.FsEntry) -> Option<ui.Color> {
+    if !s.settings.tint_folders_by_tag || !ent.is_dir || ent.is_app || ent.is_package {
+        return .None
+    }
+    let tags = list_cols_tags_for_entry(s, ent)
+    for t in tags {
+        let c = tag_color_for_name(s, t)
+        if c >= 1u8 && c <= 7u8 {
+            let raw = parse_hex_color(tag_color_hex(c), s.theme.accent)
+            // Blend gently with macOS folder blue/neutral so the tint stays refined and Finder-like.
+            let base = if s.theme.dark { ui.Color.from_rgb(0x64a8f0u32, 1.0) } else { ui.Color.from_rgb(0x52a2f4u32, 1.0) }
+            return .Some(ui.Color.over_srgb(base, raw, 0.78))
+        }
+    }
+    .None
+}
+
+// ---------- Right-Click & Toolbar "Tags…" Popover ----------
+
+priv fn tags_popover_applied_tags(s: AppState) -> Vec<(str, bool)> {
+    tags_applied_on_targets(s, s.tag_ui.target_paths)
+}
+
+pub fn tags_draw_popover(s: AppState, mut v: ui.View<AppMsg>) {
+    if !s.tag_ui.popover_open { return }
+    let th = s.theme
+    let pop_w: f32 = 276.0
+    let pop_h_est: f32 = 310.0
+    let x = std.num.clamp(s.tag_ui.anchor_x, 12.0, std.num.max(12.0, s.win_w - pop_w - 14.0))
+    let y = std.num.clamp(s.tag_ui.anchor_y, 56.0, std.num.max(56.0, s.win_h - pop_h_est - 14.0))
+
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000u32, if th.dark { 0.14 } else { 0.05 })) })
+    let panel_bg = if th.dark { ui.Color.from_rgb(0x26262cu32, 0.97) } else { ui.Color.from_rgb(0xfcfcfdu32, 0.98) }
+    let panel = v.style(ui.Style {
+        bg: .Some(panel_bg),
+        border: .Some(chrome_outer_contour(th)),
+        border_w: 1.0,
+        corners: .Squircle,
+        radius: 12.0,
+        clip_children: true,
+        shadow_blur: 24.0,
+        shadow_dy: 8.0,
+        shadow_alpha: if th.dark { 0.44 } else { 0.18 },
+    })
+
+    let applied = tags_popover_applied_tags(s)
+    let q = tag_clean_name(s.tag_ui.input_text)
+    let q_low = cp.core.ascii_lower(q)
+    let all_defs = tags_all(s)
+    let filtered: Vec<cp.core.TagDef> = []
+    let exact_known = false
+    for td in all_defs {
+        let low = cp.core.ascii_lower(td.name)
+        if low == q_low && !q_low.is_empty() { exact_known = true }
+        if q_low.is_empty() || low.contains(q_low) {
+            filtered.push(td.clone())
+        }
+    }
+
+    let hdr_title = if s.tag_ui.target_paths.len() > 1u64 {
+        "Tags (${s.tag_ui.target_paths.len()} items)"
+    } else if !s.tag_ui.target_paths.is_empty() {
+        "Tags — ${cp.core.clip_str(cp.core.path_basename(s.tag_ui.target_paths[0u64]), 20u64)}"
+    } else {
+        "Tags"
+    }
+
+    v.stack("tags_popover_root", ui.Box { style: scrim, h: ui.Sizing.fill() }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Tag(.ClosePopover))
+        v.key(.Enter, ui.Mods {}, .Tag(.SubmitPopoverInput))
+        v.rect("backdrop", ui.Box { h: ui.Sizing.fill() })
+        v.on_click(.Tag(.ClosePopover))
+
+        v.col("placement", ui.Box { h: ui.Sizing.fill(), pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.col("tags_popover_panel", ui.Box { style: panel, w: ui.Sizing.fixed(pop_w), gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                v.row("hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                    chrome_text_cap(mut v, "title", hdr_title, ui.Sizing.fill(), th.text, 13.0, ui.FACE_SEMIBOLD)
+                    chrome_icon(mut v, th, "close", .X, "", .Tag(.ClosePopover))
+                }
+
+                // Current applied tags strip with remove button (wrapped so every applied tag stays removable)
+                if !applied.is_empty() {
+                    let rows: Vec<Vec<(str, bool)>> = []
+                    let cur_row: Vec<(str, bool)> = []
+                    let cur_w: f32 = 0.0
+                    let max_row_w: f32 = 248.0
+                    for (tname, all_on) in applied {
+                        let est_w = 34.0 + tname.len().to_f32() * 6.5
+                        if !cur_row.is_empty() && cur_w + 4.0 + est_w > max_row_w {
+                            rows.push(cur_row)
+                            cur_row = []
+                            cur_w = 0.0
+                        }
+                        if !cur_row.is_empty() { cur_w += 4.0 }
+                        cur_w += est_w
+                        cur_row.push((tname.clone(), all_on))
+                    }
+                    if !cur_row.is_empty() { rows.push(cur_row) }
+
+                    v.col("applied_wrap", ui.Box { gap: 4.0 }) { mut v =>
+                        for ri in 0u64..rows.len() {
+                            v.row("ap_row_${ri}", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                                for ai in 0u64..rows[ri].len() {
+                                    let (tname, _all_on) = rows[ri][ai]
+                                    let cidx = tag_color_for_name(s, tname)
+                                    let pcol = if cidx == TAG_COLOR_NONE { th.text_muted } else { parse_hex_color(tag_color_hex(cidx), th.accent) }
+                                    let pill_st = v.style(ui.Style {
+                                        bg: .Some(ui.Color.with_alpha(pcol, if th.dark { 0.22 } else { 0.13 })),
+                                        hover_bg: .Some(ui.Color.with_alpha(pcol, if th.dark { 0.34 } else { 0.22 })),
+                                        border: .Some(ui.Color.with_alpha(pcol, 0.38)),
+                                        border_w: 0.75,
+                                        corners: .Capsule,
+                                    })
+                                    v.row("apill_${ri}_${ai}", ui.Box { style: pill_st, w: ui.Sizing.hug(), h: ui.Sizing.fixed(20.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                                        v.on_click(.Tag(.RemoveTagFromTargets(tname.clone())))
+                                        tags_draw_dot(mut v, th, "adot", cidx, 7.0, false, false)
+                                        chrome_text(mut v, "anm", tname.clone(), ui.Sizing.hug(), th.text, 11.0, ui.FACE_MEDIUM)
+                                        chrome_text(mut v, "ax", "×", ui.Sizing.hug(), th.text_muted, 11.0, ui.FACE_MEDIUM)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Tag input field
+                let fld_st = v.style(ui.Style {
+                    bg: .Some(th.field_bg),
+                    border: .Some(th.field_border),
+                    border_w: 1.0,
+                    color: .Some(th.text),
+                    caret_ink: .Some(th.accent),
+                    radius: 7.0,
+                    pad: ui.Insets.xy(8.0, 4.0),
+                    font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+                })
+                v.field("tag_input", "Add tags…", s.tag_ui.input_text, ui.FieldSpec { style: fld_st, h: ui.Sizing.fixed(28.0) }) { move txt =>
+                    AppMsg.Tag(.SetPopoverInput(txt))
+                }
+
+                // Color picker + create button when typing a new custom tag
+                if !q.is_empty() && !exact_known {
+                    v.row("new_tag_bar", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                        v.row("color_picks", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 5.0 }) { mut v =>
+                            let palette = tag_picker_color_order()
+                            for ci in 0u64..palette.len() {
+                                let c = palette[ci]
+                                let picked = s.tag_ui.new_tag_color == c
+                                let wrap_st = v.style(ui.Style {
+                                    bg: if picked { .Some(th.accent_soft) } else { .Some(ui.Color.clear()) },
+                                    border: if picked { .Some(th.accent) } else { .None },
+                                    border_w: if picked { 1.0 } else { 0.0 },
+                                    corners: .Circle,
+                                })
+                                v.row("cp_${ci}", ui.Box { style: wrap_st, w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                                    v.on_click(.Tag(.SetPopoverNewColor(c)))
+                                    tags_draw_dot(mut v, th, "cd", c, 11.0, false, false)
+                                }
+                            }
+                        }
+                        let add_st = v.style(ui.Style {
+                            bg: .Some(th.primary_fill),
+                            color: .Some(th.on_accent),
+                            corners: .Squircle,
+                            radius: 6.0,
+                            pad: ui.Insets.xy(8.0, 3.0),
+                            font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+                        })
+                        v.button_styled("create_apply", "Add", add_st, .Tag(.SubmitPopoverInput))
+                    }
+                }
+
+                let div_st = v.style(ui.Style { bg: .Some(chrome_soft_divider(th)) })
+                v.rect("sep", ui.Box { style: div_st, h: ui.Sizing.fixed(1.0) })
+
+                // Autocomplete tag suggestions list
+                let list_h = std.num.min(182.0, std.num.max(28.0, filtered.len().to_f32() * 26.0))
+                v.scroll("tag_suggestions", ui.Box { h: ui.Sizing.fixed(list_h), gap: 1.0 }) { mut v =>
+                    if filtered.is_empty() {
+                        chrome_text(mut v, "empty_hint", "Press Return to create \"${q}\"", ui.Sizing.fill(), th.text_muted, 11.5, ui.FACE_REGULAR)
+                    } else {
+                        for fi in 0u64..filtered.len() {
+                            let td = filtered[fi]
+                            let is_all = false
+                            let is_some = false
+                            let td_low = cp.core.ascii_lower(td.name)
+                            for (an, all_flag) in applied {
+                                if cp.core.ascii_lower(an) == td_low {
+                                    is_some = true
+                                    is_all = all_flag
+                                    break
+                                }
+                            }
+                            let row_st = v.style(ui.Style {
+                                bg: .Some(ui.Color.clear()),
+                                hover_bg: .Some(th.sidebar_hover),
+                                corners: .Squircle,
+                                radius: 6.0,
+                            })
+                            v.row("sugg_${fi}", ui.Box { style: row_st, h: ui.Sizing.fixed(25.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                                v.on_click(.Tag(.ApplyTagToTargets { name: td.name.clone(), color: td.color }))
+                                tags_draw_dot(mut v, th, "sdot", td.color, 10.0, false, false)
+                                chrome_text_cap(mut v, "snm", td.name.clone(), ui.Sizing.fill(), th.text, 12.5, ui.FACE_REGULAR)
+                                if is_all {
+                                    chrome_text(mut v, "smark", "✓", ui.Sizing.hug(), th.accent, 12.0, ui.FACE_SEMIBOLD)
+                                } else if is_some {
+                                    chrome_text(mut v, "smark", "−", ui.Sizing.hug(), th.text_muted, 12.0, ui.FACE_SEMIBOLD)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Key { key: .Escape, .. } => ui.Reply.Send(.Tag(.ClosePopover)),
+                    .Key { key: .Enter, .. } => ui.Reply.Send(.Tag(.SubmitPopoverInput)),
+                    .Down { button: .Left, .. } => ui.Reply.Take,
+                    _ => ui.Reply.Pass,
+                }
+            }
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Key { key: .Escape, .. } => ui.Reply.Send(.Tag(.ClosePopover)),
+            _ => ui.Reply.Pass,
+        }
+    }
+}
+
+// ---------- QA Server Integration ----------
+
+pub fn tags_append_qa_state(s: AppState, mut w: std.json.Writer) {
+    w.field_u64("tags_registry_count", tags_all(s).len())
+    w.field_u64("tags_favorites_count", tags_favorites(s).len())
+    w.field_bool("tint_folders_by_tag", s.settings.tint_folders_by_tag)
+    w.field_bool("tags_popover_open", s.tag_ui.popover_open)
+    w.field_i64("toolbar_tags_cg_wid", s.tag_ui.toolbar_tags_cg_wid.to_i64())
+    let names: Vec<str> = []
+    for td in tags_all(s) {
+        names.push("${td.name}:${td.color}")
+    }
+    w.field_str("tags_registry", std.text.join(names, ","))
+}
+
+pub fn tags_handle_qa_action(
+    a: str,
+    arg: str,
+    arg2: str,
+    mut s: AppState,
+    mut cmds: ui.Cmds<AppMsg>,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if a == "tag_add_registry" {
+        // arg = name, arg2 = color index (0..7)
+        let c = ((try std.num.parse_u64(arg2.trim())).ok() ?? 0u64).to_u8()
+        update(mut s, .Tag(.AddRegistryTag { name: arg.trim(), color: c, show_in_sidebar: true, favorite: false }), mut cmds)
+        return .Some((true, "tag added to registry"))
+    }
+    if a == "tag_remove_registry" {
+        update(mut s, .Tag(.RemoveRegistryTag(arg.trim())), mut cmds)
+        return .Some((true, "tag removed from registry"))
+    }
+    if a == "tag_set_color" {
+        let c = ((try std.num.parse_u64(arg2.trim())).ok() ?? 0u64).to_u8()
+        update(mut s, .Tag(.SetRegistryTagColor { name: arg.trim(), color: c }), mut cmds)
+        return .Some((true, "tag color updated"))
+    }
+    if a == "tag_set_favorite" {
+        let fav = arg2.trim() != "0" && cp.core.ascii_lower(arg2.trim()) != "false"
+        update(mut s, .Tag(.SetRegistryTagFavorite { name: arg.trim(), favorite: fav }), mut cmds)
+        return .Some((true, "tag favorite updated"))
+    }
+    if a == "set_tint_folders_by_tag" {
+        let en = arg.trim() != "0" && cp.core.ascii_lower(arg.trim()) != "false"
+        update(mut s, .Tag(.SetTintFoldersByTag(en)), mut cmds)
+        return .Some((true, "tint folders by tag updated"))
+    }
+    if a == "open_tags_popover" {
+        let targets: Vec<str> = if !arg.trim().is_empty() { [arg.trim()] } else { active_pane_selected(s) }
+        update(mut s, .Tag(.OpenPopover { paths: targets, x: 420.0, y: 160.0 }), mut cmds)
+        return .Some((true, "tags popover opened"))
+    }
+    if a == "close_tags_popover" {
+        update(mut s, .Tag(.ClosePopover), mut cmds)
+        return .Some((true, "tags popover closed"))
+    }
+    if a == "tags_popover_type" {
+        update(mut s, .Tag(.SetPopoverInput(arg.clone())), mut cmds)
+        return .Some((true, "tags popover input set"))
+    }
+    if a == "tags_popover_submit" {
+        update(mut s, .Tag(.SubmitPopoverInput), mut cmds)
+        return .Some((true, "tags popover submitted"))
+    }
+    if a == "open_toolbar_tags_menu" {
+        s.tag_ui.pending_show_toolbar_tags = true
+        s.win_mgr.dirty_all_windows = true
+        return .Some((true, "toolbar tags menu queued"))
+    }
+    if a == "capture_toolbar_tags_png" {
+        let p = arg.trim()
+        if !p.is_empty() {
+            s.tag_ui.pending_capture_toolbar_tags_path = .Some(p)
+            s.win_mgr.dirty_all_windows = true
+            return .Some((true, "toolbar tags capture queued"))
+        }
+        return .Some((false, "missing path"))
+    }
+    if a == "open_file_ctx_menu" {
+        let p = arg.trim()
+        if !p.is_empty() {
+            s.ctx_menu_open = true
+            s.ctx_menu_sidebar = false
+            s.ctx_menu_path = .Some(p)
+            s.ctx_menu_x = 420.0
+            s.ctx_menu_y = 140.0
+            s.win_mgr.dirty_all_windows = true
+            return .Some((true, "file context menu opened"))
+        }
+        return .Some((false, "missing path"))
+    }
+    .None
+}

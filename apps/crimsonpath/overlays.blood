@@ -1,0 +1,1050 @@
+namespace crimsonpath
+
+priv fn ov_text(s: AppState, mut v: ui.View<AppMsg>, key: str, text: str, pt: f32, ink: ui.Color, face: u8) {
+    let st = md_type(s, mut v, pt, face, ink)
+    v.text_box(key, text, ui.Sizing.fill(), ui.Sizing.hug(), st)
+}
+
+priv fn ov_label(s: AppState, mut v: ui.View<AppMsg>, key: str, text: str) {
+    ov_text(s, mut v, key, text, 11.5, s.theme.text_secondary, ui.FACE_SEMIBOLD)
+}
+
+priv fn ov_copy(s: AppState, mut v: ui.View<AppMsg>, key: str, text: str) {
+    ov_text(s, mut v, key, text, 13.0, s.theme.text_secondary, ui.FACE_REGULAR)
+}
+
+priv fn ov_action_style(s: AppState, mut v: ui.View<AppMsg>, primary: bool, selected: bool) -> ui.StyleId {
+    let th = s.theme
+    v.style(ui.Style {
+        bg: .Some(if primary { th.primary_fill } else if selected { th.accent_soft } else { th.card_alt_bg }),
+        color: .Some(if primary { th.on_accent } else if selected { th.accent_bright } else { th.text }),
+        hover_bg: .Some(if primary { th.accent_bright } else if selected { th.accent.with_alpha(0.22) } else { th.card_hover }),
+        pressed_bg: .Some(if primary { th.primary_fill } else if selected { th.accent.with_alpha(0.30) } else { th.text.with_alpha(0.16) }),
+        border: .Some(if primary { th.on_accent.with_alpha(0.18) } else if selected { th.accent.with_alpha(0.32) } else { th.text.with_alpha(0.13) }),
+        border_w: 0.75,
+        corners: .Capsule,
+        pad: ui.Insets.xy(9.0, 5.0),
+        font: ui.Font.sized(scaled_pt(12.0, s.settings.text_scale), ui.FACE_REGULAR),
+    })
+}
+
+priv fn ov_button(s: AppState, mut v: ui.View<AppMsg>, key: str, label: str, selected: bool, move msg: AppMsg) {
+    let st = ov_action_style(s, mut v, false, selected)
+    v.button_styled(key, label, st, move msg)
+}
+
+priv fn ov_field(s: AppState, mut v: ui.View<AppMsg>, key: str, label: str, value: str, send: (move str) -> AppMsg) {
+    let st = v.style(ui.Style { bg: .Some(s.theme.field_bg), border: .Some(s.theme.field_border), border_w: 1.0,
+        color: .Some(s.theme.text), caret_ink: .Some(s.theme.accent), radius: 8.0, pad: ui.Insets.xy(10.0, 5.0),
+        font: ui.Font.sized(scaled_pt(13.0, s.settings.text_scale), ui.FACE_REGULAR) })
+    v.field(key, label, value, ui.FieldSpec { style: st, h: ui.Sizing.fixed(32.0) }, send)
+}
+
+priv fn ov_footer(s: AppState, mut v: ui.View<AppMsg>, label: str, move cancel: AppMsg, move confirm: AppMsg) {
+    let primary = ov_action_style(s, mut v, true, false)
+    v.row("footer", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+        ov_button(s, mut v, "cancel", "Cancel", false, move cancel)
+        v.button_styled("confirm", label, primary, move confirm)
+    }
+}
+
+priv fn ov_dismiss_msg(key: str) -> AppMsg {
+    match key {
+        "layout_popover" => .ToggleLayoutPopover
+        "peek_modal" => .ClosePeek
+        "search_modal" => .CloseGlobalSearch
+        "about_mac" => .CloseAboutMac
+        "new_folder" => .CloseNewFolderModal
+        "save_layout" => .CloseSaveLayoutModal
+        "new_workspace" => .CloseNewWorkspaceModal
+        "new_bookmark" => .CloseNewBookmarkModal
+        "add_ai_project" => .CloseAddAiProjectModal
+        "smart_clean_confirm" => .CancelCleanConfirm
+        "docker_clean_confirm" => .Pages(.CancelDockerCleanConfirm)
+        "stop_ai_pid_confirm" => .CancelStopAiServer
+        "batch_rename_modal" => .Undo(.CloseBatchRename)
+        "copy_close_warn" => .CopyJob(.DismissCloseWarning)
+        "editor_unsaved_prompt" => .Editor(.UnsavedCancel)
+        "editor_conflict_prompt" => .Editor(.ConflictCancel)
+        _ => .CloseAllOverlays
+    }
+}
+
+priv fn ov_confirm_msg(key: str) -> Option<AppMsg> {
+    match key {
+        "new_folder" => .Some(.ConfirmNewFolder)
+        "save_layout" => .Some(.ConfirmSaveLayout)
+        "new_workspace" => .Some(.ConfirmNewWorkspace)
+        "new_bookmark" => .Some(.ConfirmNewBookmark)
+        "add_ai_project" => .Some(.ConfirmAddAiProject)
+        "batch_rename_modal" => .Some(.Undo(.ConfirmBatchRename))
+        _ => .None
+    }
+}
+
+priv fn ov_shell(s: AppState, mut v: ui.View<AppMsg>, key: str, title: str, width: f32, height: f32, popover: bool, body: (mut ui.View<AppMsg>) -> ()) {
+    let th = s.theme
+    let scrim_a = if popover { if th.dark { 0.14 } else { 0.06 } } else { if th.dark { 0.44 } else { 0.24 } }
+    let veil = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x080810u32, scrim_a)) })
+    let panel_bg = if th.dark { ui.Color.from_rgb(0x222228u32, 0.96) } else { ui.Color.from_rgb(0xfcfcfdu32, 0.97) }
+    let panel = v.style(ui.Style { bg: .Some(panel_bg), border: .Some(chrome_outer_contour(th)), border_w: 1.0,
+        corners: .Squircle, radius: 14.0, clip_children: true, shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: if th.dark { 0.42 } else { 0.18 } })
+    let w = std.num.min(width, std.num.max(220.0, s.win_w - 48.0))
+    let h = if height > 0.0 { ui.Sizing.fixed(std.num.min(height, std.num.max(200.0, s.win_h - 56.0))) } else { ui.Sizing.hug() }
+    let key_panel = key.clone()
+    let key_outer = key.clone()
+    v.stack(key, ui.Box { style: veil, h: ui.Sizing.fill() }) { mut v =>
+        v.key(.Escape, ui.Mods {}, ov_dismiss_msg(key))
+        if ov_confirm_msg(key) is .Some(confirm_msg) {
+            v.key(.Enter, ui.Mods {}, move confirm_msg)
+        }
+        if key == "peek_modal" && s.peek_open { bind_peek_keys(mut v) }
+        v.rect("backdrop", ui.Box { h: ui.Sizing.fill() })
+        v.on_click(ov_dismiss_msg(key))
+        v.col("placement", ui.Box { h: ui.Sizing.fill(), align: if popover { .End } else { .Center }, justify: if popover { .Start } else { .Center }, pad: ui.Insets.xy(16.0, if popover { 56.0 } else { 0.0 }) }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: ui.Sizing.fixed(w), h, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                if !title.is_empty() {
+                    v.row("header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                        ov_text(s, mut v, "title", title, 15.0, s.theme.text, ui.FACE_SEMIBOLD)
+                        chrome_icon(mut v, th, "dismiss", .X, "", ov_dismiss_msg(key))
+                    }
+                }
+                body(mut v)
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Key { key: .Escape, .. } => ui.Reply.Send(ov_dismiss_msg(key_panel)),
+                    .Key { key: .Enter, .. } => match ov_confirm_msg(key_panel) {
+                        .Some(cm) => ui.Reply.Send(move cm)
+                        .None => ui.Reply.Pass
+                    },
+                    .Down { button: .Left, .. } => ui.Reply.Take,
+                    _ => ui.Reply.Pass,
+                }
+            }
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Key { key: .Escape, .. } => ui.Reply.Send(ov_dismiss_msg(key_outer)),
+            _ => ui.Reply.Pass,
+        }
+    }
+}
+
+pub fn draw_overlays(s: AppState, mut v: ui.View<AppMsg>) {
+    if s.layout_popover_open { ov_layout(s, mut v) }
+    if s.peek_open { ov_peek(s, mut v) }
+    if s.search_open { draw_search_sheet(s, mut v) }
+    if s.tidy_open { ov_tidy(s, mut v) }
+    if s.about_mac_open { ov_about(s, mut v) }
+    if s.settings_open { ov_settings(s, mut v) }
+    draw_undo_overlays(s, mut v)
+    devtools_draw_overlays(s, mut v)
+    draw_copy_jobs_overlays(s, mut v)
+    places_draw_overlays(s, mut v)
+    draw_editor_overlays(s, mut v)
+    draw_network_overlays(s, mut v)
+    ov_compact(s, mut v)
+}
+
+priv fn ov_layout_short_label(kind: cp.core.LayoutKind) -> str {
+    match kind {
+        .OnePane => "One Pane"
+        .SideBySide => "Side by Side"
+        .Stacked => "Stacked"
+        .ThreeColumns => "Three Columns"
+        .OneBigTwoSmall => "Main + Two"
+        .FourPanes => "Four Panes"
+    }
+}
+
+priv fn ov_layout(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let in_folder = s.active_tab == .Folder
+    let pane_path = if in_folder { active_pane_path(s) } else { "" }
+    let is_real_dir = in_folder && !pane_path.is_empty() && !is_virtual_finder_path(pane_path)
+    let can_write = device_import_can_offer(s)
+    let sel: Vec<str> = if in_folder { active_pane_selected(s) } else { [] }
+    let has_selection = !sel.is_empty()
+    let primary_sel = if has_selection { sel[0].clone() } else { "" }
+    let in_downloads = in_folder && active_pane_view(s) is .Some(p) && pages_is_downloads_path(s, p.path)
+    let has_clip = can_write && !s.clipboard_paths.is_empty()
+    let fav_tags = tags_favorites(s)
+
+    let main_w = std.num.max(180.0, std.num.min(252.0, s.win_w - 24.0))
+    let main_x = std.num.max(12.0, s.win_w - 14.0 - main_w)
+    let main_y: f32 = 50.0
+    let max_h = std.num.max(120.0, s.win_h - 66.0)
+    let panel = native_menu_panel_style(mut v, th)
+
+    let y_cur: f32 = main_y + 5.0
+    let open_with_y: f32 = main_y + 5.0
+    let sort_by_y: f32 = main_y + 5.0
+    let pane_layout_y: f32 = main_y + 5.0
+    let icon_size_y: f32 = main_y + 5.0
+
+    v.stack("layout_popover", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true }), h: ui.Sizing.fill() }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .ToggleLayoutPopover)
+        v.rect("dismiss", ui.Box { h: ui.Sizing.fill() })
+        v.on_click(.ToggleLayoutPopover)
+
+        v.col("placement", ui.Box { h: ui.Sizing.fill(), pad: ui.Insets { left: main_x, top: main_y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.col("menu", ui.Box { style: panel, w: ui.Sizing.fixed(main_w), h: ui.Sizing.hug(), max_h, pad: ui.Insets.xy(5.0, 5.0) }) { mut v =>
+                v.scroll("layout_scroll", ui.Box { h: ui.Sizing.hug(), max_h: std.num.max(100.0, max_h - 10.0) }) { mut v =>
+                    let has_prev = false
+
+                    // Primary Actions
+                    if can_write {
+                        native_menu_row(s, mut v, "new_folder", "New Folder", false, "⇧⌘N", false, true, .OpenNewFolderModal)
+                        y_cur += 24.0
+                        has_prev = true
+                    }
+                    if has_selection {
+                        native_menu_row(s, mut v, "open_sel", "Open", false, "", false, true, .ActivateEntry { pane: s.active_pane_idx, path: primary_sel.clone() })
+                        y_cur += 24.0
+                        open_with_y = y_cur
+                        native_menu_submenu_row(s, mut v, "open_with_sub", "Open With", 4u8)
+                        y_cur += 24.0
+                        has_prev = true
+                    }
+                    if has_clip {
+                        let clip_cnt = s.clipboard_paths.len()
+                        let paste_lbl = if clip_cnt == 1u64 { "Paste Item" } else { "Paste ${clip_cnt} Items" }
+                        native_menu_row(s, mut v, "paste_items", paste_lbl, false, "⌘V", false, true, .PasteIntoActive)
+                        y_cur += 24.0
+                        has_prev = true
+                    }
+
+                    // Selection File Actions & Inline Tag Dots
+                    if has_selection {
+                        if has_prev {
+                            native_menu_sep(mut v, th, "sep_trash_top")
+                            y_cur += 9.0
+                        }
+                        native_menu_row(s, mut v, "move_trash", "Move to Trash", false, "⌘⌫", true, true, .TrashSelected)
+                        y_cur += 24.0
+                        native_menu_sep(mut v, th, "sep_trash_bot")
+                        y_cur += 9.0
+
+                        native_menu_row(s, mut v, "get_info", "Get Info", false, "⌘I", false, true, .OpenGetInfo { paths: sel.clone() })
+                        y_cur += 24.0
+                        if sel.len() >= 2u64 {
+                            native_menu_row(s, mut v, "rename_sel", "Rename ${sel.len()} Items…", false, "", false, true, .Undo(.OpenBatchRename))
+                        } else {
+                            native_menu_row(s, mut v, "rename_sel", "Rename", false, "", false, true, .BeginRename(primary_sel.clone()))
+                        }
+                        y_cur += 24.0
+                        let comp_lbl = if sel.len() >= 2u64 {
+                            "Compress ${sel.len()} Items"
+                        } else {
+                            "Compress “${native_menu_clip(cp.core.path_basename(primary_sel), 16u64)}”"
+                        }
+                        native_menu_row(s, mut v, "compress_sel", comp_lbl, false, "", false, true, .OpenWith(.CompressPaths(sel.clone())))
+                        y_cur += 24.0
+                        native_menu_row(s, mut v, "duplicate_sel", "Duplicate", false, "⌘D", false, true, .DuplicateSelected)
+                        y_cur += 24.0
+                        native_menu_row(s, mut v, "alias_sel", "Make Alias", false, "", false, true, .MakeAliasSelected)
+                        y_cur += 24.0
+                        native_menu_row(s, mut v, "quick_look", "Quick Look", false, "Space", false, true, .OpenPeek(primary_sel.clone()))
+                        y_cur += 24.0
+                        native_menu_row(s, mut v, "copy_sel", "Copy", false, "⌘C", false, true, .CopySelected)
+                        y_cur += 24.0
+                        native_menu_row(s, mut v, "share_sel", "Share…", false, "", false, true, .Cloud(.ShareItem { path: primary_sel.clone(), x: std.num.max(240.0, s.win_w - 220.0), y: 120.0 }))
+                        y_cur += 24.0
+
+                        native_menu_sep(mut v, th, "sep_tags")
+                        y_cur += 9.0
+                        if !fav_tags.is_empty() {
+                            native_menu_tag_dots_row(s, mut v, sel.clone(), primary_sel.clone())
+                            y_cur += 24.0
+                        }
+                        native_menu_row(s, mut v, "tags_sel", "Tags…", false, "", false, true, .Tag(.ToolbarOpenPopover))
+                        y_cur += 24.0
+                        has_prev = true
+                    } else if is_real_dir {
+                        if has_prev {
+                            native_menu_sep(mut v, th, "sep_dir_info")
+                            y_cur += 9.0
+                        }
+                        native_menu_row(s, mut v, "get_info_dir", "Get Info", false, "⌘I", false, true, .OpenGetInfo { paths: [pane_path.clone()] })
+                        y_cur += 24.0
+                        has_prev = true
+                    }
+
+                    // View, Sorting & Multi-Pane Layout
+                    if has_prev {
+                        native_menu_sep(mut v, th, "sep_view")
+                        y_cur += 9.0
+                    }
+                    if in_folder && active_pane_view(s) is .Some(pane) {
+                        let is_grouped = pane.view_mode == .GroupByKind || pane.view_mode == .GroupByDate
+                        let ungrouped_mode: cp.core.ViewMode = if s.settings.default_view == .Grid { .Grid } else { .List }
+                        let next_mode: cp.core.ViewMode = if is_grouped { ungrouped_mode } else { .GroupByKind }
+                        native_menu_row(s, mut v, "use_groups", "Use Groups", is_grouped, "", false, true, .SetPaneViewMode { pane: s.active_pane_idx, mode: next_mode })
+                        y_cur += 24.0
+                        sort_by_y = y_cur
+                        native_menu_submenu_row(s, mut v, "sort_by_sub", "Sort By", 1u8)
+                        y_cur += 24.0
+                    }
+                    pane_layout_y = y_cur
+                    native_menu_submenu_row(s, mut v, "pane_layout_sub", "Pane Layout", 2u8)
+                    y_cur += 24.0
+                    icon_size_y = y_cur
+                    native_menu_submenu_row(s, mut v, "icon_size_sub", "Icon Size", 3u8)
+                    y_cur += 24.0
+                    native_menu_row(s, mut v, "toggle_hidden", "Show Hidden Files", s.settings.show_hidden, "⇧⌘.", false, true, .ToggleShowHidden)
+                    y_cur += 24.0
+                    native_menu_row(s, mut v, "toggle_inspector", "Inspector", s.inspector_open, "⌥⌘I", false, true, .ToggleInspector)
+                    y_cur += 24.0
+
+                    if in_downloads {
+                        native_menu_sep(mut v, th, "sep_downloads")
+                        y_cur += 9.0
+                        native_menu_row(s, mut v, "toggle_dl_space", "Storage Overview", s.dl_space_panel_open, "", false, true, .Pages(.ToggleDownloadsSpacePanel))
+                        y_cur += 24.0
+                        native_menu_row(s, mut v, "tidy_dl", "Tidy Downloads…", false, "", false, true, .OpenTidyDownloads)
+                        y_cur += 24.0
+                    }
+
+                    // Developer Tools, Continuity Camera & Preferences
+                    native_menu_sep(mut v, th, "sep_prefs")
+                    y_cur += 9.0
+                    if in_folder {
+                        let term_lbl = "Open in ${native_menu_clip(devtools_terminal_label(s), 18u64)}"
+                        let ed_lbl = "Open in ${native_menu_clip(devtools_editor_label(s), 18u64)}"
+                        native_menu_row(s, mut v, "open_terminal", term_lbl, false, "", false, true, .Devtools(.OpenInTerminal(.None)))
+                        y_cur += 24.0
+                        native_menu_row(s, mut v, "open_editor", ed_lbl, false, "", false, true, .Devtools(.OpenInEditor(.None)))
+                        y_cur += 24.0
+                    }
+                    native_menu_row(s, mut v, "customize_toolbar", "Customize Toolbar…", false, "", false, true, .OpenCustomizeToolbar)
+                    y_cur += 24.0
+                    native_menu_row(s, mut v, "open_settings", "Settings…", false, "⌘,", false, true, .OpenSettings)
+                    y_cur += 24.0
+                    if can_write {
+                        let import_anchor_y = std.num.clamp(y_cur, main_y, std.num.max(main_y, s.win_h - 40.0))
+                        device_import_draw_layout_row(s, main_x, import_anchor_y, mut v)
+                    }
+                }
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Key { key: .Escape, .. } => .Send(.ToggleLayoutPopover),
+                    .Down { button: .Left, .. } => .Take,
+                    .Down { button: .Right, .. } => .Take,
+                    .Up { button: .Right } => .Take,
+                    _ => .Pass,
+                }
+            }
+        }
+
+        // Cascading submenu rendered to the LEFT of the main menu
+        let active_sub: u8 = match s.layout_submenu {
+            1u8 if in_folder && active_pane_view(s).is_some() => 1u8
+            2u8 => 2u8
+            3u8 => 3u8
+            4u8 if has_selection => 4u8
+            _ => 0u8
+        }
+        if active_sub != 0u8 {
+            let trig_y = match active_sub {
+                1u8 => sort_by_y
+                2u8 => pane_layout_y
+                3u8 => icon_size_y
+                _ => open_with_y
+            }
+            ov_layout_submenu(s, active_sub, main_x, trig_y, panel, sel, primary_sel, mut v)
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Key { key: .Escape, .. } => .Send(.ToggleLayoutPopover),
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn ov_layout_submenu(
+    s: AppState,
+    sub_id: u8,
+    main_x: f32,
+    trigger_y: f32,
+    panel: ui.StyleId,
+    sel: Vec<str>,
+    primary_sel: str,
+    mut v: ui.View<AppMsg>,
+) {
+    let th = s.theme
+    let ow_files: Vec<str> = if sub_id == 4u8 { openwith_file_menu_targets(s) } else { [] }
+    let ow_key = if !ow_files.is_empty() { std.text.join(ow_files, "\n") } else { "" }
+    let ow_has_cached = !ow_files.is_empty() && s.preview.openwith_cache_key == ow_key && !s.preview.openwith_cache_apps.is_empty()
+
+    let raw_w: f32 = match sub_id {
+        1u8 => 188.0
+        2u8 => 236.0
+        3u8 => 152.0
+        _ => 232.0
+    }
+    let est_h: f32 = match sub_id {
+        1u8 => 9.0 * 24.0 + 9.0 + 10.0
+        2u8 => {
+            let saved_extra = if s.saved_layouts.is_empty() { 0.0 } else { 9.0 + s.saved_layouts.len().to_f32() * 24.0 }
+            8.0 * 24.0 + 9.0 + 10.0 + saved_extra
+        }
+        3u8 => 3.0 * 24.0 + 10.0
+        _ => {
+            if !ow_files.is_empty() {
+                let app_rows: u64 = if ow_has_cached {
+                    s.preview.openwith_cache_apps.len()
+                } else if openwith_offers_builtin_editor(ow_files) {
+                    2u64
+                } else {
+                    1u64
+                }
+                (app_rows + 2u64).to_f32() * 24.0 + 18.0 + 10.0
+            } else {
+                4.0 * 24.0 + 9.0 + 10.0
+            }
+        }
+    }
+
+    let sub_w = std.num.min(raw_w, std.num.max(140.0, main_x - 16.0))
+    let sub_x = std.num.max(12.0, main_x - 4.0 - sub_w)
+    let sub_max_h = std.num.max(100.0, s.win_h - 66.0)
+    let capped_h = std.num.min(est_h, sub_max_h)
+    let sub_y = std.num.clamp(trigger_y - 5.0, 50.0, std.num.max(50.0, s.win_h - capped_h - 16.0))
+
+    v.col("submenu_placement", ui.Box { h: ui.Sizing.fill(), pad: ui.Insets { left: sub_x, top: sub_y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.col("submenu", ui.Box { style: panel, w: ui.Sizing.fixed(sub_w), h: ui.Sizing.hug(), max_h: sub_max_h, pad: ui.Insets.xy(5.0, 5.0) }) { mut v =>
+            v.scroll("submenu_scroll", ui.Box { h: ui.Sizing.hug(), max_h: std.num.max(80.0, sub_max_h - 10.0) }) { mut v =>
+                if sub_id == 1u8 {
+                    if active_pane_view(s) is .Some(pane) {
+                        let keys: Vec<(str, str, cp.core.SortKey)> = [
+                            ("sort_name", "Name", .Name),
+                            ("sort_kind", "Kind", .Kind),
+                            ("sort_mod", "Date Modified", .DateModified),
+                            ("sort_created", "Date Created", .DateCreated),
+                            ("sort_added", "Date Added", .DateAdded),
+                            ("sort_size", "Size", .Size),
+                            ("sort_tags", "Tags", .Tags),
+                        ]
+                        for (k, lbl, sk) in keys {
+                            let is_cur = pane.sort_key == sk
+                            let msg: AppMsg = if is_cur { .ToggleLayoutPopover } else { .SetPaneSort { pane: s.active_pane_idx, key: sk } }
+                            native_menu_row(s, mut v, k, lbl, is_cur, "", false, false, move msg)
+                        }
+                        native_menu_sep(mut v, th, "sort_dir_sep")
+                        native_menu_row(s, mut v, "sort_asc", "Ascending", pane.sort_asc, "", false, false, .SetPaneSortAsc { pane: s.active_pane_idx, asc: true })
+                        native_menu_row(s, mut v, "sort_desc", "Descending", !pane.sort_asc, "", false, false, .SetPaneSortAsc { pane: s.active_pane_idx, asc: false })
+                    }
+                } else if sub_id == 2u8 {
+                    let kinds: Vec<cp.core.LayoutKind> = [.OnePane, .SideBySide, .Stacked, .ThreeColumns, .OneBigTwoSmall, .FourPanes]
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.clear()),
+                        hover_bg: .Some(th.accent),
+                        radius: 6.0,
+                        clip_children: true,
+                    })
+                    let chk_st = v.style(ui.Style {
+                        color: .Some(th.text),
+                        hover_color: .Some(th.on_accent),
+                        inherit_hover: true,
+                    })
+                    let lbl_st = v.style(ui.Style {
+                        color: .Some(th.text),
+                        hover_color: .Some(th.on_accent),
+                        inherit_hover: true,
+                        text_trim: .Cap,
+                        text_align: .Some(.Left),
+                        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+                    })
+                    let kbd_st = v.style(ui.Style {
+                        color: .Some(th.text_muted),
+                        hover_color: .Some(th.on_accent.with_alpha(0.86)),
+                        inherit_hover: true,
+                        text_trim: .Cap,
+                        text_align: .Some(.Right),
+                        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+                    })
+                    for i in 0u64..kinds.len() {
+                        let kind = kinds[i]
+                        let chosen = kind == s.layout_kind
+                        let short_lbl = ov_layout_short_label(kind)
+                        let hint = tabs_layout_shortcut_hint(kind)
+                        v.row("arrangement_${i}", ui.Box { style: row_st, h: ui.Sizing.fixed(24.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 2.0) }) { mut v =>
+                            v.on_click(.SetLayoutKind(kind))
+                            v.row("lead", ui.Box { w: ui.Sizing.fixed(14.0), h: ui.Sizing.fixed(14.0), align: .Center, justify: .Center }) { mut v =>
+                                if chosen {
+                                    v.system_symbol_styled("chk", icon_symbol(.Check), 12.0, 11.0, ui.FACE_SEMIBOLD, ui.IconTint.StyleInk, chk_st)
+                                }
+                            }
+                            ov_layout_icon(s, mut v, kind, chosen)
+                            v.text_box("lbl", short_lbl, ui.Sizing.fill(), ui.Sizing.hug(), lbl_st)
+                            v.text("kbd", hint, kbd_st)
+                        }
+                        v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "${short_lbl}, ${hint}")
+                    }
+                    native_menu_sep(mut v, th, "layout_ops_sep")
+                    tabs_draw_swap_panes_button(s, mut v)
+                    native_menu_row(s, mut v, "save_layout", "Save Current Layout…", false, "", false, false, .OpenSaveLayoutModal)
+                    if !s.saved_layouts.is_empty() {
+                        native_menu_sep(mut v, th, "saved_sep")
+                        let del_hit_st = v.style(ui.Style {
+                            bg: .Some(ui.Color.clear()),
+                            hover_bg: .Some(th.on_accent.with_alpha(0.22)),
+                            corners: .Circle,
+                        })
+                        let del_vis_st = v.style(ui.Style {
+                            opacity: 0.0,
+                            hover_opacity: .Some(1.0),
+                            inherit_hover: true,
+                        })
+                        for layout in s.saved_layouts {
+                            let sname = native_menu_clip(layout.name, 20u64)
+                            v.row("saved_${layout.id}", ui.Box { style: row_st, h: ui.Sizing.fixed(24.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 2.0) }) { mut v =>
+                                v.row("lead", ui.Box { w: ui.Sizing.fixed(14.0), h: ui.Sizing.fixed(14.0) }) { _ => () }
+                                v.text_box("lbl", sname, ui.Sizing.fill(), ui.Sizing.hug(), lbl_st)
+                                v.stack("del_slot", ui.Box { w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(18.0) }) { mut v =>
+                                    v.row("delete", ui.Box { style: del_hit_st, w: ui.Sizing.fill(), h: ui.Sizing.fill() }) { mut v =>
+                                        v.on_click(.DeleteSavedLayout(layout.id))
+                                    }
+                                    v.col("del_icon", ui.Box { style: del_vis_st, w: ui.Sizing.fill(), h: ui.Sizing.fill(), align: .Center, justify: .Center }) { mut v =>
+                                        v.decorative()
+                                        icon_view_weighted(mut v, "x", .X, 11.0, 9.0, ui.FACE_SEMIBOLD, th.on_accent.with_alpha(0.90))
+                                    }
+                                }
+                            }
+                            v.on_click(.OpenSavedLayout(layout.id))
+                        }
+                    }
+                } else if sub_id == 3u8 {
+                    native_menu_row(s, mut v, "icon_sm", "Small", s.settings.icon_scale == .Small, "", false, false, .SettingsTidy(.SetIconScale(.Small)))
+                    native_menu_row(s, mut v, "icon_md", "Medium", s.settings.icon_scale == .Medium, "", false, false, .SettingsTidy(.SetIconScale(.Medium)))
+                    native_menu_row(s, mut v, "icon_lg", "Large", s.settings.icon_scale == .Large, "", false, false, .SettingsTidy(.SetIconScale(.Large)))
+                } else if sub_id == 4u8 {
+                    if !ow_files.is_empty() {
+                        if ow_has_cached {
+                            let total_apps = s.preview.openwith_cache_apps.len()
+                            for ai in 0u64..total_apps {
+                                let (albl, apath, is_def) = s.preview.openwith_cache_apps[ai]
+                                native_menu_row(s, mut v, "ow_app_${ai}", native_menu_clip(albl, 24u64), false, "", false, false, .OpenWith(.LaunchApp { paths: ow_files.clone(), app_spec: apath.clone(), kind: 0 }))
+                                if is_def && ai + 1u64 < total_apps {
+                                    native_menu_sep(mut v, th, "ow_def_sep")
+                                }
+                            }
+                        } else {
+                            native_menu_row(s, mut v, "ow_default", "Default Application", false, "", false, false, .OpenWith(.LaunchApp { paths: ow_files.clone(), app_spec: "", kind: 0 }))
+                            if openwith_offers_builtin_editor(ow_files) {
+                                native_menu_sep(mut v, th, "ow_ed_sep")
+                                native_menu_row(s, mut v, "ow_builtin", "CrimsonPath Editor", false, "", false, false, .OpenWith(.LaunchApp { paths: ow_files.clone(), app_spec: "crimsonpath://editor", kind: 0 }))
+                            }
+                        }
+                        native_menu_sep(mut v, th, "ow_more_sep")
+                        native_menu_row(s, mut v, "ow_store", "App Store…", false, "", false, false, .OpenWith(.LaunchApp { paths: ow_files.clone(), app_spec: "", kind: 1 }))
+                        native_menu_row(s, mut v, "ow_other", "Other…", false, "", false, false, .OpenWith(.LaunchApp { paths: ow_files.clone(), app_spec: "", kind: 2 }))
+                    } else if !sel.is_empty() {
+                        native_menu_row(s, mut v, "ow_dir_cp", "CrimsonPath (default)", false, "", false, false, .ActivateEntry { pane: s.active_pane_idx, path: primary_sel.clone() })
+                        native_menu_sep(mut v, th, "ow_dir_sep")
+                        native_menu_row(s, mut v, "ow_dir_term", native_menu_clip(devtools_terminal_label(s), 22u64), false, "", false, false, .Devtools(.OpenInTerminal(.Some(primary_sel.clone()))))
+                        native_menu_row(s, mut v, "ow_dir_ed", native_menu_clip(devtools_editor_label(s), 22u64), false, "", false, false, .Devtools(.OpenInEditor(.Some(primary_sel.clone()))))
+                        native_menu_row(s, mut v, "ow_dir_finder", "Finder", false, "", false, false, .RevealInFinder(primary_sel.clone()))
+                    }
+                }
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Key { key: .Escape, .. } => .Send(.ToggleLayoutPopover),
+                .Down { button: .Left, .. } => .Take,
+                .Down { button: .Right, .. } => .Take,
+                .Up { button: .Right } => .Take,
+                _ => .Pass,
+            }
+        }
+    }
+}
+
+priv fn ov_layout_icon(s: AppState, mut v: ui.View<AppMsg>, kind: cp.core.LayoutKind, selected: bool) {
+    let th = s.theme
+    let pane = v.style(ui.Style {
+        bg: .Some(if selected { th.accent.with_alpha(0.22) } else { th.text_secondary.with_alpha(0.14) }),
+        hover_bg: .Some(th.on_accent.with_alpha(0.26)),
+        border: .Some(if selected { th.accent } else { th.text_secondary.with_alpha(0.68) }),
+        hover_border: .Some(th.on_accent),
+        border_w: 1.0,
+        radius: 1.5,
+        inherit_hover: true,
+    })
+    let cols: Vec<ui.GridTrack> = match kind {
+        .OnePane | .Stacked => [.Fr { n: 1.0 }],
+        .ThreeColumns => [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }],
+        .OneBigTwoSmall => [.Fr { n: 1.5 }, .Fr { n: 1.0 }],
+        _ => [.Fr { n: 1.0 }, .Fr { n: 1.0 }],
+    }
+    v.grid("mini_grid", ui.Box { w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(12.0), gap: 2.0 }, cols.view_of()) { mut v =>
+        let count = if kind == .OneBigTwoSmall { 2u64 } else { cp.core.LayoutKind.pane_count(kind) }
+        for i in 0u64..count {
+            if kind == .OneBigTwoSmall && i == 1u64 {
+                v.col("small_pair", ui.Box { gap: 2.0 }) { mut v =>
+                    v.rect("top", ui.Box { style: pane, h: ui.Sizing.fixed(5.0) })
+                    v.rect("bottom", ui.Box { style: pane, h: ui.Sizing.fixed(5.0) })
+                }
+            } else {
+                v.rect("pane_${i}", ui.Box { style: pane, h: ui.Sizing.fixed(if kind == .Stacked || kind == .FourPanes { 5.0 } else { 12.0 }) })
+            }
+        }
+    }
+}
+
+priv fn ov_peek(s: AppState, mut v: ui.View<AppMsg>) {
+    if preview_uses_ql(s) {
+        draw_ql_peek_modal(s, mut v)
+        return
+    }
+    let category = match s.peek_entry { .Some(entry) => entry.category, .None => cp.core.FileCategory.Other }
+    let modal_h: f32 = if category == .Archive || category == .Folder {
+        // Count grouped header rows so nested folder headers never push rows into clipped scrollbars
+        let headers_seen: Vec<str> = []
+        let row_cnt: u64 = s.peek_archive_entries.len()
+        for raw in s.peek_archive_entries {
+            let parts = raw.split("  (")
+            let name_part = if parts.len() >= 1u64 { parts[0].clone() } else { raw.clone() }
+            if (try name_part.find("/")) is .Ok(sl) {
+                let grp = name_part[..sl].clone()
+                if !headers_seen.contains(grp) {
+                    headers_seen.push(grp)
+                    row_cnt += 1u64
+                }
+            }
+        }
+        let min_h = if s.peek_info_expanded { 340.0 } else { 235.0 }
+        std.num.min(460.0, std.num.max(min_h, 138.0 + row_cnt.to_f32() * 32.0))
+    } else if category == .Image {
+        let key = "peek:${s.peek_path}"
+        let room = std.num.min(870.0, s.win_w - 84.0) - (if s.peek_info_expanded { 224.0 } else { 0.0 })
+        let max_w = std.num.max(120.0, room - 24.0)
+        let max_h = std.num.max(120.0, std.num.min(480.0, s.win_h - 190.0))
+        let img_h: f32 = if s.image_dims.lookup(key) is .Some((iw, ih)) && iw > 0u32 && ih > 0u32 {
+            let scale = std.num.min(2.0, std.num.min(max_w / iw.to_f32(), max_h / ih.to_f32()))
+            ih.to_f32() * scale
+        } else {
+            200.0
+        }
+        let min_h = if s.peek_info_expanded { 376.0 } else { 260.0 }
+        std.num.min(620.0, std.num.max(min_h, img_h + 150.0))
+    } else {
+        640.0
+    }
+    ov_shell(s, mut v, "peek_modal", "", 920.0, modal_h, false) { mut v =>
+        v.row("peek_header", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            ov_text(s, mut v, "filename", cp.core.path_basename(s.peek_path), 15.0, s.theme.text, ui.FACE_SEMIBOLD)
+            chrome_icon(mut v, s.theme, "previous", .ChevronLeft, "", .PeekStep(-1i8))
+            chrome_icon(mut v, s.theme, "next", .ChevronRight, "", .PeekStep(1i8))
+            ov_button(s, mut v, "info", "Info", s.peek_info_expanded, .PeekToggleInfo)
+            ov_button(s, mut v, "external", "Open Externally", false, .OpenExternally(s.peek_path.clone()))
+            chrome_icon(mut v, s.theme, "close", .X, "", .ClosePeek)
+        }
+        md_rule(s, mut v, "separator")
+        v.row("peek_body", ui.Box { h: ui.Sizing.fill(), gap: 12.0 }) { mut v =>
+            v.scroll("preview", ui.Box { w: ui.Sizing.fill(), h: ui.Sizing.fill(), gap: 6.0 }) { mut v =>
+                match category {
+                    .Image => {
+                        let room = std.num.min(870.0, s.win_w - 84.0) - (if s.peek_info_expanded { 224.0 } else { 0.0 })
+                        let max_w = std.num.max(120.0, room - 24.0)
+                        let max_h = std.num.max(120.0, std.num.min(480.0, s.win_h - 190.0))
+                        let key = "peek:${s.peek_path}"
+                        if s.image_ids.lookup(key) is .Some(id) && s.image_dims.lookup(key) is .Some((iw, ih)) && iw > 0u32 && ih > 0u32 {
+                            let scale = std.num.min(2.0, std.num.min(max_w / iw.to_f32(), max_h / ih.to_f32()))
+                            let zoom_pct = (scale * 100.0 + 0.5).to_u64()
+                            let frame = v.style(ui.Style { bg: .Some(s.theme.card_alt_bg), border: .Some(s.theme.hairline), border_w: 1.0, radius: 12.0 })
+                            let img_st = v.style(ui.Style { radius: 8.0 })
+                            v.col("peek_center", ui.Box { w: ui.Sizing.fill(), h: ui.Sizing.fill(), align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                                v.col("img_frame", ui.Box { style: frame, pad: ui.Insets.all(10.0), align: .Center, justify: .Center }) { mut v =>
+                                    v.image_styled("image", ui.Size { w: iw.to_f32() * scale, h: ih.to_f32() * scale }, id, img_st)
+                                }
+                                let zoom_st = md_type(s, mut v, 11.0, ui.FACE_REGULAR, s.theme.text_muted)
+                                v.text("zoom", "${iw} × ${ih} px · ${zoom_pct}% zoom", zoom_st)
+                            }
+                        } else {
+                            ov_copy(s, mut v, "unavailable", "Image preview unavailable.")
+                        }
+                    }
+                    .Pdf => {
+                        ov_label(s, mut v, "pages", "PDF · ${s.peek_pdf_pages} pages")
+                        ov_copy(s, mut v, "extracted", if s.peek_pdf_text.is_empty() { "No extractable text." } else { s.peek_pdf_text.clone() })
+                    }
+                    .Archive | .Folder => {
+                        let listing_lbl = if category == .Folder {
+                            let shown = s.peek_archive_entries.len()
+                            let total = std.num.max(shown, s.preview.peek_folder_total)
+                            if total > shown { "Contents (${shown} of ${total})" } else { "Contents (${total})" }
+                        } else {
+                            "Archive Contents (${s.peek_archive_entries.len()})"
+                        }
+                        ov_label(s, mut v, "listing", listing_lbl)
+                        if s.peek_archive_entries.is_empty() { ov_copy(s, mut v, "empty", "No entries to preview.") }
+                        let right_st = v.style(ui.Style { color: .Some(s.theme.text_muted), text_align: .Some(.Right), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+                        let name_st = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+                        let hdr_st = v.style(ui.Style { color: .Some(s.theme.accent_bright), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+                        let shown_groups: Vec<str> = []
+                        for i in 0u64..s.peek_archive_entries.len() {
+                            let raw = s.peek_archive_entries[i]
+                            let parts = raw.split("  (")
+                            let name_part = if parts.len() >= 2u64 { parts[0].clone() } else { raw.clone() }
+                            let size_part = if parts.len() >= 2u64 {
+                                let tail = parts[1].clone()
+                                if tail.ends_with(")") && tail.len() > 1u64 { tail[0u64..(tail.len() - 1u64)].clone() } else { tail }
+                            } else { "" }
+                            if (try name_part.find("/")) is .Ok(sl) {
+                                let grp = name_part[..sl].clone()
+                                let leaf = name_part[(sl + 1u64)..].clone()
+                                if !shown_groups.contains(grp) {
+                                    shown_groups.push(grp.clone())
+                                    v.row("grp_${i}", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 3.0) }) { mut v =>
+                                        icon_view(mut v, "fld", .Folder, 13.0, s.theme.accent_bright)
+                                        v.text("g", "${grp}/", hdr_st)
+                                    }
+                                }
+                                let row_bg = v.style(ui.Style { bg: .Some(if i % 2u64 == 0u64 { s.theme.card_alt_bg } else { ui.Color.clear() }), radius: 6.0 })
+                                v.grid("entry_${i}", ui.Box { style: row_bg, gap: 8.0, pad: ui.Insets { left: 22.0, right: 8.0, top: 4.0, bottom: 4.0, specified: true } }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fixed { pt: 78.0 }]) { mut v =>
+                                    v.text_box("n", leaf, ui.Sizing.fill(), ui.Sizing.hug(), name_st)
+                                    v.text_box("sz", size_part, ui.Sizing.fill(), ui.Sizing.hug(), right_st)
+                                }
+                            } else {
+                                let row_bg = v.style(ui.Style { bg: .Some(if i % 2u64 == 0u64 { s.theme.card_alt_bg } else { ui.Color.clear() }), radius: 6.0 })
+                                v.grid("entry_${i}", ui.Box { style: row_bg, gap: 8.0, pad: ui.Insets.xy(8.0, 4.0) }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fixed { pt: 78.0 }]) { mut v =>
+                                    v.text_box("n", name_part, ui.Sizing.fill(), ui.Sizing.hug(), name_st)
+                                    v.text_box("sz", size_part, ui.Sizing.fill(), ui.Sizing.hug(), right_st)
+                                }
+                            }
+                        }
+                    }
+                    .Markdown => {
+                        draw_peek_markdown(s, mut v)
+                    }
+                    _ => {
+                        if s.peek_text.is_empty() {
+                            ov_copy(s, mut v, "unavailable", "No preview available.")
+                        } else {
+                            let lang = match s.peek_entry { .Some(entry) => entry.ext.clone(), .None => "text" }
+                            md_code(s, mut v, lang, s.peek_text)
+                        }
+                    }
+                }
+            }
+            if s.peek_info_expanded {
+                let surface = v.style(ui.Style { bg: .Some(s.theme.card_alt_bg), radius: 9.0, clip_children: true })
+                v.col("metadata_col", ui.Box { w: ui.Sizing.fixed(210.0), h: ui.Sizing.fill() }) { mut v =>
+                    v.scroll("metadata", ui.Box { style: surface, w: ui.Sizing.fill(), h: ui.Sizing.fill(), gap: 9.0, pad: ui.Insets.all(11.0) }) { mut v =>
+                        if s.peek_entry is .Some(entry) {
+                            ov_fact(s, mut v, "size", "Size", cp.core.format_bytes(entry.size_bytes))
+                            ov_fact(s, mut v, "kind", "Kind", if entry.kind_desc.is_empty() { cp.core.FileCategory.label(entry.category) } else { entry.kind_desc.clone() })
+                            ov_fact(s, mut v, "modified", "Modified", cp.core.format_date_ns_in_tz(entry.modified_ns, s.local_tz))
+                            if category == .Image || category == .Video {
+                                let dims = match s.image_dims.lookup("peek:${s.peek_path}") {
+                                    .Some((w, h)) => "${w} × ${h}",
+                                    .None => if s.peek_img_w > 0u32 && s.peek_img_h > 0u32 {
+                                        "${s.peek_img_w} × ${s.peek_img_h}"
+                                    } else if !entry.dimensions.is_empty() { entry.dimensions.clone() } else { "—" },
+                                }
+                                ov_fact(s, mut v, "dimensions", "Dimensions", dims)
+                            }
+                        }
+                        let loc = cp.core.compact_path(cp.core.path_parent(s.peek_path), s.home_dir)
+                        let display_loc = if loc == "~" { "Home" } else if loc.starts_with("~/") { "Home › ${loc[2u64..]}" } else { loc }
+                        ov_fact(s, mut v, "location", "Location", display_loc)
+                        ov_button(s, mut v, "copy_path", "Copy Full Path", false, .CopySelectedPath)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ov_fact(s: AppState, mut v: ui.View<AppMsg>, key: str, label: str, text: str) {
+    v.col(key, ui.Box { gap: 3.0 }) { mut v =>
+        ov_label(s, mut v, "label", label)
+        ov_copy(s, mut v, "value", text)
+    }
+}
+
+priv fn ov_search_match(tab: u8, kind: cp.core.SearchHitKind) -> bool {
+    match tab {
+        1u8 => kind == .Workspace,
+        2u8 => kind == .Folder,
+        3u8 => kind == .Document,
+        4u8 => kind == .Image || kind == .Video || kind == .Audio,
+        _ => kind != .Bookmark,
+    }
+}
+
+priv fn ov_search_row(s: AppState, mut v: ui.View<AppMsg>, i: u64, hit: cp.core.SearchHit) {
+    let card = v.style(ui.Style { radius: 8.0, bg: .Some(if i == s.search_cursor { s.theme.card_selected } else { ui.Color.clear() }), hover_bg: .Some(s.theme.card_hover) })
+    v.col("hit_${i}", ui.Box { style: card, gap: 2.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+        v.row("hit_title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let thumb = "thumb:${hit.path_or_url}"
+            let peek_img = "peek:${hit.path_or_url}"
+            let img_opt = if s.image_ids.lookup(thumb) is .Some(img) { Option.Some(img) } else { s.image_ids.lookup(peek_img) }
+            if img_opt is .Some(img) {
+                let st = v.style(ui.Style { radius: 4.0 })
+                v.image_styled("thumb", ui.Size { w: 18.0, h: 18.0 }, img, st)
+            } else {
+                let glyph: IconKind = match hit.kind {
+                    .Workspace => .Layers
+                    .Folder => .Folder
+                    .Image => .Image
+                    .Video => .Film
+                    .Audio => .Music
+                    _ => .FileText
+                }
+                icon_view_weighted(mut v, "glyph", glyph, 18.0, 15.0, ui.FACE_REGULAR, s.theme.accent)
+            }
+            ov_text(s, mut v, "title", hit.title, 13.0, s.theme.text, ui.FACE_MEDIUM)
+            if hit.kind != .Workspace {
+                ov_button(s, mut v, "show", "Show", false, .RevealSearchHit(i))
+                if hit.kind != .Folder {
+                    ov_button(s, mut v, "peek", "Peek", false, .PeekSearchHit(i))
+                }
+            }
+        }
+        let loc = if hit.kind == .Workspace {
+            hit.subtitle.clone()
+        } else {
+            let parent = cp.core.compact_path(cp.core.path_parent(hit.path_or_url), s.home_dir)
+            if parent == "~" { "Home" } else if parent.starts_with("~/") { "Home › ${parent[2u64..]}" } else { parent }
+        }
+        ov_text(s, mut v, "path", loc, 11.5, s.theme.text_muted, ui.FACE_REGULAR)
+        if !hit.match_line.is_empty() { ov_excerpt(s, mut v, hit) }
+    }
+    v.on_click(.ActivateSearchHit(i))
+}
+
+priv fn ov_search(s: AppState, mut v: ui.View<AppMsg>) {
+    ov_shell(s, mut v, "search_modal", "", 700.0, 520.0, false) { mut v =>
+        v.on_input { move ev =>
+            match ev.kind {
+                .Key { key, .. } => match key {
+                    .Up => ui.Reply.Send(.MoveSearchCursor(-1i8)),
+                    .Down => ui.Reply.Send(.MoveSearchCursor(1i8)),
+                    .Enter => ui.Reply.Send(if ev.mods.opt { .RevealSearchHit(s.search_cursor) } else { .ActivateSearchHit(s.search_cursor) }),
+                    .Char { ch } if ev.mods.cmd && (ch == 112u32 || ch == 80u32) => ui.Reply.Send(.PeekSearchHit(s.search_cursor)),
+                    .Escape => ui.Reply.Send(.CloseGlobalSearch),
+                    _ => ui.Reply.Pass,
+                },
+                _ => ui.Reply.Pass,
+            }
+        }
+        v.row("search_bar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ov_field(s, mut v, "query", "Search files, folders, and workspaces…", s.search_query, { move text => .SetGlobalSearchQuery(move text) })
+            ov_button(s, mut v, "close", "Esc", false, .CloseGlobalSearch)
+        }
+        v.row("categories", ui.Box { gap: 4.0 }) { mut v =>
+            let names: Vec<str> = ["All", "Workspaces", "Folders", "Documents", "Media"]
+            for i in 0u64..names.len() {
+                let cnt = 0u64
+                for h in s.search_hits {
+                    if ov_search_match(i.to_u8(), h.kind) { cnt += 1u64 }
+                }
+                let lbl = if s.search_hits.is_empty() { names[i].clone() } else { "${names[i]} (${cnt})" }
+                ov_button(s, mut v, "tab_${i}", lbl, s.search_tab == i.to_u8(), .SetGlobalSearchTab(i.to_u8()))
+            }
+        }
+        let scroll_frame = v.style(ui.Style { bg: .Some(s.theme.canvas_bg), border: .Some(s.theme.hairline), border_w: 1.0, radius: 10.0 })
+        v.scroll("results", ui.Box { style: scroll_frame, h: ui.Sizing.fill(), gap: 4.0, pad: ui.Insets.all(6.0) }) { mut v =>
+            let shown: u64 = 0u64
+            let group_folders: Vec<u64> = []
+            let group_docs: Vec<u64> = []
+            let group_media: Vec<u64> = []
+            for i in 0u64..s.search_hits.len() {
+                let hit = s.search_hits[i]
+                if !ov_search_match(s.search_tab, hit.kind) { continue }
+                shown += 1u64
+                if hit.kind == .Workspace || hit.kind == .Folder { group_folders.push(i) }
+                else if hit.kind == .Document { group_docs.push(i) }
+                else { group_media.push(i) }
+            }
+            if s.search_tab == 0u8 {
+                if !group_folders.is_empty() {
+                    ov_label(s, mut v, "hdr_folders", "Workspaces & Folders")
+                    for idx in group_folders { ov_search_row(s, mut v, idx, s.search_hits[idx]) }
+                }
+                if !group_docs.is_empty() {
+                    ov_label(s, mut v, "hdr_docs", "Documents")
+                    for idx in group_docs { ov_search_row(s, mut v, idx, s.search_hits[idx]) }
+                }
+                if !group_media.is_empty() {
+                    ov_label(s, mut v, "hdr_media", "Media & Archives")
+                    for idx in group_media { ov_search_row(s, mut v, idx, s.search_hits[idx]) }
+                }
+            } else {
+                for idx in group_folders { ov_search_row(s, mut v, idx, s.search_hits[idx]) }
+                for idx in group_docs { ov_search_row(s, mut v, idx, s.search_hits[idx]) }
+                for idx in group_media { ov_search_row(s, mut v, idx, s.search_hits[idx]) }
+            }
+            if shown == 0u64 {
+                ov_copy(s, mut v, "empty", if s.search_query.trim().is_empty() { "Type to find files, folders, and workspaces." } else { "No results in this category." })
+            }
+        }
+        let footer_st = md_type(s, mut v, 11.0, ui.FACE_REGULAR, s.theme.text_muted)
+        v.row("search_footer", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+            let shown_total = 0u64
+            for h in s.search_hits { if ov_search_match(s.search_tab, h.kind) { shown_total += 1u64 } }
+            v.text("count", "${shown_total} results", footer_st)
+            v.text("keys", "↑↓ Navigate · ↵ Open · ⌥↵ Show · ⌘P Peek · Esc Close", footer_st)
+        }
+    }
+}
+
+priv fn ov_excerpt(s: AppState, mut v: ui.View<AppMsg>, hit: cp.core.SearchHit) {
+    let line = hit.match_line
+    let start = line.floor_char_boundary(std.num.min(hit.match_start, line.len()))
+    let end = line.floor_char_boundary(start + std.num.min(hit.match_len, line.len() - start))
+    let lower = line.floor_char_boundary(if start > 32u64 { start - 32u64 } else { 0u64 })
+    let upper = line.floor_char_boundary(end + std.num.min(line.len() - end, 55u64))
+    let plain = md_type(s, mut v, 12.0, ui.FACE_REGULAR, s.theme.text_secondary)
+    let match_st = v.style(ui.Style { bg: .Some(s.theme.warning_soft), color: .Some(s.theme.warning), radius: 3.0,
+        font: ui.Font.sized(scaled_pt(12.0, s.settings.text_scale), ui.FACE_BOLD) })
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row("excerpt", ui.Box { style: clip, gap: 0.0 }) { mut v =>
+        if lower > 0u64 { v.text("leading", "…", plain) }
+        v.text("before", line[lower..start], plain)
+        if end > start { v.text("match", line[start..end], match_st) }
+        v.text("after", line[end..upper], plain)
+        if upper < line.len() { v.text("trailing", "…", plain) }
+    }
+}
+
+priv fn ov_tidy(s: AppState, mut v: ui.View<AppMsg>) {
+    draw_tidy_sheet(s, mut v)
+}
+
+priv fn ov_about(s: AppState, mut v: ui.View<AppMsg>) {
+    ov_shell(s, mut v, "about_mac", "About This Mac", 470.0, 0.0, false) { mut v =>
+        let info = s.mac_info
+        let card = v.style(ui.Style { bg: .Some(s.theme.card_alt_bg), corners: .Squircle, radius: 10.0 })
+        let parts = info.model_name.split(" (")
+        let friendly = if parts.len() >= 1u64 { parts[0].clone() } else { info.model_name.clone() }
+        let model_id = if parts.len() >= 2u64 {
+            let tail = parts[1].clone()
+            if tail.ends_with(")") && tail.len() > 1u64 { tail[0u64..(tail.len() - 1u64)].clone() } else { tail }
+        } else { "" }
+        v.col("hardware", ui.Box { style: card, gap: 14.0, pad: ui.Insets.all(14.0) }) { mut v =>
+            v.row("headline", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                icon_view_weighted(mut v, "mac_icon", .Laptop, 32.0, 26.0, ui.FACE_LIGHT, s.theme.text_secondary)
+                v.col("name_col", ui.Box { gap: 2.0 }) { mut v =>
+                    ov_text(s, mut v, "model", friendly, 18.0, s.theme.text, ui.FACE_SEMIBOLD)
+                    if !model_id.is_empty() { ov_text(s, mut v, "model_id", model_id, 12.0, s.theme.text_muted, ui.FACE_REGULAR) }
+                }
+            }
+            v.grid("facts", ui.Box { gap: 12.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+                ov_fact(s, mut v, "chip", "Chip", info.chip)
+                ov_fact(s, mut v, "memory", "Memory", info.memory_str)
+                ov_fact(s, mut v, "os", "macOS", info.macos_version)
+                ov_fact(s, mut v, "host", "Hostname", info.hostname)
+                ov_fact(s, mut v, "uptime", "Uptime", info.uptime_str)
+                ov_fact(s, mut v, "storage", "Storage", "${cp.core.format_bytes(info.disk_free_bytes)} free of ${cp.core.format_bytes(info.disk_total_bytes)}")
+            }
+        }
+    }
+}
+
+priv fn ov_settings(s: AppState, mut v: ui.View<AppMsg>) {
+    draw_settings_sheet(s, mut v)
+}
+
+priv fn ov_compact(s: AppState, mut v: ui.View<AppMsg>) {
+    if s.new_folder_open {
+        ov_shell(s, mut v, "new_folder", "New Folder", 435.0, 0.0, false) { mut v =>
+            ov_field(s, mut v, "name", "Folder name", s.new_folder_name, { move text => .SetNewFolderName(move text) })
+            ov_footer(s, mut v, "Create Folder", .CloseNewFolderModal, .ConfirmNewFolder)
+        }
+    }
+    if s.layout_save_modal_open {
+        ov_shell(s, mut v, "save_layout", "Save Layout", 435.0, 0.0, false) { mut v =>
+            ov_field(s, mut v, "name", "Layout name", s.layout_save_name, { move text => .SetSaveLayoutName(move text) })
+            ov_footer(s, mut v, "Save Layout", .CloseSaveLayoutModal, .ConfirmSaveLayout)
+        }
+    }
+    if s.ws_modal_open {
+        ov_shell(s, mut v, "new_workspace", "New Workspace", 460.0, 0.0, false) { mut v =>
+            ov_field(s, mut v, "name", "Workspace name", s.ws_modal_name, { move text => .SetWsModalName(move text) })
+            ov_field(s, mut v, "description", "Description (optional)", s.ws_modal_desc, { move text => .SetWsModalDesc(move text) })
+            ov_label(s, mut v, "color_label", "Workspace Color")
+            v.row("colors", ui.Box { gap: 7.0 }) { mut v =>
+                let colors: Vec<str> = ["#6D5CE8", "#2563EB", "#059669", "#D97706", "#DB2777", "#DC2626"]
+                for i in 0u64..colors.len() {
+                    let hex = colors[i]
+                    let selected = hex == s.ws_modal_color
+                    let st = v.style(ui.Style { bg: .Some(parse_hex_color(hex, s.theme.accent)), color: .Some(s.theme.on_accent),
+                        border: .Some(s.theme.text), border_w: if selected { 2.0 } else { 0.0 }, radius: 8.0 })
+                    v.button_box("swatch_${i}", if selected { "✓" } else { " " }, ui.Sizing.fixed(29.0), ui.Sizing.fixed(29.0), st, .SetWsModalColor(hex.clone()))
+                }
+            }
+            ov_footer(s, mut v, "Create Workspace", .CloseNewWorkspaceModal, .ConfirmNewWorkspace)
+        }
+    }
+    if s.bm_modal_open {
+        ov_shell(s, mut v, "new_bookmark", "New Bookmark", 460.0, 0.0, false) { mut v =>
+            ov_field(s, mut v, "title", "Title (optional)", s.bm_modal_title, { move text => .SetBmModalTitle(move text) })
+            ov_field(s, mut v, "url", "URL", s.bm_modal_url, { move text => .SetBmModalUrl(move text) })
+            ov_field(s, mut v, "collection", "Collection", s.bm_modal_collection, { move text => .SetBmModalCollection(move text) })
+            ov_field(s, mut v, "tags", "Tags, separated by commas", s.bm_modal_tags, { move text => .SetBmModalTags(move text) })
+            ov_footer(s, mut v, "Add Bookmark", .CloseNewBookmarkModal, .ConfirmNewBookmark)
+        }
+    }
+    if s.ai_add_project_open {
+        ov_shell(s, mut v, "add_ai_project", "Add AI Project", 460.0, 0.0, false) { mut v =>
+            ov_field(s, mut v, "path", "Project folder path", s.ai_add_project_path, { move text => .SetAddAiProjectPath(move text) })
+            ov_footer(s, mut v, "Add Project", .CloseAddAiProjectModal, .ConfirmAddAiProject)
+        }
+    }
+    if s.clean_confirm_open {
+        ov_shell(s, mut v, "smart_clean_confirm", "Confirm Smart Clean", 520.0, 0.0, false) { mut v =>
+            let count: u64 = 0u64
+            let bytes: u64 = 0u64
+            let selected_rows: Vec<(str, u64, Vec<str>, Vec<str>)> = []
+            for candidate in s.clean_candidates {
+                if candidate.safety != s.clean_confirm_safety { continue }
+                let (sel_cnt, sel_bytes, sel_paths, sel_kept) = cleanup_candidate_selection(s, candidate)
+                if sel_cnt > 0u64 {
+                    count += sel_cnt
+                    bytes += sel_bytes
+                    selected_rows.push((candidate.title.clone(), sel_bytes, sel_paths, sel_kept))
+                }
+            }
+            ov_copy(s, mut v, "summary", "Move ${count} selected items (${cp.core.format_bytes(bytes)}) to Trash?")
+            let box_st = v.style(ui.Style { bg: .Some(s.theme.canvas_bg), border: .Some(s.theme.hairline), border_w: 1.0, radius: 9.0 })
+            v.scroll("affected_paths", ui.Box { style: box_st, h: ui.Sizing.fixed(180.0), gap: 6.0, pad: ui.Insets.all(10.0) }) { mut v =>
+                for ci in 0u64..selected_rows.len() {
+                    let (title, row_bytes, sel_paths, sel_kept) = selected_rows[ci]
+                    ov_text(s, mut v, "cand_hdr_${ci}", "${title} · ${cp.core.format_bytes(row_bytes)}", 12.0, s.theme.text, ui.FACE_BOLD)
+                    for pi in 0u64..sel_paths.len() {
+                        ov_text(s, mut v, "trash_${ci}_${pi}", "Trash: ${cp.core.compact_path(sel_paths[pi], s.home_dir)}", 11.5, s.theme.danger, ui.FACE_REGULAR)
+                    }
+                    for ki in 0u64..sel_kept.len() {
+                        ov_text(s, mut v, "keep_${ci}_${ki}", "Keep:  ${cp.core.compact_path(sel_kept[ki], s.home_dir)}", 11.5, s.theme.green, ui.FACE_REGULAR)
+                    }
+                }
+            }
+            ov_footer(s, mut v, "Move to Trash", .CancelCleanConfirm, .ConfirmCleanRun)
+        }
+    }
+    cleanup_draw_docker_confirm_modal(s, mut v)
+    if s.ai_confirm_stop_pid is .Some(pid) {
+        ov_shell(s, mut v, "stop_ai_pid_confirm", "Stop Localhost Process", 470.0, 0.0, false) { mut v =>
+            let proc_name = "Process"
+            let ports: Vec<str> = []
+            for srv in s.ai_snapshot.servers {
+                if srv.pid == pid {
+                    if !srv.command.is_empty() { proc_name = srv.command.clone() }
+                    let port_s = ":${srv.port}"
+                    if !ports.contains(port_s) { ports.push(port_s) }
+                }
+            }
+            let ports_str = if ports.is_empty() { "bound port" } else { std.text.join(ports, ", ") }
+            ov_copy(s, mut v, "summary", "Terminate ${proc_name} (PID ${pid})? This stops all ports bound to this process (${ports_str}).")
+            ov_footer(s, mut v, "Stop Process", .CancelStopAiServer, .ConfirmStopAiServer)
+        }
+    }
+}

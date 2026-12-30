@@ -1,0 +1,1345 @@
+namespace crimsonpath
+
+// Refined macOS 27 Settings sheet (General, Appearance, Tidy Downloads, Apps)
+// and configurable Tidy Downloads preview with per-type destinations & exclusions.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SettingsTab {
+    General
+    Appearance
+    TidyDownloads
+    Apps
+}
+
+pub struct SettingsTidyState {
+    pub active_tab: SettingsTab = .General
+    pub editing_rule_cat: Option<cp.core.FileCategory> = .None
+    pub preview_editing_cat: Option<cp.core.FileCategory> = .None
+    pub pending_choose_rule_cat: Option<cp.core.FileCategory> = .None
+    pub missing_dest_cats: Vec<cp.core.FileCategory> = []
+    pub last_failures: Vec<cp.core.TidyMoveFailure> = []
+}
+
+pub enum SettingsTidyMsg {
+    SetTab(SettingsTab)
+    ToggleStartInLastFolder
+    SetDefaultView(cp.core.ViewMode)
+    SetIconScale(cp.core.IconScale)
+    SetTidyRuleKind { cat: cp.core.FileCategory, kind: cp.core.TidyDestKind }
+    SetTidyRuleTarget { cat: cp.core.FileCategory, target: str }
+    ToggleEditSettingsRule(cp.core.FileCategory)
+    ToggleEditPreviewRule(cp.core.FileCategory)
+    BrowseTidyRuleFolder(cp.core.FileCategory)
+    ApplyTidySplitPreset
+    ResetTidyRules
+    ToggleTidyFile(str)
+    ToggleTidyCategory(cp.core.FileCategory)
+    OpenTidySettingsFromPreview
+    DismissTidyFailures
+}
+
+// ---------- Rule & Plan State Helpers ----------
+
+priv fn tidy_cat_extensions_hint(c: cp.core.FileCategory) -> str {
+    match c {
+        .Document => "docx, pages, rtf, txt"
+        .Spreadsheet => "xlsx, numbers, csv"
+        .Presentation => "pptx, key"
+        .Markdown => "md, markdown, mdx"
+        .Code => "py, ts, rs, json, sh…"
+        .Pdf => "pdf"
+        .Image => "png, jpg, heic, svg"
+        .Video => "mp4, mov, mkv"
+        .Audio => "mp3, wav, flac, m4a"
+        .Archive => "zip, tar, gz, 7z"
+        .Installer => "dmg, pkg, mpkg"
+        .Other => "unclassified files"
+        _ => ""
+    }
+}
+
+priv fn tidy_cat_icon(c: cp.core.FileCategory) -> IconKind {
+    match c {
+        .Document => .FileText
+        .Spreadsheet => .Grid2x2
+        .Presentation => .Layers
+        .Markdown => .Heading
+        .Code => .Code
+        .Pdf => .FileText
+        .Image => .Image
+        .Video => .Film
+        .Audio => .Music
+        .Archive => .Archive
+        .Installer => .Package
+        _ => .FileText
+    }
+}
+
+priv fn tidy_cat_key(c: cp.core.FileCategory) -> str {
+    match c {
+        .Document => "doc"
+        .Spreadsheet => "sheet"
+        .Presentation => "slide"
+        .Markdown => "md"
+        .Code => "code"
+        .Pdf => "pdf"
+        .Image => "img"
+        .Video => "vid"
+        .Audio => "aud"
+        .Archive => "arc"
+        .Installer => "inst"
+        .Other => "other"
+        _ => "x"
+    }
+}
+
+pub fn tidy_category_from_name(raw: str) -> Option<cp.core.FileCategory> {
+    match cp.core.ascii_lower(raw.trim()) {
+        "document" | "documents" | "doc" => .Some(.Document)
+        "spreadsheet" | "spreadsheets" | "sheet" | "sheets" => .Some(.Spreadsheet)
+        "presentation" | "presentations" | "slide" | "slides" => .Some(.Presentation)
+        "markdown" | "md" => .Some(.Markdown)
+        "code" | "source" => .Some(.Code)
+        "pdf" | "pdfs" => .Some(.Pdf)
+        "image" | "images" | "img" => .Some(.Image)
+        "video" | "videos" | "vid" => .Some(.Video)
+        "audio" | "music" => .Some(.Audio)
+        "archive" | "archives" => .Some(.Archive)
+        "installer" | "installers" => .Some(.Installer)
+        "other" => .Some(.Other)
+        _ => .None
+    }
+}
+
+priv fn upsert_tidy_rule(rules: Vec<cp.core.TidyTypeRule>, move rule: cp.core.TidyTypeRule) -> Vec<cp.core.TidyTypeRule> {
+    let out: Vec<cp.core.TidyTypeRule> = []
+    let replaced = false
+    for r in rules {
+        if r.category == rule.category {
+            if rule.kind != .DefaultSubfolder {
+                out.push(rule.clone())
+            }
+            replaced = true
+        } else {
+            out.push(r.clone())
+        }
+    }
+    if !replaced && rule.kind != .DefaultSubfolder {
+        out.push(move rule)
+    }
+    out
+}
+
+pub fn refresh_tidy_missing_dests(mut s: AppState) needs { std.sys.Fs } {
+    let missing: Vec<cp.core.FileCategory> = []
+    for r in s.settings.tidy_rules {
+        if r.kind == .CustomFolder {
+            let expanded = cp.fs.expand_tidy_home_path(r.target, s.home_dir)
+            if expanded.is_empty() || !dir_exists(expanded) {
+                missing.push(r.category)
+            }
+        }
+    }
+    s.settings_tidy.missing_dest_cats = missing
+}
+
+pub fn rebuild_tidy_plan_preserving_exclusions(mut s: AppState) needs { std.sys.Fs } {
+    let excluded = Set.new<str>()
+    if s.tidy_plan is .Some(old_plan) {
+        for mv in old_plan.moves {
+            if !mv.included && !mv.skipped_by_rule {
+                excluded.insert(mv.src.clone())
+            }
+        }
+    }
+    let next_plan = cp.fs.build_tidy_plan_with_rules(
+        s.settings.downloads_dir,
+        s.now_ns,
+        "/Applications",
+        s.settings.tidy_rules,
+        s.home_dir,
+    )
+    for i in 0u64..next_plan.moves.len() {
+        if !next_plan.moves[i].skipped_by_rule && excluded.contains(next_plan.moves[i].src) {
+            next_plan.moves[i].included = false
+        }
+    }
+    s.tidy_plan = .Some(next_plan)
+}
+
+pub fn open_tidy_downloads_sheet(mut s: AppState) needs { std.sys.Fs } {
+    close_transient_menus(mut s)
+    s.status_toast = ""
+    s.toast_can_undo = false
+    s.settings_tidy.preview_editing_cat = .None
+    s.settings_tidy.last_failures = []
+    refresh_tidy_missing_dests(mut s)
+    let plan = cp.fs.build_tidy_plan_with_rules(
+        s.settings.downloads_dir,
+        s.now_ns,
+        "/Applications",
+        s.settings.tidy_rules,
+        s.home_dir,
+    )
+    s.tidy_plan = .Some(plan)
+    s.tidy_open = true
+}
+
+pub fn apply_tidy_downloads_sheet(mut s: AppState) needs { std.sys.Fs } {
+    let .Some(plan) = s.tidy_plan else { return }
+    let res = cp.fs.apply_tidy_plan_with_report(plan, s.now_ns)
+    if res.moved_count > 0u64 {
+        push_undo(mut s, move res.record)
+        capture_pending_undo_fingerprints(mut s)
+        cloud_dir_cache_invalidate(mut s, s.settings.downloads_dir)
+        let prev_nr = s.cloud.native_ready
+        s.cloud.native_ready = false
+        refresh_all_panes(mut s)
+        s.cloud.native_ready = prev_nr
+        if prev_nr { cloud_schedule_async_meta(mut s, s.active_pane_idx) }
+    }
+    if res.failures.is_empty() {
+        s.settings_tidy.last_failures = []
+        s.tidy_open = false
+        if res.moved_count > 0u64 {
+            let noun = if res.moved_count == 1u64 { "file" } else { "files" }
+            push_toast(mut s, "Tidied ${res.moved_count} ${noun}", true)
+        } else {
+            push_toast(mut s, "No files selected to tidy", false)
+        }
+    } else {
+        let fail_cnt = res.failures.len()
+        s.settings_tidy.last_failures = res.failures
+        rebuild_tidy_plan_preserving_exclusions(mut s)
+        if res.moved_count > 0u64 {
+            push_toast(mut s, "Moved ${res.moved_count} file(s); ${fail_cnt} failed", true)
+        } else {
+            push_toast(mut s, "Could not move ${fail_cnt} file(s)", false)
+        }
+    }
+}
+
+pub fn apply_chosen_tidy_folder(mut s: AppState, cat: cp.core.FileCategory, picked: str) needs { std.sys.Fs } {
+    let clean = picked.trim()
+    if clean.is_empty() || !dir_exists(clean) {
+        return
+    }
+    let next_rule = cp.core.TidyTypeRule {
+        category: cat,
+        kind: .CustomFolder,
+        target: clean,
+    }
+    s.settings.tidy_rules = upsert_tidy_rule(s.settings.tidy_rules, move next_rule)
+    refresh_tidy_missing_dests(mut s)
+    persist_settings(s)
+    if s.tidy_open {
+        rebuild_tidy_plan_preserving_exclusions(mut s)
+    }
+    push_toast(mut s, "Updated ${cp.core.FileCategory.plural_label(cat)} destination", false)
+}
+
+pub fn update_settings_tidy_msg(mut s: AppState, move msg: SettingsTidyMsg) needs { std.sys.Fs } {
+    match move msg {
+        .SetTab(tab) => {
+            s.settings_tidy.active_tab = tab
+            if tab != .TidyDownloads {
+                s.settings_tidy.editing_rule_cat = .None
+            }
+        }
+        .ToggleStartInLastFolder => {
+            s.settings.start_in_last_folder = !s.settings.start_in_last_folder
+            persist_settings(s)
+        }
+        .SetDefaultView(vm) => {
+            s.settings.default_view = vm
+            persist_settings(s)
+        }
+        .SetIconScale(sc) => {
+            close_transient_menus(mut s)
+            s.settings.icon_scale = sc
+            persist_settings(s)
+        }
+        .SetTidyRuleKind { cat, kind } => {
+            let cur = cp.fs.resolve_tidy_rule(cat, s.settings.tidy_rules)
+            let target = match kind {
+                .DefaultSubfolder => ""
+                .LeaveInDownloads => ""
+                .CustomSubfolder => {
+                    if cur.kind == .CustomSubfolder && !cur.target.trim().is_empty() {
+                        cur.target.clone()
+                    } else {
+                        cp.core.FileCategory.own_tidy_subfolder(cat)
+                    }
+                }
+                .CustomFolder => {
+                    if cur.kind == .CustomFolder {
+                        cur.target.clone()
+                    } else {
+                        ""
+                    }
+                }
+            }
+            s.settings.tidy_rules = upsert_tidy_rule(
+                s.settings.tidy_rules,
+                cp.core.TidyTypeRule { category: cat, kind, target },
+            )
+            refresh_tidy_missing_dests(mut s)
+            persist_settings(s)
+            if s.tidy_open {
+                rebuild_tidy_plan_preserving_exclusions(mut s)
+            }
+        }
+        .SetTidyRuleTarget { cat, target } => {
+            let cur = cp.fs.resolve_tidy_rule(cat, s.settings.tidy_rules)
+            let kind = match cur.kind {
+                .CustomFolder => cp.core.TidyDestKind.CustomFolder
+                _ => cp.core.TidyDestKind.CustomSubfolder
+            }
+            s.settings.tidy_rules = upsert_tidy_rule(
+                s.settings.tidy_rules,
+                cp.core.TidyTypeRule { category: cat, kind, target },
+            )
+            refresh_tidy_missing_dests(mut s)
+            persist_settings(s)
+            if s.tidy_open {
+                rebuild_tidy_plan_preserving_exclusions(mut s)
+            }
+        }
+        .ToggleEditSettingsRule(cat) => {
+            if s.settings_tidy.editing_rule_cat is .Some(cur) && cur == cat {
+                s.settings_tidy.editing_rule_cat = .None
+            } else {
+                s.settings_tidy.editing_rule_cat = .Some(cat)
+            }
+        }
+        .ToggleEditPreviewRule(cat) => {
+            if s.settings_tidy.preview_editing_cat is .Some(cur) && cur == cat {
+                s.settings_tidy.preview_editing_cat = .None
+            } else {
+                s.settings_tidy.preview_editing_cat = .Some(cat)
+            }
+        }
+        .BrowseTidyRuleFolder(cat) => {
+            s.settings_tidy.pending_choose_rule_cat = .Some(cat)
+        }
+        .ApplyTidySplitPreset => {
+            let split_cats: Vec<cp.core.FileCategory> = [.Spreadsheet, .Presentation, .Markdown, .Code]
+            for cat in split_cats {
+                s.settings.tidy_rules = upsert_tidy_rule(
+                    s.settings.tidy_rules,
+                    cp.core.TidyTypeRule {
+                        category: cat,
+                        kind: .CustomSubfolder,
+                        target: cp.core.FileCategory.own_tidy_subfolder(cat),
+                    },
+                )
+            }
+            persist_settings(s)
+            if s.tidy_open {
+                rebuild_tidy_plan_preserving_exclusions(mut s)
+            }
+            push_toast(mut s, "Split Spreadsheets, Presentations, Markdown, and Code into separate subfolders", false)
+        }
+        .ResetTidyRules => {
+            s.settings.tidy_rules = []
+            s.settings_tidy.editing_rule_cat = .None
+            refresh_tidy_missing_dests(mut s)
+            persist_settings(s)
+            if s.tidy_open {
+                rebuild_tidy_plan_preserving_exclusions(mut s)
+            }
+            push_toast(mut s, "Reset Tidy Downloads rules to defaults", false)
+        }
+        .ToggleTidyFile(src_path) => {
+            if s.tidy_plan is .Some(plan) {
+                let next_plan = plan.clone()
+                for i in 0u64..next_plan.moves.len() {
+                    if next_plan.moves[i].src == src_path && !next_plan.moves[i].skipped_by_rule {
+                        next_plan.moves[i].included = !next_plan.moves[i].included
+                        break
+                    }
+                }
+                s.tidy_plan = .Some(move next_plan)
+            }
+        }
+        .ToggleTidyCategory(cat) => {
+            let rule = cp.fs.resolve_tidy_rule(cat, s.settings.tidy_rules)
+            if rule.kind == .LeaveInDownloads {
+                s.settings.tidy_rules = upsert_tidy_rule(
+                    s.settings.tidy_rules,
+                    cp.core.TidyTypeRule { category: cat, kind: .DefaultSubfolder, target: "" },
+                )
+                refresh_tidy_missing_dests(mut s)
+                persist_settings(s)
+                rebuild_tidy_plan_preserving_exclusions(mut s)
+                return
+            }
+            if s.tidy_plan is .Some(plan) {
+                let next_plan = plan.clone()
+                let any_included = false
+                for mv in next_plan.moves {
+                    if mv.category == cat && !mv.skipped_by_rule && mv.included {
+                        any_included = true
+                        break
+                    }
+                }
+                let next_val = !any_included
+                for i in 0u64..next_plan.moves.len() {
+                    if next_plan.moves[i].category == cat && !next_plan.moves[i].skipped_by_rule {
+                        next_plan.moves[i].included = next_val
+                    }
+                }
+                s.tidy_plan = .Some(move next_plan)
+            }
+        }
+        .OpenTidySettingsFromPreview => {
+            s.tidy_open = false
+            s.settings_tidy.active_tab = .TidyDownloads
+            s.settings_tidy.editing_rule_cat = .None
+            s.settings_win.active_tab_idx = 4
+            s.settings_win.needs_open = true
+            s.settings_open = true
+        }
+        .DismissTidyFailures => {
+            s.settings_tidy.last_failures = []
+        }
+    }
+}
+
+// ---------- Native macOS 27 Style Primitives ----------
+
+priv fn st_sheet_bg(th: Theme) -> ui.Color {
+    if th.dark {
+        ui.Color.from_rgb(0x232327u32, 0.985)
+    } else {
+        ui.Color.from_rgb(0xf4f4f6u32, 0.985)
+    }
+}
+
+priv fn st_header_bg(th: Theme) -> ui.Color {
+    if th.dark {
+        ui.Color.from_rgb(0x2a2a2fu32, 0.99)
+    } else {
+        ui.Color.from_rgb(0xfafafbu32, 0.99)
+    }
+}
+
+priv fn st_group_bg(th: Theme) -> ui.Color {
+    if th.dark {
+        ui.Color.from_rgb(0x2d2d32u32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xffffffu32, 1.0)
+    }
+}
+
+priv fn st_seg_track_bg(th: Theme) -> ui.Color {
+    if th.dark {
+        ui.Color.from_rgb(0xffffffu32, 0.08)
+    } else {
+        ui.Color.from_rgb(0x000000u32, 0.065)
+    }
+}
+
+priv fn st_seg_active_bg(th: Theme) -> ui.Color {
+    if th.dark {
+        ui.Color.from_rgb(0x46464du32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xffffffu32, 1.0)
+    }
+}
+
+priv fn st_switch_off_bg(th: Theme) -> ui.Color {
+    if th.dark {
+        ui.Color.from_rgb(0xffffffu32, 0.18)
+    } else {
+        ui.Color.from_rgb(0x000000u32, 0.16)
+    }
+}
+
+priv fn st_hairline(mut v: ui.View<AppMsg>, th: Theme, key: str) {
+    let line = v.style(ui.Style { bg: .Some(chrome_soft_divider(th)) })
+    v.rect(key, ui.Box { style: line, w: ui.Sizing.fill(), h: ui.Sizing.fixed(1.0) })
+}
+
+priv fn st_section_heading(s: AppState, mut v: ui.View<AppMsg>, key: str, title: str) {
+    let st = v.style(ui.Style {
+        color: .Some(s.theme.text_secondary),
+        font: ui.Font.sized(scaled_pt(11.5, s.settings.text_scale), ui.FACE_SEMIBOLD),
+    })
+    v.row(key, ui.Box { pad: ui.Insets { left: 4.0, right: 4.0, top: 2.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.text("lbl", title, st)
+    }
+}
+
+priv fn st_group_card(s: AppState, mut v: ui.View<AppMsg>, key: str, body: (mut ui.View<AppMsg>) -> ()) {
+    let th = s.theme
+    let card = v.style(ui.Style {
+        bg: .Some(st_group_bg(th)),
+        border: .Some(chrome_soft_divider(th)),
+        border_w: 1.0,
+        corners: .Squircle,
+        radius: 10.0,
+    })
+    v.col(key, ui.Box { style: card, w: ui.Sizing.fill(), pad: ui.Insets.xy(14.0, 2.0) }) { mut v =>
+        body(mut v)
+    }
+}
+
+priv fn st_row_label(s: AppState, mut v: ui.View<AppMsg>, key: str, title: str, subtitle: str) {
+    let t_st = v.style(ui.Style {
+        color: .Some(s.theme.text),
+        font: ui.Font.sized(scaled_pt(13.0, s.settings.text_scale), ui.FACE_REGULAR),
+    })
+    let s_st = v.style(ui.Style {
+        color: .Some(s.theme.text_muted),
+        font: ui.Font.sized(scaled_pt(11.0, s.settings.text_scale), ui.FACE_REGULAR),
+    })
+    v.col(key, ui.Box { w: ui.Sizing.fill(), gap: 2.0 }) { mut v =>
+        v.text_box("t", title, ui.Sizing.fill(), ui.Sizing.hug(), t_st)
+        if !subtitle.is_empty() {
+            v.text_box("s", subtitle, ui.Sizing.fill(), ui.Sizing.hug(), s_st)
+        }
+    }
+}
+
+/// Native macOS-proportioned toggle switch (38x22 capsule track, 18x18 shadowed circular knob).
+priv fn st_switch(s: AppState, mut v: ui.View<AppMsg>, key: str, on: bool, move msg: AppMsg) {
+    let th = s.theme
+    let track = v.style(ui.Style {
+        bg: .Some(if on { th.primary_fill } else { st_switch_off_bg(th) }),
+        border: .Some(if on { th.primary_fill } else { chrome_soft_divider(th) }),
+        border_w: 0.75,
+        corners: .Capsule,
+    })
+    let knob = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)),
+        corners: .Circle,
+        shadow_blur: 3.5,
+        shadow_dy: 1.0,
+        shadow_alpha: if th.dark { 0.36 } else { 0.24 },
+    })
+    v.row(key, ui.Box {
+        style: track,
+        w: ui.Sizing.fixed(38.0),
+        h: ui.Sizing.fixed(22.0),
+        align: .Center,
+        justify: if on { .End } else { .Start },
+        pad: ui.Insets.xy(2.0, 0.0),
+    }) { mut v =>
+        v.rect("knob", ui.Box { style: knob, w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(18.0) })
+    }
+    v.on_click(move msg)
+}
+
+/// Native macOS-styled segmented control with recessed track and elevated active pill.
+priv fn st_segmented(
+    s: AppState,
+    mut v: ui.View<AppMsg>,
+    key: str,
+    selected_idx: u64,
+    move items: Vec<(str, AppMsg)>,
+) {
+    let th = s.theme
+    let track = v.style(ui.Style {
+        bg: .Some(st_seg_track_bg(th)),
+        border: .Some(chrome_soft_divider(th)),
+        border_w: 0.75,
+        corners: .Squircle,
+        radius: 7.5,
+    })
+    let active_st = v.style(ui.Style {
+        bg: .Some(st_seg_active_bg(th)),
+        border: .Some(if th.dark { ui.Color.from_rgb(0xffffffu32, 0.09) } else { ui.Color.from_rgb(0x000000u32, 0.07) }),
+        border_w: 0.75,
+        color: .Some(th.text),
+        corners: .Squircle,
+        radius: 5.5,
+        shadow_blur: 3.0,
+        shadow_dy: 1.0,
+        shadow_alpha: if th.dark { 0.28 } else { 0.12 },
+        pad: ui.Insets.xy(10.0, 4.0),
+        font: ui.Font.sized(scaled_pt(12.0, s.settings.text_scale), ui.FACE_SEMIBOLD),
+    })
+    let idle_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(th.card_hover),
+        color: .Some(th.text_secondary),
+        corners: .Squircle,
+        radius: 5.5,
+        pad: ui.Insets.xy(10.0, 4.0),
+        font: ui.Font.sized(scaled_pt(12.0, s.settings.text_scale), ui.FACE_REGULAR),
+    })
+    v.row(key, ui.Box { style: track, w: ui.Sizing.hug(), align: .Center, gap: 2.0, pad: ui.Insets.all(2.0) }) { mut v =>
+        let i: u64 = 0u64
+        for item in move items {
+            let (lbl, msg) = move item
+            let is_sel = i == selected_idx
+            let st = if is_sel { active_st } else { idle_st }
+            v.button_styled("seg_${i}", lbl, st, move msg)
+            v.describe(if is_sel { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, lbl)
+            i += 1u64
+        }
+    }
+}
+
+priv fn st_secondary_btn(s: AppState, mut v: ui.View<AppMsg>, key: str, label: str, active: bool, move msg: AppMsg) {
+    let th = s.theme
+    let st = v.style(ui.Style {
+        bg: .Some(if active { th.accent_soft } else { st_group_bg(th) }),
+        hover_bg: .Some(if active { th.accent.with_alpha(0.22) } else { th.card_hover }),
+        pressed_bg: .Some(if active { th.accent.with_alpha(0.30) } else { th.text.with_alpha(0.16) }),
+        border: .Some(if active { th.accent.with_alpha(0.35) } else { th.field_border }),
+        border_w: 0.9,
+        color: .Some(if active { th.accent_bright } else { th.text }),
+        corners: .Capsule,
+        pad: ui.Insets.xy(10.0, 4.5),
+        font: ui.Font.sized(scaled_pt(12.0, s.settings.text_scale), ui.FACE_MEDIUM),
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+priv fn st_primary_btn(s: AppState, mut v: ui.View<AppMsg>, key: str, label: str, enabled: bool, move msg: AppMsg) {
+    let th = s.theme
+    let st = v.style(ui.Style {
+        bg: .Some(if enabled { th.primary_fill } else { st_seg_track_bg(th) }),
+        hover_bg: .Some(if enabled { th.accent_bright } else { st_seg_track_bg(th) }),
+        pressed_bg: .Some(if enabled { th.primary_fill } else { st_seg_track_bg(th) }),
+        color: .Some(if enabled { th.on_accent } else { th.text_muted }),
+        border: .Some(if enabled { th.on_accent.with_alpha(0.18) } else { chrome_soft_divider(th) }),
+        border_w: 0.75,
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 5.5),
+        font: ui.Font.sized(scaled_pt(12.5, s.settings.text_scale), ui.FACE_SEMIBOLD),
+    })
+    v.button_styled(key, label, st, if enabled { move msg } else { .Noop })
+}
+
+priv fn st_checkbox(s: AppState, mut v: ui.View<AppMsg>, key: str, checked: bool, partial: bool, move msg: AppMsg) {
+    let th = s.theme
+    let filled = checked || partial
+    let box_st = v.style(ui.Style {
+        bg: .Some(if filled { th.primary_fill } else { st_group_bg(th) }),
+        border: .Some(if filled { th.primary_fill } else { th.field_border }),
+        border_w: 1.1,
+        corners: .Squircle,
+        radius: 4.5,
+    })
+    let mark_st = v.style(ui.Style {
+        color: .Some(th.on_accent),
+        font: ui.Font.sized(11.0, ui.FACE_BOLD),
+    })
+    v.row(key, ui.Box {
+        style: box_st,
+        w: ui.Sizing.fixed(16.0),
+        h: ui.Sizing.fixed(16.0),
+        align: .Center,
+        justify: .Center,
+    }) { mut v =>
+        if checked {
+            icon_view_weighted(mut v, "chk", .Check, 12.0, 10.5, ui.FACE_BOLD, th.on_accent)
+        } else if partial {
+            v.text("dash", "−", mark_st)
+        }
+    }
+    v.on_click(move msg)
+}
+
+priv fn st_compact_field(s: AppState, mut v: ui.View<AppMsg>, key: str, placeholder: str, value: str, send: (move str) -> AppMsg) {
+    let th = s.theme
+    let clip = v.style(ui.Style { clip_children: true, radius: 7.0 })
+    let st = v.style(ui.Style {
+        bg: .Some(th.field_bg),
+        border: .Some(th.field_border),
+        border_w: 1.0,
+        color: .Some(th.text),
+        caret_ink: .Some(th.accent),
+        radius: 7.0,
+        clip_children: true,
+        pad: ui.Insets.xy(9.0, 4.0),
+        font: ui.Font.sized(scaled_pt(12.5, s.settings.text_scale), ui.FACE_REGULAR),
+    })
+    v.col("wrap_${key}", ui.Box { style: clip, w: ui.Sizing.fill() }) { mut v =>
+        v.field(key, placeholder, value, ui.FieldSpec { style: st, h: ui.Sizing.fixed(28.0) }, send)
+    }
+}
+
+// ---------- Shared Tidy Rule Destination Editor ----------
+
+priv fn tidy_rule_summary(s: AppState, cat: cp.core.FileCategory) -> (str, bool, bool) {
+    let rule = cp.fs.resolve_tidy_rule(cat, s.settings.tidy_rules)
+    match rule.kind {
+        .LeaveInDownloads => ("Leave in Downloads", false, false)
+        .DefaultSubfolder => {
+            let dest = cp.fs.resolve_tidy_dest_dir(s.settings.downloads_dir, cat, rule, s.home_dir) ?? ""
+            (cp.fs.format_tidy_dest_display(s.settings.downloads_dir, dest, s.home_dir), false, false)
+        }
+        .CustomSubfolder => {
+            let dest = cp.fs.resolve_tidy_dest_dir(s.settings.downloads_dir, cat, rule, s.home_dir) ?? ""
+            (cp.fs.format_tidy_dest_display(s.settings.downloads_dir, dest, s.home_dir), true, false)
+        }
+        .CustomFolder => {
+            let dest_opt = cp.fs.resolve_tidy_dest_dir(s.settings.downloads_dir, cat, rule, s.home_dir)
+            match dest_opt {
+                .None => ("Leave in Downloads", false, false)
+                .Some(dest) => {
+                    let missing = dest.is_empty() || s.settings_tidy.missing_dest_cats.contains(cat)
+                    (cp.fs.format_tidy_dest_display(s.settings.downloads_dir, dest, s.home_dir), true, missing)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_tidy_rule_editor(s: AppState, mut v: ui.View<AppMsg>, key: str, cat: cp.core.FileCategory) {
+    let th = s.theme
+    let rule = cp.fs.resolve_tidy_rule(cat, s.settings.tidy_rules)
+    let mode_idx: u64 = match rule.kind {
+        .DefaultSubfolder => 0u64
+        .CustomSubfolder => 1u64
+        .CustomFolder => 2u64
+        .LeaveInDownloads => 3u64
+    }
+    let panel = v.style(ui.Style {
+        bg: .Some(if th.dark { ui.Color.from_rgb(0x232328u32, 1.0) } else { ui.Color.from_rgb(0xf6f6f8u32, 1.0) }),
+        border: .Some(chrome_soft_divider(th)),
+        border_w: 1.0,
+        corners: .Squircle,
+        radius: 8.0,
+    })
+    let hint_st = v.style(ui.Style {
+        color: .Some(th.text_muted),
+        font: ui.Font.sized(scaled_pt(11.5, s.settings.text_scale), ui.FACE_REGULAR),
+    })
+    let warn_st = v.style(ui.Style {
+        color: .Some(th.danger),
+        font: ui.Font.sized(scaled_pt(11.5, s.settings.text_scale), ui.FACE_MEDIUM),
+    })
+    let ck = tidy_cat_key(cat)
+    v.col(key, ui.Box { style: panel, w: ui.Sizing.fill(), gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.row("mode_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.text("mode_lbl", "Destination", hint_st)
+            st_segmented(
+                s,
+                mut v,
+                "mode_seg_${ck}",
+                mode_idx,
+                [
+                    ("Default", .SettingsTidy(.SetTidyRuleKind { cat, kind: .DefaultSubfolder })),
+                    ("Subfolder", .SettingsTidy(.SetTidyRuleKind { cat, kind: .CustomSubfolder })),
+                    ("Folder", .SettingsTidy(.SetTidyRuleKind { cat, kind: .CustomFolder })),
+                    ("Leave", .SettingsTidy(.SetTidyRuleKind { cat, kind: .LeaveInDownloads })),
+                ],
+            )
+        }
+        match rule.kind {
+            .DefaultSubfolder => {
+                let def_sub = cp.core.FileCategory.default_tidy_subfolder(cat)
+                let dl_base = cp.core.path_basename(s.settings.downloads_dir)
+                let own_sub = cp.core.FileCategory.own_tidy_subfolder(cat)
+                v.row("def_info", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.text_box("txt", "Moves to ${dl_base}/${def_sub}/ (inside Downloads, not ~/${def_sub})", ui.Sizing.fill(), ui.Sizing.hug(), hint_st)
+                    if own_sub != def_sub {
+                        st_secondary_btn(s, mut v, "use_own_${ck}", "Use ${own_sub}/", false, .SettingsTidy(.SetTidyRuleKind { cat, kind: .CustomSubfolder }))
+                    }
+                }
+            }
+            .CustomSubfolder => {
+                let dl_base = cp.core.path_basename(s.settings.downloads_dir)
+                v.row("sub_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("prefix", "${dl_base}/", hint_st)
+                    st_compact_field(s, mut v, "sub_field_${ck}", "Subfolder name (e.g. ${cp.core.FileCategory.own_tidy_subfolder(cat)})", rule.target, { move text =>
+                        .SettingsTidy(.SetTidyRuleTarget { cat, target: move text })
+                    })
+                }
+                v.text_box("sub_hint", "Created inside your Downloads folder if it does not already exist.", ui.Sizing.fill(), ui.Sizing.hug(), hint_st)
+            }
+            .CustomFolder => {
+                v.row("fld_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    st_compact_field(s, mut v, "fld_field_${ck}", "Absolute folder path (e.g. ~/Documents or /Volumes/…)", rule.target, { move text =>
+                        .SettingsTidy(.SetTidyRuleTarget { cat, target: move text })
+                    })
+                    st_secondary_btn(s, mut v, "pick_${ck}", "Choose…", true, .SettingsTidy(.BrowseTidyRuleFolder(cat)))
+                }
+                let expanded = cp.fs.expand_tidy_home_path(rule.target, s.home_dir)
+                let is_missing = s.settings_tidy.missing_dest_cats.contains(cat)
+                if expanded.is_empty() {
+                    v.text_box("fld_warn", "Choose an existing destination folder anywhere on your Mac.", ui.Sizing.fill(), ui.Sizing.hug(), hint_st)
+                } else if is_missing {
+                    v.text_box("fld_warn", "Folder not found: ${cp.core.compact_path(expanded, s.home_dir)}", ui.Sizing.fill(), ui.Sizing.hug(), warn_st)
+                } else {
+                    v.text_box("fld_ok", "Moves directly to ${cp.core.compact_path(expanded, s.home_dir)}/", ui.Sizing.fill(), ui.Sizing.hug(), hint_st)
+                }
+            }
+            .LeaveInDownloads => {
+                v.text_box("leave_hint", "${cp.core.FileCategory.plural_label(cat)} stay in Downloads and will not be moved.", ui.Sizing.fill(), ui.Sizing.hug(), hint_st)
+            }
+        }
+    }
+}
+
+// ---------- Settings Sheet Tabs ----------
+
+priv fn draw_settings_tab_bar(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let tabs: Vec<(SettingsTab, str, IconKind)> = [
+        (.General, "General", .Settings),
+        (.Appearance, "Appearance", if th.dark { .Moon } else { .Sun }),
+        (.TidyDownloads, "Tidy Downloads", .Sparkles),
+        (.Apps, "Apps", .Terminal),
+    ]
+    let active_bg = if th.dark { ui.Color.from_rgb(0xffffffu32, 0.11) } else { ui.Color.from_rgb(0x000000u32, 0.075) }
+    v.row("settings_tabs", ui.Box { w: ui.Sizing.fill(), justify: .Center, align: .Center, gap: 6.0 }) { mut v =>
+        for i in 0u64..tabs.len() {
+            let (tab, label, icon) = tabs[i]
+            let chosen = s.settings_tidy.active_tab == tab
+            let tab_st = v.style(ui.Style {
+                bg: .Some(if chosen { active_bg } else { ui.Color.clear() }),
+                hover_bg: .Some(if chosen { active_bg } else { th.sidebar_hover }),
+                border: .Some(if chosen { chrome_soft_divider(th) } else { ui.Color.clear() }),
+                border_w: if chosen { 0.75 } else { 0.0 },
+                corners: .Squircle,
+                radius: 8.0,
+            })
+            let lbl_st = v.style(ui.Style {
+                color: .Some(if chosen { th.text } else { th.text_secondary }),
+                font: ui.Font.sized(scaled_pt(11.0, s.settings.text_scale), if chosen { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }),
+            })
+            let icon_ink = if chosen { th.accent } else { th.text_secondary }
+            v.col("stab_${i}", ui.Box {
+                style: tab_st,
+                w: ui.Sizing.fixed(108.0),
+                align: .Center,
+                justify: .Center,
+                gap: 3.0,
+                pad: ui.Insets.xy(8.0, 6.0),
+            }) { mut v =>
+                icon_view_weighted(mut v, "ic", icon, 20.0, 16.5, ui.FACE_REGULAR, icon_ink)
+                v.text("lb", label, lbl_st)
+            }
+            v.on_click(.SettingsTidy(.SetTab(tab)))
+        }
+    }
+}
+
+priv fn draw_settings_general(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    st_section_heading(s, mut v, "sec_startup", "Startup & Browsing")
+    st_group_card(s, mut v, "grp_startup") { mut v =>
+        v.row("row_reopen", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+            st_row_label(s, mut v, "lbl", "Reopen last folder on launch", "Resume where you left off instead of opening Downloads.")
+            st_switch(s, mut v, "sw_reopen", s.settings.start_in_last_folder, .SettingsTidy(.ToggleStartInLastFolder))
+        }
+        st_hairline(mut v, th, "sep_default_view")
+        let dv_idx: u64 = match s.settings.default_view {
+            .Grid => 0u64
+            .List => 1u64
+            .GroupByKind => 2u64
+            .GroupByDate => 3u64
+        }
+        v.row("row_default_view", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+            st_row_label(s, mut v, "lbl", "Default view", "Applied at launch and to new windows, tabs, and panes.")
+            st_segmented(
+                s,
+                mut v,
+                "seg_default_view",
+                dv_idx,
+                [
+                    ("Icons", .SettingsTidy(.SetDefaultView(.Grid))),
+                    ("List", .SettingsTidy(.SetDefaultView(.List))),
+                    ("Kind", .SettingsTidy(.SetDefaultView(.GroupByKind))),
+                    ("Date", .SettingsTidy(.SetDefaultView(.GroupByDate))),
+                ],
+            )
+        }
+        st_hairline(mut v, th, "sep_1")
+        v.row("row_hidden", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+            st_row_label(s, mut v, "lbl", "Show hidden files", "Display dotfiles and hidden system items (⌘⇧.).")
+            st_switch(s, mut v, "sw_hidden", s.settings.show_hidden, .ToggleShowHidden)
+        }
+    }
+
+    st_section_heading(s, mut v, "sec_downloads", "Downloads Location")
+    st_group_card(s, mut v, "grp_downloads") { mut v =>
+        let dl_short = cp.core.compact_path(s.settings.downloads_dir, s.home_dir)
+        let dl_display = if dl_short.len() > 38u64 {
+            let parent = cp.core.path_parent(dl_short)
+            "…/${cp.core.path_basename(parent)}/${cp.core.path_basename(s.settings.downloads_dir)}"
+        } else {
+            dl_short
+        }
+        v.row("row_dl", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+            st_row_label(s, mut v, "lbl", "Downloads folder", dl_display)
+            v.row("dl_btns", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 6.0 }) { mut v =>
+                st_secondary_btn(s, mut v, "choose", "Choose…", true, .BrowseDownloadsDir)
+                st_secondary_btn(s, mut v, "edit", if s.settings_edit_downloads { "Done Editing" } else { "Edit Path" }, s.settings_edit_downloads, .ToggleEditDownloadsPath)
+                st_secondary_btn(s, mut v, "copy", "Copy", false, .CopyPathText(s.settings.downloads_dir.clone()))
+            }
+        }
+        if s.settings_edit_downloads {
+            st_hairline(mut v, th, "sep_dl")
+            v.col("dl_edit_wrap", ui.Box { pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+                st_compact_field(s, mut v, "downloads_field", "Downloads folder path", s.settings.downloads_dir, { move text => .SetDownloadsDir(move text) })
+            }
+        }
+    }
+}
+
+priv fn draw_settings_appearance(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    st_section_heading(s, mut v, "sec_theme", "Theme")
+    st_group_card(s, mut v, "grp_theme") { mut v =>
+        v.row("row_theme", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+            st_row_label(s, mut v, "lbl", "Appearance", "Switch between Light and Dark Golden Gate palettes.")
+            st_segmented(
+                s,
+                mut v,
+                "seg_theme",
+                if s.theme.dark { 1u64 } else { 0u64 },
+                [
+                    ("Light", if s.theme.dark { .ToggleTheme } else { .Noop }),
+                    ("Dark", if s.theme.dark { .Noop } else { .ToggleTheme }),
+                ],
+            )
+        }
+    }
+
+    st_section_heading(s, mut v, "sec_sizing", "Typography & Icons")
+    st_group_card(s, mut v, "grp_sizing") { mut v =>
+        let scale_idx: u64 = if s.settings.text_scale < 0.95 { 0u64 }
+            else if s.settings.text_scale < 1.08 { 1u64 }
+            else if s.settings.text_scale < 1.20 { 2u64 }
+            else { 3u64 }
+        v.row("row_text", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+            st_row_label(s, mut v, "lbl", "Text size", "Scales labels, lists, and document typography.")
+            st_segmented(
+                s,
+                mut v,
+                "seg_text",
+                scale_idx,
+                [
+                    ("0.9×", .SetTextScale(0.9)),
+                    ("1.0×", .SetTextScale(1.0)),
+                    ("1.15×", .SetTextScale(1.15)),
+                    ("1.25×", .SetTextScale(1.25)),
+                ],
+            )
+        }
+        st_hairline(mut v, th, "sep_scale")
+        let icon_idx: u64 = match s.settings.icon_scale {
+            .Small => 0u64
+            .Medium => 1u64
+            .Large => 2u64
+        }
+        v.row("row_icon", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+            st_row_label(s, mut v, "lbl", "Icon size", "Card and thumbnail size in icon view.")
+            st_segmented(
+                s,
+                mut v,
+                "seg_icon",
+                icon_idx,
+                [
+                    ("Small", .SettingsTidy(.SetIconScale(.Small))),
+                    ("Medium", .SettingsTidy(.SetIconScale(.Medium))),
+                    ("Large", .SettingsTidy(.SetIconScale(.Large))),
+                ],
+            )
+        }
+    }
+
+    st_section_heading(s, mut v, "sec_chrome", "Window")
+    st_group_card(s, mut v, "grp_chrome") { mut v =>
+        v.row("row_sb", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+            st_row_label(s, mut v, "lbl", "Show sidebar", "Display Favorites, Locations, Workspaces, and Tags.")
+            st_switch(s, mut v, "sw_sb", !s.settings.sidebar_hidden, .ToggleSidebar)
+        }
+    }
+}
+
+priv fn draw_settings_tidy(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let dl_name = cp.core.path_basename(s.settings.downloads_dir)
+    let sub_st = v.style(ui.Style {
+        color: .Some(th.text_secondary),
+        font: ui.Font.sized(scaled_pt(11.5, s.settings.text_scale), ui.FACE_REGULAR),
+    })
+    v.row("tidy_intro", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.text_box("desc", "Choose where each file type goes when tidying ${dl_name}. Subfolders stay inside ${dl_name}.", ui.Sizing.fill(), ui.Sizing.hug(), sub_st)
+        v.row("preset_btns", ui.Box { w: ui.Sizing.hug(), gap: 6.0 }) { mut v =>
+            st_secondary_btn(s, mut v, "split_preset", "Split Types", false, .SettingsTidy(.ApplyTidySplitPreset))
+            if !s.settings.tidy_rules.is_empty() {
+                st_secondary_btn(s, mut v, "reset_rules", "Reset", false, .SettingsTidy(.ResetTidyRules))
+            }
+        }
+    }
+
+    let cats = cp.core.FileCategory.tidy_categories()
+    st_group_card(s, mut v, "grp_tidy_rules") { mut v =>
+        for i in 0u64..cats.len() {
+            let cat = cats[i]
+            let ck = tidy_cat_key(cat)
+            if i > 0u64 {
+                st_hairline(mut v, th, "sep_${ck}")
+            }
+            let (dest_lbl, is_custom, is_missing) = tidy_rule_summary(s, cat)
+            let expanded = s.settings_tidy.editing_rule_cat is .Some(ec) && ec == cat
+            let accent_ink = parse_hex_color(cp.core.FileCategory.color_hex(cat), th.accent)
+            let dest_st = v.style(ui.Style {
+                bg: .Some(if is_missing { th.danger_soft } else if is_custom { th.accent_soft } else { st_seg_track_bg(th) }),
+                color: .Some(if is_missing { th.danger } else if is_custom { th.accent_bright } else { th.text_secondary }),
+                corners: .Squircle,
+                radius: 6.0,
+                pad: ui.Insets.xy(8.0, 3.0),
+                font: ui.Font.sized(scaled_pt(11.5, s.settings.text_scale), ui.FACE_MEDIUM),
+            })
+            let name_st = v.style(ui.Style {
+                color: .Some(th.text),
+                font: ui.Font.sized(scaled_pt(12.5, s.settings.text_scale), ui.FACE_MEDIUM),
+            })
+            let ext_st = v.style(ui.Style {
+                color: .Some(th.text_muted),
+                font: ui.Font.sized(scaled_pt(11.0, s.settings.text_scale), ui.FACE_REGULAR),
+            })
+            v.col("rule_wrap_${ck}", ui.Box { w: ui.Sizing.fill(), gap: 6.0, pad: ui.Insets.xy(0.0, 7.0) }) { mut v =>
+                let row_st = v.style(ui.Style { hover_bg: .Some(th.card_hover), radius: 6.0 })
+                v.row("rule_row_${ck}", ui.Box { style: row_st, align: .Center, justify: .SpaceBetween, gap: 8.0, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+                    v.row("left", ui.Box { w: ui.Sizing.fill(), align: .Center, gap: 8.0 }) { mut v =>
+                        icon_view_weighted(mut v, "ic", tidy_cat_icon(cat), 18.0, 14.5, ui.FACE_REGULAR, accent_ink)
+                        v.col("names", ui.Box { w: ui.Sizing.fill(), gap: 1.0 }) { mut v =>
+                            v.text("nm", cp.core.FileCategory.plural_label(cat), name_st)
+                            v.text("ex", tidy_cat_extensions_hint(cat), ext_st)
+                        }
+                    }
+                    v.row("right", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 6.0 }) { mut v =>
+                        v.text("dst", dest_lbl, dest_st)
+                        icon_view_weighted(mut v, "chev", if expanded { .ChevronDown } else { .ChevronRight }, 14.0, 11.5, ui.FACE_SEMIBOLD, th.text_muted)
+                    }
+                }
+                v.on_click(.SettingsTidy(.ToggleEditSettingsRule(cat)))
+                if expanded {
+                    draw_tidy_rule_editor(s, mut v, "ed_${ck}", cat)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_settings_apps(s: AppState, mut v: ui.View<AppMsg>) {
+    devtools_draw_settings_apps(s, mut v)
+}
+
+// ---------- Public Settings Sheet Entry ----------
+
+pub fn draw_settings_sheet(_s: AppState, mut _v: ui.View<AppMsg>) {
+    // Settings is now a native movable macOS NSWindow (`cp_settings.m` / `settings_window.blood`),
+    // leaving all main file windows completely usable and interactive underneath.
+}
+
+// ---------- Public Tidy Downloads Preview Sheet Entry ----------
+
+priv fn count_active_tidy(plan: cp.core.TidyPlan) -> (u64, u64, u64) {
+    let active_files = 0u64
+    let active_bytes = 0u64
+    let dest_dirs = Set.new<str>()
+    for mv in plan.moves {
+        if mv.included && !mv.skipped_by_rule && !mv.dst.is_empty() {
+            active_files += 1u64
+            active_bytes += mv.size_bytes
+            dest_dirs.insert(cp.core.path_parent(mv.dst))
+        }
+    }
+    (active_files, active_bytes, dest_dirs.len())
+}
+
+pub fn draw_tidy_sheet(s: AppState, mut v: ui.View<AppMsg>) {
+    let th = s.theme
+    let scrim_a = if th.dark { 0.44 } else { 0.22 }
+    let veil = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        frost: 0.22,
+        bg: .Some(ui.Color.from_rgb(0x080810u32, scrim_a)),
+    })
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(st_sheet_bg(th)),
+        border: .Some(chrome_outer_contour(th)),
+        border_w: 1.0,
+        corners: .Squircle,
+        radius: 14.0,
+        shadow_blur: 32.0,
+        shadow_dy: 12.0,
+        shadow_alpha: if th.dark { 0.48 } else { 0.20 },
+        clip_children: true,
+    })
+    let hdr_st = v.style(ui.Style { bg: .Some(st_header_bg(th)) })
+    let title_st = v.style(ui.Style {
+        color: .Some(th.text),
+        font: ui.Font.sized(scaled_pt(15.0, s.settings.text_scale), ui.FACE_SEMIBOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(th.text_secondary),
+        font: ui.Font.sized(scaled_pt(12.0, s.settings.text_scale), ui.FACE_REGULAR),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(th.text_muted),
+        font: ui.Font.sized(scaled_pt(11.0, s.settings.text_scale), ui.FACE_REGULAR),
+    })
+
+    let w = std.num.min(760.0, std.num.max(400.0, s.win_w - 48.0))
+    let h = std.num.min(600.0, std.num.max(300.0, s.win_h - 56.0))
+
+    v.stack("tidy_modal", ui.Box { style: veil, h: ui.Sizing.fill() }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseTidyDownloads)
+        v.rect("backdrop", ui.Box { h: ui.Sizing.fill() })
+        v.on_click(.CloseTidyDownloads)
+        v.col("placement", ui.Box { h: ui.Sizing.fill(), align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.col("sheet", ui.Box { style: sheet_st, w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), gap: 0.0 }) { mut v =>
+                if s.tidy_plan is .Some(plan) {
+                    let (active_cnt, active_bytes, dest_cnt) = count_active_tidy(plan)
+                    let dl_compact = cp.core.compact_path(plan.target_dir, s.home_dir)
+                    let dl_name = cp.core.path_basename(plan.target_dir)
+
+                    // Header
+                    v.col("tidy_header", ui.Box { style: hdr_st, gap: 4.0, pad: ui.Insets { left: 18.0, right: 14.0, top: 13.0, bottom: 11.0, specified: true } }) { mut v =>
+                        v.row("top_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                            v.row("t_left", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 8.0 }) { mut v =>
+                                icon_view_weighted(mut v, "sp", .Sparkles, 18.0, 15.0, ui.FACE_MEDIUM, th.accent)
+                                v.text("title", "Tidy Downloads", title_st)
+                                v.text("src_lbl", "· ${dl_compact}", muted_st)
+                            }
+                            v.row("t_right", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 6.0 }) { mut v =>
+                                st_secondary_btn(s, mut v, "open_rules", "Rules…", false, .SettingsTidy(.OpenTidySettingsFromPreview))
+                                chrome_icon(mut v, th, "dismiss", .X, "", .CloseTidyDownloads)
+                            }
+                        }
+                        v.row("sum_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                            let folder_word = if dest_cnt == 1u64 { "folder" } else { "folders" }
+                            v.text("sum", "${active_cnt} of ${plan.moves.len()} files → ${dest_cnt} ${folder_word} · ${cp.core.format_bytes(active_bytes)}", sub_st)
+                            v.text("note", "${dl_name}/… paths stay inside ${dl_name}", muted_st)
+                        }
+                    }
+                    st_hairline(mut v, th, "hdr_sep")
+
+                    // Scrollable preview body
+                    v.scroll("tidy_body", ui.Box { w: ui.Sizing.fill(), h: ui.Sizing.fill(), gap: 10.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                        // Per-file failure report (if any file failed on apply)
+                        if !s.settings_tidy.last_failures.is_empty() {
+                            let err_card = v.style(ui.Style {
+                                bg: .Some(th.danger_soft),
+                                border: .Some(th.danger.with_alpha(0.35)),
+                                border_w: 1.0,
+                                corners: .Squircle,
+                                radius: 9.0,
+                            })
+                            let err_hdr = v.style(ui.Style { color: .Some(th.danger), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+                            let err_line = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+                            v.col("failures_box", ui.Box { style: err_card, gap: 4.0, pad: ui.Insets.all(10.0) }) { mut v =>
+                                v.row("f_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                    v.text("ft", "${s.settings_tidy.last_failures.len()} file(s) could not be moved", err_hdr)
+                                    st_secondary_btn(s, mut v, "dismiss_err", "Dismiss", false, .SettingsTidy(.DismissTidyFailures))
+                                }
+                                for fi in 0u64..s.settings_tidy.last_failures.len() {
+                                    let f = s.settings_tidy.last_failures[fi]
+                                    v.text_box("fl_${fi}", "${f.file_name}: ${f.reason}", ui.Sizing.fill(), ui.Sizing.hug(), err_line)
+                                }
+                            }
+                        }
+
+                        // Compact notes/suggestions banner when present
+                        if !plan.suggestions.is_empty() {
+                            let note_card = v.style(ui.Style {
+                                bg: .Some(st_group_bg(th)),
+                                border: .Some(chrome_soft_divider(th)),
+                                border_w: 1.0,
+                                corners: .Squircle,
+                                radius: 9.0,
+                            })
+                            let note_t = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
+                            let note_d = v.style(ui.Style { color: .Some(th.text_muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+                            v.col("notes_card", ui.Box { style: note_card, gap: 5.0, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+                                for si in 0u64..plan.suggestions.len() {
+                                    let tip = plan.suggestions[si]
+                                    let detail = if tip.kind == .Duplicates && !tip.paths.is_empty() && !tip.kept_paths.is_empty() {
+                                        "${cp.core.path_basename(tip.paths[0])} matches ${cp.core.path_basename(tip.kept_paths[0])} (${cp.core.format_bytes(tip.bytes)})"
+                                    } else {
+                                        tip.detail.clone()
+                                    }
+                                    v.row("tip_${si}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                                        icon_view_weighted(mut v, "ic", .Info, 14.0, 12.0, ui.FACE_MEDIUM, th.accent)
+                                        v.text("t", tip.title, note_t)
+                                        v.text_box("d", detail, ui.Sizing.fill(), ui.Sizing.hug(), note_d)
+                                    }
+                                }
+                            }
+                        }
+
+                        if plan.moves.is_empty() {
+                            st_group_card(s, mut v, "empty_card") { mut v =>
+                                v.row("empty_row", ui.Box { pad: ui.Insets.xy(0.0, 16.0), justify: .Center }) { mut v =>
+                                    v.text("empty_txt", "No loose files to organize in ${dl_compact}.", sub_st)
+                                }
+                            }
+                        } else {
+                            // One grouped card per real file type present in Downloads
+                            let cats = cp.core.FileCategory.tidy_categories()
+                            for ci in 0u64..cats.len() {
+                                let cat = cats[ci]
+                                let cat_indices: Vec<u64> = []
+                                let inc_cnt = 0u64
+                                let cat_bytes = 0u64
+                                for mi in 0u64..plan.moves.len() {
+                                    if plan.moves[mi].category == cat {
+                                        cat_indices.push(mi)
+                                        cat_bytes += plan.moves[mi].size_bytes
+                                        if plan.moves[mi].included && !plan.moves[mi].skipped_by_rule {
+                                            inc_cnt += 1u64
+                                        }
+                                    }
+                                }
+                                if cat_indices.is_empty() { continue }
+
+                                let ck = tidy_cat_key(cat)
+                                let all_inc = inc_cnt == cat_indices.len()
+                                let some_inc = inc_cnt > 0u64 && !all_inc
+                                let (dest_lbl, is_custom, is_missing) = tidy_rule_summary(s, cat)
+                                let rule = cp.fs.resolve_tidy_rule(cat, s.settings.tidy_rules)
+                                let is_leave = rule.kind == .LeaveInDownloads
+                                let editing = s.settings_tidy.preview_editing_cat is .Some(ec) && ec == cat
+                                let accent_ink = parse_hex_color(cp.core.FileCategory.color_hex(cat), th.accent)
+
+                                let type_hdr_st = v.style(ui.Style {
+                                    color: .Some(th.text),
+                                    font: ui.Font.sized(scaled_pt(13.0, s.settings.text_scale), ui.FACE_SEMIBOLD),
+                                })
+                                let dest_pill_st = v.style(ui.Style {
+                                    bg: .Some(if is_missing { th.danger_soft } else if is_leave { st_seg_track_bg(th) } else if is_custom { th.accent_soft } else { st_seg_track_bg(th) }),
+                                    hover_bg: .Some(th.card_hover),
+                                    border: .Some(if editing { th.accent } else if is_missing { th.danger.with_alpha(0.4) } else { chrome_soft_divider(th) }),
+                                    border_w: 0.85,
+                                    color: .Some(if is_missing { th.danger } else if is_leave { th.text_muted } else { th.accent_bright }),
+                                    corners: .Squircle,
+                                    radius: 6.5,
+                                    pad: ui.Insets.xy(8.0, 3.0),
+                                    font: ui.Font.sized(scaled_pt(11.5, s.settings.text_scale), ui.FACE_MEDIUM),
+                                })
+
+                                st_group_card(s, mut v, "type_card_${ck}") { mut v =>
+                                    // Type header with checkbox + destination selector
+                                    v.row("thdr_${ck}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+                                        v.row("t_l", ui.Box { w: ui.Sizing.fill(), align: .Center, gap: 8.0 }) { mut v =>
+                                            st_checkbox(s, mut v, "cb_cat_${ck}", all_inc, some_inc, .SettingsTidy(.ToggleTidyCategory(cat)))
+                                            icon_view_weighted(mut v, "ic", tidy_cat_icon(cat), 16.0, 14.0, ui.FACE_MEDIUM, accent_ink)
+                                            v.text("nm", cp.core.FileCategory.plural_label(cat), type_hdr_st)
+                                            v.text("cnt", "${inc_cnt}/${cat_indices.len()} · ${cp.core.format_bytes(cat_bytes)}", muted_st)
+                                        }
+                                        let arrow_lbl = if is_leave { "Leave in Downloads ▾" } else { "→ ${dest_lbl} ▾" }
+                                        v.button_styled("dest_btn_${ck}", arrow_lbl, dest_pill_st, .SettingsTidy(.ToggleEditPreviewRule(cat)))
+                                    }
+
+                                    // Inline destination editor for this type right inside preview
+                                    if editing {
+                                        v.col("ed_wrap_${ck}", ui.Box { pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 8.0, specified: true } }) { mut v =>
+                                            draw_tidy_rule_editor(s, mut v, "prev_ed_${ck}", cat)
+                                        }
+                                    }
+
+                                    st_hairline(mut v, th, "tsep_${ck}")
+
+                                    // Individual files under this type
+                                    let fname_on = v.style(ui.Style {
+                                        color: .Some(th.text),
+                                        font: ui.Font.sized(scaled_pt(12.5, s.settings.text_scale), ui.FACE_REGULAR),
+                                    })
+                                    let fname_off = v.style(ui.Style {
+                                        color: .Some(th.text_muted),
+                                        font: ui.Font.sized(scaled_pt(12.5, s.settings.text_scale), ui.FACE_REGULAR),
+                                    })
+                                    let dst_on = v.style(ui.Style {
+                                        color: .Some(th.accent_bright),
+                                        text_align: .Some(.Right),
+                                        font: ui.Font.sized(scaled_pt(11.5, s.settings.text_scale), ui.FACE_MEDIUM),
+                                    })
+                                    let dst_off = v.style(ui.Style {
+                                        color: .Some(th.text_muted),
+                                        text_align: .Some(.Right),
+                                        font: ui.Font.sized(scaled_pt(11.5, s.settings.text_scale), ui.FACE_REGULAR),
+                                    })
+                                    let dst_warn = v.style(ui.Style {
+                                        color: .Some(th.danger),
+                                        text_align: .Some(.Right),
+                                        font: ui.Font.sized(scaled_pt(11.5, s.settings.text_scale), ui.FACE_MEDIUM),
+                                    })
+
+                                    for fi in 0u64..cat_indices.len() {
+                                        let mi = cat_indices[fi]
+                                        let mv = plan.moves[mi]
+                                        let active = mv.included && !mv.skipped_by_rule
+                                        let row_bg = v.style(ui.Style {
+                                            bg: .Some(if fi % 2u64 == 1u64 { th.card_alt_bg.with_alpha(0.45) } else { ui.Color.clear() }),
+                                            radius: 5.0,
+                                        })
+                                        let dst_base = if mv.dst.is_empty() { "" } else { cp.core.path_basename(mv.dst) }
+                                        let renamed = active && !dst_base.is_empty() && dst_base != mv.file_name
+                                        let dest_text = if !active {
+                                            "Stays in ${dl_name}"
+                                        } else if is_missing {
+                                            "Missing: ${mv.dest_display}"
+                                        } else if renamed {
+                                            "→ ${mv.dest_display}${dst_base}"
+                                        } else {
+                                            "→ ${mv.dest_display}"
+                                        }
+                                        let dst_style = if !active { dst_off } else if is_missing { dst_warn } else { dst_on }
+
+                                        v.row("file_${mi}", ui.Box { style: row_bg, align: .Center, justify: .SpaceBetween, gap: 10.0, pad: ui.Insets { left: 10.0, right: 6.0, top: 5.0, bottom: 5.0, specified: true } }) { mut v =>
+                                            v.row("f_l", ui.Box { w: ui.Sizing.fill(), align: .Center, gap: 8.0 }) { mut v =>
+                                                st_checkbox(s, mut v, "cb_f_${mi}", active, false, if mv.skipped_by_rule { .SettingsTidy(.ToggleTidyCategory(cat)) } else { .SettingsTidy(.ToggleTidyFile(mv.src.clone())) })
+                                                v.text_box("fn", mv.file_name, ui.Sizing.fill(), ui.Sizing.hug(), if active { fname_on } else { fname_off })
+                                                v.text("sz", cp.core.format_bytes(mv.size_bytes), muted_st)
+                                            }
+                                            v.text_box("fd", dest_text, ui.Sizing.fixed(220.0), ui.Sizing.hug(), dst_style)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Footer
+                    st_hairline(mut v, th, "ftr_sep")
+                    v.row("tidy_footer", ui.Box { style: hdr_st, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+                        v.text("undo_hint", "One ⌘Z restores every move · Conflicts are renamed, never overwritten", muted_st)
+                        v.row("f_btns", ui.Box { w: ui.Sizing.hug(), align: .Center, gap: 8.0 }) { mut v =>
+                            st_secondary_btn(s, mut v, "cancel", "Cancel", false, .CloseTidyDownloads)
+                            let btn_lbl = if active_cnt == 0u64 {
+                                "Nothing to Move"
+                            } else if active_cnt == 1u64 {
+                                "Move 1 File"
+                            } else {
+                                "Move ${active_cnt} Files"
+                            }
+                            st_primary_btn(s, mut v, "apply", btn_lbl, active_cnt > 0u64, .ApplyTidyDownloads)
+                        }
+                    }
+                } else {
+                    v.col("missing_wrap", ui.Box { pad: ui.Insets.all(20.0), gap: 12.0 }) { mut v =>
+                        v.text("missing", "No tidy plan is available.", sub_st)
+                        st_secondary_btn(s, mut v, "close", "Close", false, .CloseTidyDownloads)
+                    }
+                }
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Key { key: .Escape, .. } => ui.Reply.Send(.CloseTidyDownloads),
+                    .Down { button: .Left, .. } => ui.Reply.Take,
+                    _ => ui.Reply.Pass,
+                }
+            }
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Key { key: .Escape, .. } => ui.Reply.Send(.CloseTidyDownloads),
+            _ => ui.Reply.Pass,
+        }
+    }
+}

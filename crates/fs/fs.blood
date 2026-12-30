@@ -1,0 +1,904 @@
+namespace cp.fs
+
+pub shareable extern service CpFsDates {
+    fn file_dates(
+        path: [u8],
+        follow: i32,
+        mut out_created_ns: i64,
+        mut out_added_ns: i64,
+    ) -> i32 = "cp_fs_file_dates"
+}
+
+@derive(Eq, Show)
+pub struct FsError {
+    pub message: str
+}
+
+pub fn fs_version() -> str {
+    "1.0"
+}
+
+priv fn io_err(action: str, path: str, _e: std.sys.IoError) -> FsError {
+    FsError { message: "${action} failed for ${path}" }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return .Less
+        }
+        if ab > bb {
+            return .Greater
+        }
+    }
+    cmp_u64(a.len(), b.len())
+}
+
+priv fn flip_ord(o: Ordering, ascending: bool) -> Ordering {
+    if ascending {
+        return o
+    }
+    match o {
+        .Less => .Greater
+        .Greater => .Less
+        .Equal => .Equal
+    }
+}
+
+priv fn category_rank(c: cp.core.FileCategory) -> u64 {
+    match c {
+        .Folder => 0u64
+        .Application => 1u64
+        .Video => 2u64
+        .Image => 3u64
+        .Pdf => 4u64
+        .Markdown => 5u64
+        .Document => 6u64
+        .Spreadsheet => 7u64
+        .Presentation => 8u64
+        .Code => 9u64
+        .Audio => 10u64
+        .Archive => 11u64
+        .Installer => 12u64
+        .Other => 13u64
+    }
+}
+
+priv fn group_canonical_category(group_name: str) -> cp.core.FileCategory {
+    match group_name {
+        "Folders" => .Folder
+        "Applications" => .Application
+        "Videos" => .Video
+        "Images" => .Image
+        "PDFs" => .Pdf
+        "Documents" => .Document
+        "Music" => .Audio
+        "Archives" => .Archive
+        "Installers" => .Installer
+        _ => .Other
+    }
+}
+
+priv fn group_display_rank(group_name: str) -> u64 {
+    match group_name {
+        "Folders" => 0u64
+        "Applications" => 1u64
+        "Videos" => 2u64
+        "Images" => 3u64
+        "PDFs" => 4u64
+        "Documents" => 5u64
+        "Music" => 6u64
+        "Archives" => 7u64
+        "Installers" => 8u64
+        _ => 9u64
+    }
+}
+
+priv fn split_stem_ext(name: str) -> (str, str) {
+    let ext = cp.core.file_extension(name)
+    if ext.is_empty() {
+        return (name.clone(), "")
+    }
+    let stem_len = name.len() - ext.len() - 1u64
+    let stem_view: view str = name[..stem_len]
+    let dot_ext_view: view str = name[stem_len..]
+    (stem_view.to_owned(), dot_ext_view.to_owned())
+}
+
+priv fn unique_dest_path(dest_dir: str, name: str) -> str needs { std.sys.Fs } {
+    let first = cp.core.join_path(dest_dir, name)
+    if !path_exists(first) {
+        return first
+    }
+    let (stem, dot_ext) = split_stem_ext(name)
+    let n = 2u64
+    while n < 10_000u64 {
+        let candidate_name = "${stem} (${n})${dot_ext}"
+        let candidate = cp.core.join_path(dest_dir, candidate_name)
+        if !path_exists(candidate) {
+            return candidate
+        }
+        n += 1u64
+    }
+    cp.core.join_path(dest_dir, "${stem} (copy)${dot_ext}")
+}
+
+priv fn unique_copy_path(dest_dir: str, name: str) -> str needs { std.sys.Fs } {
+    let first = cp.core.join_path(dest_dir, name)
+    if !path_exists(first) {
+        return first
+    }
+    let (stem, dot_ext) = split_stem_ext(name)
+    let second = cp.core.join_path(dest_dir, "${stem} copy${dot_ext}")
+    if !path_exists(second) {
+        return second
+    }
+    let n = 2u64
+    while n < 10_000u64 {
+        let candidate = cp.core.join_path(dest_dir, "${stem} copy ${n}${dot_ext}")
+        if !path_exists(candidate) {
+            return candidate
+        }
+        n += 1u64
+    }
+    second
+}
+
+priv fn make_op_id(now_ns: i64) -> u64 {
+    if now_ns > 0i64 {
+        now_ns.to_u64()
+    } else {
+        1u64
+    }
+}
+
+priv fn is_same_or_child_path(parent: str, candidate: str) -> bool {
+    let p = strip_trailing_slashes(parent)
+    let c = strip_trailing_slashes(candidate)
+    if p == c {
+        return true
+    }
+    if p == "/" {
+        return c.starts_with("/")
+    }
+    c.starts_with("${p}/")
+}
+
+priv fn strip_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let s: view str = path[..end]
+    s.to_owned()
+}
+
+priv fn delta_status_code(k: git.diff.DeltaKind) -> str {
+    match k {
+        .Added => "A"
+        .Deleted => "D"
+        .Modified => "M"
+        .TypeChanged => "T"
+    }
+}
+
+priv fn collect_dir_git_status(dir: str) -> Map<str, str> needs { std.sys.Fs } {
+    let map: Map<str, str> = Map.new()
+    let repo_res = try {
+        git.discover(dir)?
+    } catch {
+        _ => return map
+    }
+    if repo_res.bare {
+        return map
+    }
+    let ix = try {
+        git.index.read_with(repo_res.git_dir, git.index.Options {})?
+    } catch {
+        _ => return map
+    }
+    let diffs = try {
+        git.diff.diff_index_to_worktree(
+            repo_res,
+            ix,
+            git.diff.TreeDiffOptions { prefix: repo_res.prefix.clone() },
+        )?
+    } catch {
+        _ => return map
+    }
+    let prefix = repo_res.prefix
+    for i in 0u64..diffs.len() {
+        let rel = diffs[i].path
+        let sub: str = if prefix.is_empty() {
+            rel.clone()
+        } else if rel.starts_with(prefix) {
+            let tail: view str = rel[prefix.len()..]
+            tail.to_owned()
+        } else {
+            continue
+        }
+        let leaf: str = if (try sub.find("/")) is .Ok(slash) {
+            let first: view str = sub[..slash]
+            first.to_owned()
+        } else {
+            sub
+        }
+        if !leaf.is_empty() {
+            map.insert(move leaf, delta_status_code(diffs[i].kind))
+        }
+    }
+    map
+}
+
+priv fn build_fs_entry(
+    dir: str,
+    de: std.sys.DirEntry,
+    git_map: Map<str, str>,
+    count_subitems: bool,
+) -> cp.core.FsEntry needs { std.sys.Fs } {
+    let full_path = cp.core.join_path(dir, de.name)
+    let is_hidden = de.hidden || de.name.starts_with(".")
+    let is_symlink = de.kind == .Symlink
+
+    let lstat_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(full_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+
+    let follow_opt: Option<std.sys.Stat> = if is_symlink {
+        try {
+            .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full_path))?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+    } else {
+        .None
+    }
+
+    let eff_stat: Option<std.sys.Stat> = if follow_opt is .Some(fs) {
+        .Some(fs)
+    } else {
+        lstat_opt
+    }
+
+    let is_raw_dir = if de.kind == .Dir {
+        true
+    } else if follow_opt is .Some(fs) {
+        fs.kind == .Dir
+    } else {
+        false
+    }
+
+    let ext = cp.core.file_extension(de.name)
+    let is_app = is_raw_dir && ext == "app"
+    let is_package = is_raw_dir && cp.core.is_known_package_ext(ext)
+    let is_dir = is_raw_dir && !is_package
+
+    let size_known = !is_raw_dir
+    let size_bytes = if is_raw_dir {
+        0u64
+    } else if eff_stat is .Some(st) {
+        st.len
+    } else {
+        0u64
+    }
+
+    let modified_ns = if eff_stat is .Some(st) {
+        st.modified.ns
+    } else {
+        0i64
+    }
+
+    let (cat, kind_desc) = cp.core.classify_file(de.name, is_raw_dir)
+    let display_name = cp.core.display_name_for(de.name, is_app)
+    let in_progress = !is_raw_dir && cp.core.is_in_progress_download(de.name)
+
+    let item_count: Option<u64> = if count_subitems && is_dir && !is_symlink && cat == .Folder {
+        let sub_merged = merged_app_dirs(full_path)
+        if sub_merged.len() > 1u64 {
+            let seen_sub: Map<str, bool> = Map.new()
+            for sd in sub_merged {
+                if (try std.sys.Fs.list(sd)) is .Ok(kids) {
+                    for k in kids {
+                        if !k.hidden && !k.name.starts_with(".") {
+                            seen_sub.insert(cp.core.ascii_lower(k.name), true)
+                        }
+                    }
+                }
+            }
+            .Some(seen_sub.len())
+        } else {
+            try {
+                let kids = std.sys.Fs.list(full_path)?
+                .Some(kids.len())
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+        }
+    } else {
+        .None
+    }
+
+    let git_status = git_map.lookup(de.name) ?? ""
+
+    cp.core.FsEntry {
+        name: de.name.clone(),
+        display_name,
+        path: full_path,
+        is_dir,
+        is_app,
+        is_package,
+        is_symlink,
+        is_hidden,
+        category: cat,
+        ext,
+        kind_desc,
+        size_bytes,
+        size_known,
+        size_str: "",
+        item_count,
+        modified_ns,
+        modified_str: "",
+        created_ns: 0i64,
+        added_ns: 0i64,
+        tags: [],
+        in_progress,
+        dimensions: "",
+        git_status,
+        depth: 0u64,
+        sort_rank: 0u64,
+    }
+}
+
+priv fn cmp_entry_names(a: cp.core.FsEntry, b: cp.core.FsEntry) -> Ordering {
+    if a.sort_rank > 0u64 && b.sort_rank > 0u64 {
+        let r = cmp_u64(a.sort_rank, b.sort_rank)
+        if r != .Equal {
+            return r
+        }
+    }
+    let an = cp.core.FsEntry.shown_name(a)
+    let bn = cp.core.FsEntry.shown_name(b)
+    let c = cp.core.natural_cmp_str(an, bn)
+    if c == .Equal { cmp_str(a.name, b.name) } else { c }
+}
+
+priv fn entry_kind_label(e: cp.core.FsEntry) -> str {
+    if !e.kind_desc.is_empty() {
+        e.kind_desc.clone()
+    } else if e.is_dir {
+        "Folder"
+    } else {
+        cp.core.FileCategory.label(e.category)
+    }
+}
+
+pub fn sort_entries_by(
+    move entries: Vec<cp.core.FsEntry>,
+    sort: cp.core.SortKey,
+    ascending: bool,
+) -> Vec<cp.core.FsEntry> {
+    entries.sort_by { a, b =>
+        let primary = match sort {
+            .Name => cmp_entry_names(a, b)
+            .Kind => {
+                let ak = entry_kind_label(a)
+                let bk = entry_kind_label(b)
+                let kc = cp.core.natural_cmp_str(ak, bk)
+                if kc != .Equal { kc } else { cmp_u64(category_rank(a.category), category_rank(b.category)) }
+            }
+            .DateModified => cmp_i64(a.modified_ns, b.modified_ns)
+            .DateCreated => cmp_i64(a.created_ns, b.created_ns)
+            .DateAdded => cmp_i64(a.added_ns, b.added_ns)
+            .DateLastOpened => cmp_i64(a.modified_ns, b.modified_ns)
+            .Version => cmp_entry_names(a, b)
+            .Comments => cmp_entry_names(a, b)
+            .Tags => {
+                let at = if a.tags.is_empty() { "" } else { std.text.join(a.tags, ", ") }
+                let bt = if b.tags.is_empty() { "" } else { std.text.join(b.tags, ", ") }
+                cp.core.natural_cmp_str(at, bt)
+            }
+            .CloudStatus => cmp_entry_names(a, b)
+            .Size => {
+                if a.size_known != b.size_known {
+                    if a.size_known { Ordering.Greater } else { Ordering.Less }
+                } else {
+                    cmp_u64(a.size_bytes, b.size_bytes)
+                }
+            }
+        }
+        let ordered = flip_ord(primary, ascending)
+        if ordered != .Equal {
+            ordered
+        } else {
+            cmp_entry_names(a, b)
+        }
+    }
+    entries
+}
+
+pub fn can_list_directory(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.list(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Reads real macOS birth/creation timestamp (`ATTR_CMN_CRTIME` / `st_birthtimespec`)
+/// and directory-added timestamp (`ATTR_CMN_ADDEDTIME`) without ever opening file contents.
+pub fn read_file_dates(path: str, follow: bool) -> (i64, i64) needs { CpFsDates } {
+    let pb = std.bytes.of_str(path)
+    let created_ns: i64 = 0i64
+    let added_ns: i64 = 0i64
+    let _ = CpFsDates.file_dates(pb.view_of(), if follow { 1 } else { 0 }, mut created_ns, mut added_ns)
+    (created_ns, added_ns)
+}
+
+/// Populates real `created_ns` and `added_ns` for every entry in `entries`.
+pub fn enrich_entry_dates(mut entries: Vec<cp.core.FsEntry>) needs { CpFsDates } {
+    for i in 0u64..entries.len() {
+        let (cr, ad) = read_file_dates(entries[i].path, entries[i].is_symlink)
+        entries[i].created_ns = cr
+        entries[i].added_ns = ad
+    }
+}
+
+/// Lists a directory with real `created_ns` and `added_ns` populated before sorting.
+pub fn list_directory_with_dates(
+    dir: str,
+    show_hidden: bool,
+    sort: cp.core.SortKey,
+    ascending: bool,
+    filter_text: str,
+) -> Vec<cp.core.FsEntry> needs { std.sys.Fs, CpFsDates } {
+    let entries = list_directory(dir, show_hidden, .Name, true, filter_text)
+    enrich_entry_dates(mut entries)
+    sort_entries_by(move entries, sort, ascending)
+}
+
+/// Returns the macOS directories Finder merges for `path` (Applications and Utilities).
+pub fn merged_app_dirs(path: str) -> Vec<str> {
+    let clean = strip_trailing_slashes(path)
+    if clean == "/Applications" {
+        return [
+            "/Applications",
+            "/System/Applications",
+            "/System/Cryptexes/App/System/Applications",
+        ]
+    }
+    if clean == "/Applications/Utilities" || clean == "/System/Applications/Utilities" {
+        return [
+            "/Applications/Utilities",
+            "/System/Applications/Utilities",
+        ]
+    }
+    [clean]
+}
+
+/// Lists and merges multiple directories, deduplicating entries by case-insensitive filename (first directory wins).
+pub fn list_merged_directories(
+    dirs: Vec<str>,
+    show_hidden: bool,
+    sort: cp.core.SortKey,
+    ascending: bool,
+    filter_text: str,
+) -> Vec<cp.core.FsEntry> needs { std.sys.Fs } {
+    let filter_low = cp.core.ascii_lower(filter_text.trim())
+    let has_filter = !filter_low.is_empty()
+    let seen_names: Map<str, bool> = Map.new()
+    let entries: Vec<cp.core.FsEntry> = []
+    let empty_git: Map<str, str> = Map.new()
+
+    for di in 0u64..dirs.len() {
+        let d = dirs[di]
+        let raw = try {
+            std.sys.Fs.list(d)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        let count_sub = raw.len() <= 200u64
+        for i in 0u64..raw.len() {
+            let de = raw[i]
+            let is_hidden = de.hidden || de.name.starts_with(".")
+            if !show_hidden && is_hidden {
+                continue
+            }
+            let key = cp.core.ascii_lower(de.name)
+            if seen_names.contains_str(key) {
+                continue
+            }
+            let ent = build_fs_entry(d, de, empty_git, count_sub)
+            if has_filter {
+                let n_match = cp.core.ascii_lower(ent.name).contains(filter_low)
+                let d_match = cp.core.ascii_lower(cp.core.FsEntry.shown_name(ent)).contains(filter_low)
+                if !n_match && !d_match {
+                    continue
+                }
+            }
+            seen_names.insert(move key, true)
+            entries.push(move ent)
+        }
+    }
+
+    sort_entries_by(move entries, sort, ascending)
+}
+
+pub fn list_directory(
+    dir: str,
+    show_hidden: bool,
+    sort: cp.core.SortKey,
+    ascending: bool,
+    filter_text: str,
+) -> Vec<cp.core.FsEntry> needs { std.sys.Fs } {
+    let merged = merged_app_dirs(dir)
+    if merged.len() > 1u64 {
+        return list_merged_directories(merged, show_hidden, sort, ascending, filter_text)
+    }
+
+    let raw = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+
+    let filter_low = cp.core.ascii_lower(filter_text.trim())
+    let has_filter = !filter_low.is_empty()
+    let is_cloud = dir.contains("/Library/Mobile Documents/")
+        || dir.ends_with("/Library/Mobile Documents")
+        || dir.contains("/Library/CloudStorage/")
+        || dir.ends_with("/Library/CloudStorage")
+        || dir.contains("/Dropbox/")
+        || dir.ends_with("/Dropbox")
+    let git_map: Map<str, str> = if is_cloud { Map.new() } else { collect_dir_git_status(dir) }
+    let count_sub = !is_cloud && raw.len() <= 200u64
+
+    let entries: Vec<cp.core.FsEntry> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let de = raw[i]
+        let is_hidden = de.hidden || de.name.starts_with(".")
+        if !show_hidden && is_hidden {
+            continue
+        }
+        let ent = build_fs_entry(dir, de, git_map, count_sub)
+        if has_filter {
+            let n_match = cp.core.ascii_lower(ent.name).contains(filter_low)
+            let d_match = cp.core.ascii_lower(cp.core.FsEntry.shown_name(ent)).contains(filter_low)
+            if !n_match && !d_match {
+                continue
+            }
+        }
+        entries.push(move ent)
+    }
+
+    sort_entries_by(move entries, sort, ascending)
+}
+
+priv fn should_skip_recent_dir(name: str) -> bool {
+    name == ".git" || name == "node_modules" || name == "build" || name == "target" || name == ".Trash" || name == ".DS_Store" || name.ends_with(".app")
+}
+
+/// Lists recent regular files across Finder roots (`Desktop`, `Documents`, `Downloads`, `iCloud Drive`).
+pub fn list_recent_files(
+    roots: Vec<str>,
+    show_hidden: bool,
+    sort: cp.core.SortKey,
+    ascending: bool,
+    filter_text: str,
+    limit: u64,
+) -> Vec<cp.core.FsEntry> needs { std.sys.Fs } {
+    let filter_low = cp.core.ascii_lower(filter_text.trim())
+    let has_filter = !filter_low.is_empty()
+    let seen: Map<str, bool> = Map.new()
+    let collected: Vec<cp.core.FsEntry> = []
+    let empty_git: Map<str, str> = Map.new()
+    let visited_dirs: u64 = 0u64
+
+    let stack: Vec<(str, u64)> = []
+    for r in roots {
+        if !r.trim().is_empty() && path_exists(r) {
+            stack.push((r.clone(), 0u64))
+        }
+    }
+
+    while !stack.is_empty() && visited_dirs < 96u64 {
+        let (dir, depth) = stack.pop() ?? break
+        visited_dirs += 1u64
+        let raw = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for i in 0u64..raw.len() {
+            let de = raw[i]
+            let is_hidden = de.hidden || de.name.starts_with(".")
+            if !show_hidden && is_hidden {
+                continue
+            }
+            if should_skip_recent_dir(de.name) {
+                continue
+            }
+            let full = cp.core.join_path(dir, de.name)
+            if de.kind == .Dir {
+                if depth < 2u64 {
+                    stack.push((full, depth + 1u64))
+                }
+            } else if de.kind == .File {
+                if seen.contains_str(full) {
+                    continue
+                }
+                if has_filter && !cp.core.ascii_lower(de.name).contains(filter_low) {
+                    continue
+                }
+                seen.insert(full, true)
+                collected.push(build_fs_entry(dir, de, empty_git, false))
+            }
+        }
+    }
+
+    // Rank newest-modified files first before slicing to `limit`, then apply pane sort.
+    let by_date = sort_entries_by(move collected, .DateModified, false)
+    let cap = if limit == 0u64 || by_date.len() <= limit { by_date.len() } else { limit }
+    let capped: Vec<cp.core.FsEntry> = Vec.with_capacity(cap)
+    for i in 0u64..cap {
+        capped.push(by_date[i].clone())
+    }
+    if sort == .DateModified && !ascending {
+        capped
+    } else {
+        sort_entries_by(move capped, sort, ascending)
+    }
+}
+
+/// Lists items from macOS Public Share (`~/Public`) and CloudStorage (`~/Library/CloudStorage`).
+pub fn list_shared_entries(
+    home_dir: str,
+    show_hidden: bool,
+    sort: cp.core.SortKey,
+    ascending: bool,
+    filter_text: str,
+) -> Vec<cp.core.FsEntry> needs { std.sys.Fs } {
+    let dirs: Vec<str> = [
+        cp.core.join_path(home_dir, "Public"),
+        cp.core.join_path(home_dir, "Library/CloudStorage"),
+    ]
+    let out: Vec<cp.core.FsEntry> = []
+    let seen: Map<str, bool> = Map.new()
+    for d in dirs {
+        if !path_exists(d) {
+            continue
+        }
+        let ents = list_directory(d, show_hidden, sort, ascending, filter_text)
+        for ent in ents {
+            if !seen.contains_str(ent.path) {
+                seen.insert(ent.path.clone(), true)
+                out.push(ent.clone())
+            }
+        }
+    }
+    sort_entries_by(move out, sort, ascending)
+}
+
+pub fn group_entries_by_kind(entries: Vec<cp.core.FsEntry>) -> Vec<cp.core.KindGroupSummary> {
+    let counts: Map<str, u64> = Map.new()
+    let bytes: Map<str, u64> = Map.new()
+
+    for i in 0u64..entries.len() {
+        let g = cp.core.FileCategory.tidy_group_name(entries[i].category)
+        let prev_c = counts.lookup(g) ?? 0u64
+        let prev_b = bytes.lookup(g) ?? 0u64
+        counts.insert(g.clone(), prev_c + 1u64)
+        bytes.insert(move g, prev_b + entries[i].size_bytes)
+    }
+
+    let out: Vec<cp.core.KindGroupSummary> = []
+    let keys = counts.keys_view()
+    for i in 0u64..keys.len {
+        let g = keys[i].clone()
+        let c = counts.lookup(g) ?? 0u64
+        let b = bytes.lookup(g) ?? 0u64
+        if c > 0u64 {
+            out.push(cp.core.KindGroupSummary {
+                group_name: g.clone(),
+                category: group_canonical_category(g),
+                count: c,
+                total_bytes: b,
+            })
+        }
+    }
+
+    out.sort_by { a, b =>
+        let a_folder = a.group_name == "Folders"
+        let b_folder = b.group_name == "Folders"
+        if a_folder && !b_folder {
+            return .Less
+        }
+        if !a_folder && b_folder {
+            return .Greater
+        }
+        let by_bytes = cmp_u64(b.total_bytes, a.total_bytes)
+        if by_bytes != .Equal {
+            return by_bytes
+        }
+        let by_count = cmp_u64(b.count, a.count)
+        if by_count != .Equal {
+            return by_count
+        }
+        cmp_u64(group_display_rank(a.group_name), group_display_rank(b.group_name))
+    }
+
+    out
+}
+
+pub fn dir_stats_bounded(dir: str, max_entries: u64) -> (u64, u64) needs { std.sys.Fs } {
+    if max_entries == 0u64 {
+        return (0u64, 0u64)
+    }
+    let root_st = try {
+        std.sys.Fs.stat(dir)?
+    } catch {
+        std.sys.IoError { .. } => return (0u64, 0u64)
+    }
+    if root_st.kind == .File {
+        return (1u64, root_st.len)
+    }
+    if root_st.kind != .Dir {
+        return (0u64, 0u64)
+    }
+
+    let stack: Vec<str> = [dir.clone()]
+    let visited = 0u64
+    let file_count = 0u64
+    let total_bytes = 0u64
+
+    while !stack.is_empty() && visited < max_entries {
+        let cur = stack.pop() catch { NotFound => break }
+        let items = try {
+            std.sys.Fs.list(cur)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for i in 0u64..items.len() {
+            if visited >= max_entries {
+                break
+            }
+            let de = items[i]
+            visited += 1u64
+            let full = cp.core.join_path(cur, de.name)
+            if de.kind == .Dir {
+                stack.push(move full)
+            } else if de.kind == .File {
+                file_count += 1u64
+                let st_res: Option<std.sys.Stat> = try {
+                    Option.Some(std.sys.Fs.stat(full)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if st_res is .Some(st) {
+                    total_bytes += st.len
+                }
+            }
+        }
+    }
+
+    (file_count, total_bytes)
+}
+
+pub fn detect_git_repo(dir: str) -> Option<cp.core.GitRepoInfo> needs { std.sys.Fs } {
+    compute_git_repo_status(dir)
+}
+
+pub fn complete_path_prefix(prefix: str, show_hidden: bool) -> Vec<str> needs { std.sys.Fs } {
+    if prefix.is_empty() {
+        return []
+    }
+
+    let search_dir: str = ""
+    let leaf_prefix: str = ""
+    if prefix.ends_with("/") {
+        search_dir = prefix.clone()
+        leaf_prefix = ""
+    } else {
+        let last_slash: Option<u64> = .None
+        let idx = prefix.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            if prefix.byte(idx) == '/' {
+                last_slash = .Some(idx)
+                break
+            }
+        }
+        match last_slash {
+            .Some(pos) => {
+                if pos == 0u64 {
+                    search_dir = "/"
+                } else {
+                    let dir_v: view str = prefix[..pos]
+                    search_dir = dir_v.to_owned()
+                }
+                let leaf_v: view str = prefix[pos + 1u64..]
+                leaf_prefix = leaf_v.to_owned()
+            }
+            .None => return []
+        }
+    }
+
+    let entries = try {
+        std.sys.Fs.list(search_dir)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+
+    let leaf_low = cp.core.ascii_lower(leaf_prefix)
+    let explicit_dot = leaf_prefix.starts_with(".")
+    let matches: Vec<(bool, bool, str)> = []
+
+    for i in 0u64..entries.len() {
+        let de = entries[i]
+        let is_hidden = de.hidden || de.name.starts_with(".")
+        if is_hidden && !show_hidden && !explicit_dot {
+            continue
+        }
+        let name_low = cp.core.ascii_lower(de.name)
+        if !leaf_low.is_empty() && !name_low.starts_with(leaf_low) {
+            continue
+        }
+        let exact_case = leaf_prefix.is_empty() || de.name.starts_with(leaf_prefix)
+        let is_dir = de.kind == .Dir
+        let full = cp.core.join_path(search_dir, de.name)
+        matches.push((exact_case, is_dir, full))
+    }
+
+    matches.sort_by { a, b =>
+        let (a_exact, a_dir, a_path) = a
+        let (b_exact, b_dir, b_path) = b
+        if a_exact != b_exact {
+            return if a_exact { .Less } else { .Greater }
+        }
+        if a_dir != b_dir {
+            return if a_dir { .Less } else { .Greater }
+        }
+        cmp_str(cp.core.ascii_lower(a_path), cp.core.ascii_lower(b_path))
+    }
+
+    let limit = if matches.len() < 50u64 { matches.len() } else { 50u64 }
+    let out: Vec<str> = Vec.with_capacity(limit)
+    for i in 0u64..limit {
+        let (_, _, p) = matches[i]
+        out.push(p.clone())
+    }
+    out
+}

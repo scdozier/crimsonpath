@@ -1,0 +1,196 @@
+namespace cp.tools
+
+priv fn friendly_mac_model(raw_model: str) -> str {
+    let m = raw_model.trim()
+    if m.is_empty() {
+        return "Mac"
+    }
+    if m.starts_with("MacBookAir") || m.starts_with("Mac15,12") || m.starts_with("Mac15,13") || m.starts_with("Mac14,2") || m.starts_with("Mac14,15") || m.starts_with("Mac16,12") || m.starts_with("Mac16,13") {
+        return "MacBook Air (${m})"
+    }
+    if m.starts_with("MacBookPro") || m.starts_with("Mac16,1") || m.starts_with("Mac16,5") || m.starts_with("Mac16,6") || m.starts_with("Mac16,7") || m.starts_with("Mac16,8") || m.starts_with("Mac15,3") || m.starts_with("Mac15,6") || m.starts_with("Mac15,7") || m.starts_with("Mac15,8") || m.starts_with("Mac15,9") || m.starts_with("Mac15,10") || m.starts_with("Mac15,11") || m.starts_with("Mac14,5") || m.starts_with("Mac14,6") || m.starts_with("Mac14,7") || m.starts_with("Mac14,9") || m.starts_with("Mac14,10") {
+        return "MacBook Pro (${m})"
+    }
+    if m.starts_with("Macmini") || m.starts_with("Mac14,3") || m.starts_with("Mac14,12") || m.starts_with("Mac16,10") || m.starts_with("Mac16,11") {
+        return "Mac mini (${m})"
+    }
+    if m.starts_with("MacStudio") || m.starts_with("Mac13,1") || m.starts_with("Mac13,2") || m.starts_with("Mac14,13") || m.starts_with("Mac14,14") {
+        return "Mac Studio (${m})"
+    }
+    if m.starts_with("iMac") || m.starts_with("Mac15,4") || m.starts_with("Mac15,5") || m.starts_with("Mac16,2") || m.starts_with("Mac16,3") {
+        return "iMac (${m})"
+    }
+    if m.starts_with("MacPro") || m.starts_with("Mac14,8") {
+        return "Mac Pro (${m})"
+    }
+    m
+}
+
+priv fn format_memsize_str(raw_bytes_str: str) -> str {
+    let trimmed = raw_bytes_str.trim()
+    let bytes = try { std.text.parse_u64(trimmed)? } catch { _ => return "16 GB" }
+    let gib: u64 = 1024u64 * 1024u64 * 1024u64
+    if bytes < gib {
+        let mib = bytes / (1024u64 * 1024u64)
+        if mib == 0u64 {
+            return "16 GB"
+        }
+        return "${mib} MB"
+    }
+    let gb = (bytes + (gib / 2u64)) / gib
+    "${gb} GB"
+}
+
+priv fn parse_sw_vers_output(raw: str) -> str {
+    let product = "macOS"
+    let version = ""
+    let build = ""
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if (try std.text.split_once(ln, ":")) is .Ok(pair) {
+            let key = pair.before.trim()
+            let val = pair.after.trim()
+            if key == "ProductName" && !val.is_empty() {
+                product = val
+            } else if key == "ProductVersion" && !val.is_empty() {
+                version = val
+            } else if key == "BuildVersion" && !val.is_empty() {
+                build = val
+            }
+        }
+    }
+    if version.is_empty() {
+        return product
+    }
+    if build.is_empty() {
+        "${product} ${version}"
+    } else {
+        "${product} ${version} (${build})"
+    }
+}
+
+/// Parses `uptime` output like "12:40  up 21 days, 16:50, 6 users, load averages: ..." -> "21 days, 16:50".
+priv fn parse_uptime_output(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let up_pos = try { trimmed.find("up ")? } catch { _ => return trimmed }
+    let after_up: view str = trimmed[up_pos + 3u64..]
+    let after_owned = after_up.to_owned()
+    // Cut before ", N user" or ", load average"
+    let cut_end = after_owned.len()
+    if (try after_owned.find(" user")) is .Ok(u_pos) {
+        // Walk back to the comma preceding the user count
+        let comma_pos = u_pos
+        while comma_pos > 0u64 {
+            comma_pos -= 1u64
+            if after_owned.byte(comma_pos) == ',' {
+                cut_end = comma_pos
+                break
+            }
+        }
+    } else if (try after_owned.find("load average")) is .Ok(l_pos) {
+        let comma_pos = l_pos
+        while comma_pos > 0u64 {
+            comma_pos -= 1u64
+            if after_owned.byte(comma_pos) == ',' {
+                cut_end = comma_pos
+                break
+            }
+        }
+    }
+    let part: view str = after_owned[..cut_end]
+    part.trim()
+}
+
+/// Parses `df -k /` output into `(total_bytes, free_bytes)`.
+priv fn parse_df_k_output(raw: str) -> (u64, u64) {
+    let lines = raw.lines()
+    for i in 1u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() {
+            continue
+        }
+        let cols = std.text.split_whitespace(ln)
+        // Filesystem 1024-blocks Used Available Capacity ...
+        if cols.len() >= 4u64 {
+            let total_k = try { std.text.parse_u64(cols[1])? } catch { _ => 0u64 }
+            let avail_k = try { std.text.parse_u64(cols[3])? } catch { _ => 0u64 }
+            if total_k > 0u64 {
+                return (total_k * 1024u64, avail_k * 1024u64)
+            }
+        }
+    }
+    (0u64, 0u64)
+}
+
+/// Collects macOS system hardware/OS/disk summary for the "About This Mac" panel.
+pub fn collect_mac_system_info(home: str) -> cp.core.MacSystemInfo needs { std.sys.Fs, std.sys.Process } {
+    let _ = home
+    let timeout_ns: u64 = 5_000_000_000u64
+    let specs: Vec<CmdSpec> = [
+        CmdSpec { program: "sysctl", args: ["-n", "hw.model"] },
+        CmdSpec { program: "sysctl", args: ["-n", "machdep.cpu.brand_string"] },
+        CmdSpec { program: "sysctl", args: ["-n", "hw.memsize"] },
+        CmdSpec { program: "sw_vers", args: [] },
+        CmdSpec { program: "hostname", args: [] },
+        CmdSpec { program: "uptime", args: [] },
+        CmdSpec { program: "df", args: ["-k", "/"] },
+    ]
+    let outs = run_cmds_parallel(specs, 4u64, timeout_ns, false)
+
+    let model_name = if outs.len() > 0u64 && outs[0] is .Some(s) && !s.trim().is_empty() {
+        friendly_mac_model(s)
+    } else {
+        "Mac"
+    }
+
+    let chip = if outs.len() > 1u64 && outs[1] is .Some(s) && !s.trim().is_empty() {
+        s.trim()
+    } else {
+        "Apple Silicon"
+    }
+
+    let memory_str = if outs.len() > 2u64 && outs[2] is .Some(s) && !s.trim().is_empty() {
+        format_memsize_str(s)
+    } else {
+        "16 GB"
+    }
+
+    let macos_version = if outs.len() > 3u64 && outs[3] is .Some(s) && !s.trim().is_empty() {
+        parse_sw_vers_output(s)
+    } else {
+        "macOS"
+    }
+
+    let hostname = if outs.len() > 4u64 && outs[4] is .Some(s) && !s.trim().is_empty() {
+        s.trim()
+    } else {
+        "Mac"
+    }
+
+    let uptime_str = if outs.len() > 5u64 && outs[5] is .Some(s) {
+        parse_uptime_output(s)
+    } else {
+        ""
+    }
+
+    let (disk_total_bytes, disk_free_bytes) = if outs.len() > 6u64 && outs[6] is .Some(s) {
+        parse_df_k_output(s)
+    } else {
+        (0u64, 0u64)
+    }
+
+    cp.core.MacSystemInfo {
+        model_name,
+        chip,
+        memory_str,
+        macos_version,
+        hostname,
+        uptime_str,
+        disk_total_bytes,
+        disk_free_bytes,
+    }
+}

@@ -1,0 +1,106 @@
+namespace crimsonpath
+
+pub const MACOS_EVT_NONE: i32 = 0
+pub const MACOS_EVT_OPEN_SETTINGS: i32 = 1
+pub const MACOS_EVT_ABOUT_MAC: i32 = 2
+pub const MACOS_EVT_NEW_FOLDER: i32 = 3
+pub const MACOS_EVT_NEW_WORKSPACE: i32 = 4
+pub const MACOS_EVT_TIDY_DOWNLOADS: i32 = 5
+pub const MACOS_EVT_TRASH_SELECTED: i32 = 6
+pub const MACOS_EVT_UNDO: i32 = 7
+pub const MACOS_EVT_TOGGLE_DUAL: i32 = 8
+pub const MACOS_EVT_TOGGLE_HIDDEN: i32 = 9
+pub const MACOS_EVT_GLOBAL_SEARCH: i32 = 10
+pub const MACOS_EVT_GO_PATH: i32 = 11
+pub const MACOS_EVT_PEEK: i32 = 12
+pub const MACOS_EVT_FS_CHANGED: i32 = 15
+pub const MACOS_EVT_SIZES_READY: i32 = 30
+pub const MACOS_EVT_NEW_WINDOW: i32 = 16
+pub const MACOS_EVT_NEW_TAB: i32 = 17
+pub const MACOS_EVT_CLOSE_TAB: i32 = 18
+pub const MACOS_EVT_REOPEN_TAB: i32 = 19
+pub const MACOS_EVT_NEXT_TAB: i32 = 20
+pub const MACOS_EVT_PREV_TAB: i32 = 21
+pub const MACOS_EVT_SHOW_ALL_TABS: i32 = 22
+pub const MACOS_EVT_GO_DESKTOP: i32 = 23
+pub const MACOS_EVT_TOGGLE_TAB_BAR: i32 = 24
+pub const MACOS_EVT_MOVE_TAB_NEW_WIN: i32 = 25
+pub const MACOS_EVT_MERGE_WINDOWS: i32 = 26
+pub const MACOS_EVT_CLOSE_OTHER_TABS: i32 = 27
+pub const MACOS_EVT_IPC_OPEN: i32 = 28
+pub const MACOS_EVT_CLOSE_WINDOW: i32 = 29
+pub const MACOS_EVT_DRAG_WAKE: i32 = 31
+pub const MACOS_EVT_RENAME_COMMIT: i32 = 32
+pub const MACOS_EVT_RENAME_CANCEL: i32 = 33
+pub const MACOS_EVT_MEMORY_PRESSURE: i32 = 34
+pub const MACOS_EVT_MD_IMAGE: i32 = 35
+pub const MACOS_EVT_TOGGLE_LIST_COLUMN: i32 = 36
+pub const MACOS_EVT_CONNECT_SERVER: i32 = 37
+pub const MACOS_EVT_GO_NETWORK: i32 = 38
+pub const MACOS_EVT_GET_INFO: i32 = 39
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct MacOsBridgeEvent {
+    pub kind: i32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub cg_wid: i32 = 0
+}
+
+extern service CpMacOs {
+    fn init() -> i32 = "cp_macos_init"
+    fn ensure_menus() -> i32 = "cp_macos_ensure_menus"
+    fn watch_dirs(paths: [u8]) -> i32 = "cp_macos_watch_dirs"
+    fn install_drop_targets() -> i32 = "cp_macos_install_drop_targets"
+    fn arm_drag(paths: [u8]) -> i32 = "cp_macos_arm_drag"
+    fn take_drop(mut out_buf: [u8], mut out_copy: i32) -> i32 = "cp_macos_take_drop"
+    fn synth(kind: i32, x: f32, y: f32, clicks: i32, mods: i32, text: [u8]) -> i32 = "cp_macos_synth"
+    fn poll_event(mut out: MacOsBridgeEvent) -> i32 = "cp_macos_poll_event"
+    fn rename_show(cg_wid: i32, path: [u8], x: f32, y: f32, w: f32, h: f32, vx: f32, vy: f32, vw: f32, vh: f32, centered: i32, keep_ext: i32) -> i32 = "cp_macos_rename_show"
+    fn rename_hide() -> i32 = "cp_macos_rename_hide"
+    fn rename_take(mut out_buf: [u8]) -> i32 = "cp_macos_rename_take"
+    fn open_file(path: [u8]) -> i32 = "cp_macos_open_file"
+    fn open_with_app(path: [u8], app_name: [u8]) -> i32 = "cp_macos_open_with_app"
+    fn reveal_file(path: [u8]) -> i32 = "cp_macos_reveal_file"
+    fn trash_file(path: [u8], mut out_trashed: [u8]) -> i32 = "cp_macos_trash_file"
+    fn disk_stats(path: [u8], mut out_total: u64, mut out_free: u64) -> i32 = "cp_macos_disk_stats"
+    fn sys_model(mut out_buf: [u8]) -> i32 = "cp_macos_sys_model"
+    fn choose_folder(initial: [u8], mut out_buf: [u8]) -> i32 = "cp_macos_choose_folder"
+    fn pdf_thumb(path: [u8], max_dim: u32, mut out_rgba: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "cp_macos_pdf_thumb"
+    fn window_metrics(mut out_cg_wid: i32, mut out_close_x: f32, mut out_zoom_right: f32, mut out_max_y: f32) -> i32 = "cp_macos_window_metrics"
+    fn read_tags(path: [u8], mut out_buf: [u8]) -> i32 = "cp_macos_read_tags"
+    fn set_tags(path: [u8], tags_csv: [u8]) -> i32 = "cp_macos_set_tags"
+    fn open_special(kind: [u8]) -> i32 = "cp_macos_open_special"
+    fn system_palette(dark: i32, mut out_rgb: [u32], mut out_alpha: [f32]) -> i32 = "cp_macos_system_palette"
+    fn batch_meta(paths: [u8], mut out_buf: [u8]) -> i32 = "cp_macos_batch_meta"
+    fn sort_order(names: [u8], mut out_ranks: [u32]) -> i32 = "cp_macos_sort_order"
+    fn file_icon(path: [u8], pixel_size: u32, mut out_rgba: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "cp_macos_file_icon"
+    fn bundle_size(path: [u8], mut out_bytes: u64) -> i32 = "cp_macos_bundle_size"
+    fn format_bytes_native(bytes: u64, mut out_buf: [u8]) -> i32 = "cp_macos_format_bytes"
+    fn single_instance_try_forward(sock_path: [u8], root_path: [u8]) -> i32 = "cp_macos_single_instance_try_forward"
+    fn single_instance_listen(sock_path: [u8]) -> i32 = "cp_macos_single_instance_listen"
+    fn poll_ipc_path(mut out_buf: [u8]) -> i32 = "cp_macos_poll_ipc_path"
+    fn install_reopen_hook() -> i32 = "cp_macos_install_reopen_hook"
+    fn key_window_cg_id() -> i32 = "cp_macos_key_window_cg_id"
+    fn activate_app() -> i32 = "cp_macos_activate_app"
+    fn undo_sync(can_undo: i32, undo_name: [u8], can_redo: i32, redo_name: [u8], text_focused: i32) -> i32 = "cp_macos_undo_sync"
+    fn undo_menu_info(mut out_buf: [u8]) -> i32 = "cp_macos_undo_menu_info"
+    fn create_alias(target: [u8], alias_path: [u8]) -> i32 = "cp_macos_create_alias"
+    fn rename_excl(from: [u8], to: [u8]) -> i32 = "cp_macos_rename_excl"
+    fn trash_restore(trashed: [u8], orig: [u8]) -> i32 = "cp_macos_trash_restore"
+    fn memory_init() -> i32 = "cp_macos_memory_init"
+    fn memory_pressure_take() -> i32 = "cp_macos_memory_pressure_take"
+    fn malloc_trim() -> i32 = "cp_macos_malloc_trim"
+    fn trim_native_caches(aggressive: i32) -> i32 = "cp_macos_trim_native_caches"
+    fn autorelease_push() -> u64 = "cp_macos_autorelease_push"
+    fn autorelease_pop(token: u64) -> i32 = "cp_macos_autorelease_pop"
+    fn window_cg_id_for_handle(handle: u64) -> i32 = "cp_macos_window_cg_id_for_handle"
+    fn md_image_info(src: [u8], max_dim: u32, mut out_w: u32, mut out_h: u32, mut out_natural_w: u32, mut out_natural_h: u32) -> i32 = "cp_macos_md_image_info"
+    fn md_anim_next(src: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "cp_macos_md_anim_next"
+    fn md_image_pixels(src: [u8], w: u32, h: u32, mut out_rgba: [u8]) -> i32 = "cp_macos_md_image_pixels"
+    fn reduce_motion() -> i32 = "cp_macos_reduce_motion"
+    fn show_column_menu(cg_wid: i32, x: f32, y: f32, checked_mask: u32) -> i32 = "cp_macos_show_column_menu"
+    fn md_open_file_panel(initial_dir: [u8], mut out_buf: [u8]) -> i32 = "cp_macos_md_open_file_panel"
+    fn md_save_file_panel(dir: [u8], name: [u8], title: [u8], mut out_buf: [u8]) -> i32 = "cp_macos_md_save_file_panel"
+    fn set_editor_dirty(dirty: i32) -> i32 = "cp_macos_set_editor_dirty"
+}

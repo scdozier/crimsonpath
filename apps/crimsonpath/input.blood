@@ -1,0 +1,323 @@
+namespace crimsonpath
+
+// Finder-style pointer and keyboard behaviour: press/release selection, drops and file keys.
+// Every `on_input` here must be attached AFTER its container closes, or Blood ignores it.
+
+priv fn workspace_uri_prefix() -> str { "workspace://" }
+
+fn workspace_uri(id: u64) -> str { "${workspace_uri_prefix()}${id}" }
+
+fn workspace_from_uri(s: AppState, path: str) -> Option<u64> {
+    for ws in s.workspaces {
+        if workspace_uri(ws.id) == path { return .Some(ws.id) }
+    }
+    .None
+}
+
+/// Left button down on a file. An item that is already selected keeps the whole selection so it
+/// can be dragged; `entry_release` narrows it if no drag followed.
+fn entry_press(mut s: AppState, pane: u64, path: str, cmd: bool, shift: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    s.narrow_on_release = .None
+    if pane >= s.panes.len() { return }
+    if !cmd && !shift && s.panes[pane].selected_paths.contains(path) {
+        s.narrow_on_release = .Some(path.clone())
+        close_transient_menus(mut s)
+        s.active_pane_idx = pane
+    } else {
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .SelectEntry { pane, path: path.clone(), multi: cmd, range: shift }, mut cmds)
+    }
+    s.pending_drag_paths = if s.panes[pane].selected_paths.contains(path) { active_pane_selected(s) } else { [] }
+}
+
+fn entry_release(mut s: AppState, pane: u64, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // Blood's left release carries no modifiers, so the press decides whether to narrow.
+    let narrow = s.narrow_on_release is .Some(held) && held == path
+    s.narrow_on_release = .None
+    if !narrow || pane >= s.panes.len() || s.panes[pane].selected_paths.len() < 2u64 { return }
+    let cmds = ui.Cmds.new<AppMsg>()
+    update(mut s, .SelectEntry { pane, path: path.clone(), multi: false, range: false }, mut cmds)
+}
+
+fn volume_of(path: str) -> str {
+    if !path.starts_with("/Volumes/") { return "/" }
+    let rest = path[9u64..].clone()
+    let name = rest.split("/")
+    "/Volumes/${name[0]}"
+}
+
+/// Files dropped on `target` (a folder, a file inside one, or the Trash). Finder rules: move on the
+/// same volume, copy across volumes or with Option, and never a folder into itself.
+fn perform_drop(mut s: AppState, paths: Vec<str>, target: str, copy: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if paths.is_empty() || target.is_empty() || is_virtual_finder_path(target) || target.starts_with(workspace_uri_prefix()) || paths.contains(target) { return }
+    if places_is_trash_path(s, target) {
+        do_trash_paths(mut s, paths, "Moved to Trash")
+        return
+    }
+    // A file or package (app, Photos library) is not a destination: use the folder that holds it.
+    let dir = if dir_exists(target) && !is_package_path_fallback(target) { target.clone() } else { cp.core.path_parent(target) }
+    if paths.contains(dir) { return }
+    let copying = copy || volume_of(paths[0]) != volume_of(dir)
+    let srcs: Vec<str> = []
+    for p in paths {
+        if copying || cp.core.path_parent(p) != dir { srcs.push(p.clone()) }
+    }
+    if srcs.is_empty() { return }
+    if s.copy_jobs.native_ready {
+        copy_jobs_request_drop(mut s, srcs, dir, copying)
+        return
+    }
+    let done = if copying { try cp.fs.copy_entries(srcs, dir, s.now_ns) } else { try cp.fs.move_entries(srcs, dir, s.now_ns) }
+    match done {
+        .Ok(rec) => {
+            let count = rec.ops.len()
+            push_undo(mut s, move rec)
+            capture_pending_undo_fingerprints(mut s)
+            refresh_all_panes(mut s)
+            let verb = if copying { "Copied" } else { "Moved" }
+            push_toast(mut s, "${verb} ${count} item(s) to ${cp.core.path_basename(dir)}", true)
+        }
+        .Err(e) => push_toast(mut s, "Drop failed: ${e.message}", false)
+    }
+}
+
+/// Sidebar rows: right-click menu and drop target. Attach after the row closes.
+fn sidebar_input(mut v: ui.View<AppMsg>, source: str) {
+    let path = source.clone()
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button: .Right, .. } => .Take,
+            .Up { button: .Right } => .Send(.OpenSidebarMenu { path: path.clone(), x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }),
+            .Down { button: .Middle, .. } => .Take,
+            .Up { button: .Middle } => .Send(.DropOnto(path.clone())),
+            _ => .Pass,
+        }
+    }
+}
+
+/// Makes the node just closed a place files can be dropped.
+fn drop_zone(mut v: ui.View<AppMsg>, source: str) {
+    let target = source.clone()
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button: .Middle, .. } => .Take,
+            .Up { button: .Middle } => .Send(.DropOnto(target.clone())),
+            _ => .Pass,
+        }
+    }
+}
+
+// shortcut: arrows walk the filtered entry order, so grid rows step by one and Group by Kind may
+// jump; use the drawn order when the views expose it.
+fn select_step(mut s: AppState, delta: i64, extend: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pane = s.active_pane_idx
+    if pane >= s.panes.len() { return }
+    let query = cp.core.ascii_lower(s.panes[pane].filter_text.trim())
+    let shown: Vec<str> = []
+    for ent in s.panes[pane].entries {
+        if browser_matches(ent, query) && pages_downloads_entry_matches(s, s.panes[pane], ent) { shown.push(ent.path.clone()) }
+    }
+    if shown.is_empty() { return }
+    let at: Option<u64> = .None
+    if s.panes[pane].selected_paths.len() > 0u64 {
+        let edge = if delta > 0i64 { s.panes[pane].selected_paths[s.panes[pane].selected_paths.len() - 1u64].clone() } else { s.panes[pane].selected_paths[0].clone() }
+        for i in 0u64..shown.len() {
+            if shown[i] == edge { at = .Some(i) }
+        }
+    }
+    let next = match at {
+        .Some(i) => if delta < 0i64 { if i == 0u64 { 0u64 } else { i - 1u64 } } else { std.num.min(i + 1u64, shown.len() - 1u64) }
+        .None => if delta < 0i64 { shown.len() - 1u64 } else { 0u64 }
+    }
+    let path = shown[next].clone()
+    if extend {
+        if !s.panes[pane].selected_paths.contains(path) {
+            if delta > 0i64 {
+                s.panes[pane].selected_paths.push(path.clone())
+            } else {
+                let grown: Vec<str> = [path.clone()]
+                for p in s.panes[pane].selected_paths { grown.push(p.clone()) }
+                s.panes[pane].selected_paths = grown
+            }
+        }
+        browser_ensure_path_visible(mut s, pane, path)
+        return
+    }
+    let cmds = ui.Cmds.new<AppMsg>()
+    update(mut s, .SelectEntry { pane, path: path.clone(), multi: false, range: false }, mut cmds)
+    browser_ensure_path_visible(mut s, pane, path)
+}
+
+fn select_all_shown(mut s: AppState) {
+    let pane = s.active_pane_idx
+    if pane >= s.panes.len() { return }
+    let query = cp.core.ascii_lower(s.panes[pane].filter_text.trim())
+    let all: Vec<str> = []
+    for ent in s.panes[pane].entries {
+        if browser_matches(ent, query) && pages_downloads_entry_matches(s, s.panes[pane], ent) { all.push(ent.path.clone()) }
+    }
+    s.panes[pane].selected_paths = all
+}
+
+priv fn dialog_open(s: AppState) -> bool {
+    s.layout_save_modal_open || s.ws_modal_open || s.bm_modal_open || s.tidy_open
+        || s.clean_confirm_open || s.ai_confirm_stop_pid.is_some() || s.ai_add_project_open
+        || s.about_mac_open || s.settings_open || s.new_folder_open || s.undo.batch_rename_open
+        || s.copy_jobs.close_warn_open || s.tab_ext.rename_open || s.places.empty_trash_confirm_open || s.places.error_modal_open
+        || s.network.connect_open
+}
+
+/// Declared inside the Peek overlay, which is modal.
+fn bind_peek_keys(mut v: ui.View<AppMsg>) {
+    let none = ui.Mods {}
+    v.key(.Space, none, .ClosePeek)
+    v.key(.Left, none, .PeekStep((-1i64).to_i8()))
+    v.key(.Right, none, .PeekStep(1i8))
+    v.key(.Up, none, .PeekStep((-1i64).to_i8()))
+    v.key(.Down, none, .PeekStep(1i8))
+}
+
+/// Window-wide file keys. A focused text field still gets its own typing and editing keys first.
+fn bind_file_keys(s: AppState, mut v: ui.View<AppMsg>) {
+    bind_undo_keys(s, mut v)
+    if dialog_open(s) { return }
+    let none = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    let cmd_opt = ui.Mods { cmd: true, opt: true }
+    let cmd_ctrl = ui.Mods { cmd: true, ctrl: true }
+    let shift = ui.Mods { shift: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    v.key(.Char { ch: 44u32 }, cmd, .OpenSettings)
+    v.key(.Char { ch: 107u32 }, cmd, .Network(.OpenConnectDialog))
+    v.key(.Char { ch: 107u32 }, cmd_shift, .OpenLocation(finder_network_uri()))
+    v.key(.Backspace, cmd_shift, .Places(.RequestEmptyTrash))
+    devtools_bind_keys(s, mut v)
+    if s.ctx_menu_open || s.peek_open || s.import_state.folder_menu_open { return }
+    if s.active_tab != .Folder || s.active_pane_idx >= s.panes.len() { return }
+    let .Some(pane) = s.panes.get_view(s.active_pane_idx) else { return }
+    if pane.renaming_path.is_some() {
+        v.key(.Enter, none, .ConfirmRename)
+        v.key(.Escape, none, .CancelRename)
+        return
+    }
+    if pane.path_bar_editing {
+        devtools_bind_path_bar_keys(mut v)
+        return
+    }
+    if s.undo.text_field_focused { return }
+
+    v.key(.Up, none, .SelectStep { delta: -1i64, extend: false })
+    v.key(.Down, none, .SelectStep { delta: 1i64, extend: false })
+    v.key(.Left, none, .SelectStep { delta: -1i64, extend: false })
+    v.key(.Right, none, .SelectStep { delta: 1i64, extend: false })
+    v.key(.Up, shift, .SelectStep { delta: -1i64, extend: true })
+    v.key(.Down, shift, .SelectStep { delta: 1i64, extend: true })
+    v.key(.Up, cmd, .NavigateUp)
+    v.key(.Char { ch: 91u32 }, cmd, .NavigateBack)
+    v.key(.Char { ch: 93u32 }, cmd, .NavigateFwd)
+    v.key(.Char { ch: 97u32 }, cmd, .SelectAllShown)
+    v.key(.Char { ch: 102u32 }, cmd, .FocusToolbarSearch)
+    v.key(.Char { ch: 105u32 }, cmd, .ToggleInspector)
+    v.key(.Char { ch: 118u32 }, cmd, .PasteIntoActive)
+    v.key(.Char { ch: 118u32 }, cmd_opt, .Undo(.PasteMoveIntoActive))
+    let active_pane = s.active_pane_idx
+    v.key(.Char { ch: 49u32 }, cmd, .SetPaneViewMode { pane: active_pane, mode: .Grid })
+    v.key(.Char { ch: 50u32 }, cmd, .SetPaneViewMode { pane: active_pane, mode: .List })
+    v.key(.Char { ch: 51u32 }, cmd, .SetPaneViewMode { pane: active_pane, mode: .GroupByKind })
+    v.key(.Char { ch: 52u32 }, cmd, .SetPaneViewMode { pane: active_pane, mode: .GroupByDate })
+
+    if pane.selected_paths.is_empty() { return }
+    let first = pane.selected_paths[0].clone()
+    let at = s.active_pane_idx
+    v.key(.Delete, none, .TrashSelected)
+    v.key(.Backspace, none, .TrashSelected)
+    v.key(.Backspace, cmd, .TrashSelected)
+    if pane.selected_paths.len() >= 2u64 {
+        v.key(.Enter, none, .Undo(.OpenBatchRename))
+    } else {
+        v.key(.Enter, none, .BeginRename(first.clone()))
+    }
+    v.key(.Space, none, .TogglePeekSelected)
+    v.key(.Down, cmd, .ActivateEntry { pane: at, path: first.clone() })
+    v.key(.Char { ch: 111u32 }, cmd, .ActivateEntry { pane: at, path: first.clone() })
+    v.key(.Char { ch: 99u32 }, cmd, .CopySelected)
+    v.key(.Char { ch: 120u32 }, cmd, .CutSelected)
+    v.key(.F { n: 5u8 }, none, .CopySelectedToOtherPane)
+    v.key(.F { n: 6u8 }, none, .MoveSelectedToOtherPane)
+    v.key(.Char { ch: 97u32 }, cmd_ctrl, .MakeAliasSelected)
+}
+
+/// Hands drags, drops and QA events to the native side; true when the window must redraw.
+fn flush_pointer_ops(mut s: AppState) -> bool needs { std.sys.Fs, std.sys.Clock, CpMacOs } {
+    let _ = CpMacOs.install_drop_targets()
+    if !s.pending_drag_paths.is_empty() {
+        let joined = std.text.join(std.mem.take(mut s.pending_drag_paths), "\n")
+        let bytes = std.bytes.of_str(joined)
+        let _ = CpMacOs.arm_drag(bytes.view_of())
+    }
+    for ev in std.mem.take(mut s.pending_synth) {
+        let bytes = std.bytes.of_str(ev.text)
+        let _ = CpMacOs.synth(ev.kind, ev.x, ev.y, ev.clicks, ev.mods, bytes.view_of())
+    }
+    let .Some(target) = std.mem.take(mut s.pending_drop_target) else { return false }
+    let buf = std.Vec.zeroed_u8(262144u64)
+    let copy: i32 = 0
+    let n = CpMacOs.take_drop(mut buf.view_of_mut(), mut copy)
+    if n <= 0 { return false }
+    let paths: Vec<str> = []
+    for p in std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()]).split("\n") {
+        if !p.is_empty() { paths.push(p.clone()) }
+    }
+    s.now_ns = std.time.wall_ns()
+    perform_drop(mut s, paths, target, copy != 0)
+    true
+}
+
+test "a drop target on another volume is told apart from the same volume" {
+    assert volume_of("/Users/a/file") == "/"
+    assert volume_of("/Volumes/USB/dir/file") == "/Volumes/USB"
+    assert volume_of("/Volumes/USB") == "/Volumes/USB"
+}
+
+test "pressing a selected item keeps the group, and drops move but never into themselves" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_drop")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let a = cp.core.join_path(home, "a.txt")
+        let b = cp.core.join_path(home, "b.txt")
+        let dir = cp.core.join_path(home, "dir")
+        std.sys.write_text(a, "a")?
+        std.sys.write_text(b, "b")?
+        std.sys.Fs.make_dir_all(dir)?
+
+        let s = open_app_state("", home, 1_700_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenLocation(home.clone()), mut cmds)
+        update(mut s, .EntryPress { pane: 0u64, path: a.clone(), cmd: false, shift: false }, mut cmds)
+        update(mut s, .EntryPress { pane: 0u64, path: b.clone(), cmd: true, shift: false }, mut cmds)
+        update(mut s, .EntryPress { pane: 0u64, path: a.clone(), cmd: false, shift: false }, mut cmds)
+        assert s.panes[0u64].selected_paths.len() == 2u64
+        assert s.pending_drag_paths.len() == 2u64
+        update(mut s, .EntryRelease { pane: 0u64, path: a.clone() }, mut cmds)
+        assert s.panes[0u64].selected_paths.len() == 1u64
+        update(mut s, .EntryPress { pane: 0u64, path: b.clone(), cmd: true, shift: false }, mut cmds)
+        update(mut s, .EntryRelease { pane: 0u64, path: b.clone() }, mut cmds)
+        assert s.panes[0u64].selected_paths.len() == 2u64
+
+        perform_drop(mut s, [dir.clone()], dir.clone(), false)
+        assert std.sys.Fs.exists(dir)?
+        perform_drop(mut s, [a.clone()], b.clone(), false)
+        assert std.sys.Fs.exists(a)?
+        let library = cp.core.join_path(home, "My.photoslibrary")
+        std.sys.Fs.make_dir_all(library)?
+        perform_drop(mut s, [a.clone()], library, false)
+        assert std.sys.Fs.exists(a)?
+        perform_drop(mut s, [a.clone()], dir.clone(), false)
+        assert !std.sys.Fs.exists(a)?
+        assert std.sys.Fs.exists(cp.core.join_path(dir, "a.txt"))?
+        perform_drop(mut s, [b.clone()], dir.clone(), true)
+        assert std.sys.Fs.exists(b)?
+        assert std.sys.Fs.exists(cp.core.join_path(dir, "b.txt"))?
+    }
+}

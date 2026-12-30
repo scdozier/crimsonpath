@@ -1,0 +1,124 @@
+namespace crimsonpath
+
+// New logic for the basics brief: workspace folder picker fallback and local-time entry helper.
+
+@derive(Copy)
+pub struct BasicsState {
+    pub pending_choose_ws_id: Option<u64> = .None
+}
+
+pub enum BasicsMsg {
+    AddPathToWorkspace { ws_id: u64, path: str }
+}
+
+/// Adds one or more filesystem paths (folders or files) to workspace `ws_id`, deduplicating existing items.
+pub fn add_paths_to_workspace(mut s: AppState, ws_id: u64, paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    if paths.is_empty() {
+        return false
+    }
+    for wi in 0u64..s.workspaces.len() {
+        if s.workspaces[wi].id == ws_id {
+            let added_any = false
+            for raw_p in paths {
+                let sp = raw_p.trim()
+                if sp.is_empty() {
+                    continue
+                }
+                let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(sp)?) } catch { std.sys.IoError { .. } => .None }
+                let .Some(st) = st_opt else {
+                    continue
+                }
+                let exists = for it in s.workspaces[wi].items {
+                    if it.path == sp {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !exists {
+                    let is_d = st.kind == .Dir
+                    let (cat, _) = cp.core.classify_file(cp.core.path_basename(sp), is_d)
+                    let (cnt, b) = if is_d {
+                        cp.fs.dir_stats_bounded(sp, 300u64)
+                    } else {
+                        (0u64, st.len)
+                    }
+                    s.workspaces[wi].items.push(cp.core.WorkspaceItem {
+                        path: sp.clone(),
+                        label: cp.core.path_basename(sp),
+                        is_dir: is_d,
+                        category: cat,
+                        size_bytes: b,
+                        item_count: cnt,
+                        modified_ns: if st.modified.ns > 0i64 { st.modified.ns } else { s.now_ns },
+                        location_label: cp.core.compact_path(cp.core.path_parent(sp), s.home_dir),
+                    })
+                    added_any = true
+                }
+            }
+            if added_any {
+                s.workspaces[wi].updated_ns = s.now_ns
+                let updated = s.workspaces[wi].clone()
+                let _ = store_upsert_workspace(s.db_path, move updated)
+                push_toast(mut s, "Pinned to ${s.workspaces[wi].name}", false)
+            }
+            return added_any
+        }
+    }
+    false
+}
+
+/// Handles `.AddSelectedToWorkspace(ws_id)`: pins selected items if any, otherwise arms the native folder picker.
+pub fn handle_add_selected_to_workspace(mut s: AppState, ws_id: u64) needs { std.sys.Fs } {
+    let sel = active_pane_selected(s)
+    if sel.is_empty() {
+        s.basics.pending_choose_ws_id = .Some(ws_id)
+        return
+    }
+    let _ = add_paths_to_workspace(mut s, ws_id, sel)
+}
+
+pub fn update_basics_msg(mut s: AppState, move msg: BasicsMsg) needs { std.sys.Fs } {
+    match move msg {
+        .AddPathToWorkspace { ws_id, path } => {
+            let clean = path.trim()
+            if !clean.is_empty() {
+                let _ = add_paths_to_workspace(mut s, ws_id, [clean])
+            }
+        }
+    }
+}
+
+pub fn flush_basics_macos_ops(mut s: AppState) -> bool needs { std.sys.Fs, CpMacOs } {
+    if s.basics.pending_choose_ws_id is .Some(ws_id) {
+        s.basics.pending_choose_ws_id = .None
+        let cur_dir = active_pane_path(s)
+        let init_dir = if !is_virtual_finder_path(cur_dir) && dir_exists(cur_dir) {
+            cur_dir
+        } else {
+            s.home_dir.clone()
+        }
+        let init_b = std.bytes.of_str(init_dir)
+        let out_b = std.Vec.zeroed_u8(2048u64)
+        let rc = CpMacOs.choose_folder(init_b.view_of(), mut out_b.view_of_mut())
+        if rc > 0 {
+            let picked = std.text.from_utf8_lossy(out_b.view_of()[..rc.to_u64()]).trim()
+            if !picked.is_empty() && dir_exists(picked) {
+                return add_paths_to_workspace(mut s, ws_id, [picked])
+            }
+        }
+    }
+    false
+}
+
+/// Populates empty `modified_str` fields in local time (including DST) so pure draw paths show local dates immediately.
+pub fn fill_entry_local_dates(mut entries: Vec<cp.core.FsEntry>, now_ns: i64, tz: cp.core.LocalTimeZone) {
+    if !tz.valid {
+        return
+    }
+    for i in 0u64..entries.len() {
+        if entries[i].modified_str.is_empty() && entries[i].modified_ns > 0i64 {
+            entries[i].modified_str = cp.core.format_finder_date_ns_in_tz(entries[i].modified_ns, now_ns, tz)
+        }
+    }
+}

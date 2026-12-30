@@ -1,0 +1,204 @@
+namespace cp.tools
+
+pub fn tools_version() -> str {
+    "1.0"
+}
+
+priv struct CmdSpec {
+    program: str
+    args: Vec<str>
+}
+
+priv fn build_command(program: str, args: Vec<str>, timeout_ns: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for i in 0u64..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    cmd
+}
+
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+/// Runs a single command safely with a timeout; never fails on missing binary or non-zero exit.
+priv fn run_cmd_safe(program: str, args: Vec<str>, timeout_ns: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = build_command(program, args, timeout_ns)
+    let out_res = try { std.sys.Process.run_status(cmd)? } catch { _ => return .None }
+    if out_res.timed_out {
+        return .None
+    }
+    if !exit_ok(out_res.status) {
+        return .None
+    }
+    .Some(out_res.stdout)
+}
+
+/// Runs a single command safely and returns stdout even if exit status is non-zero (useful for e.g. npm list with peer dep warnings).
+priv fn run_cmd_allow_nonzero(program: str, args: Vec<str>, timeout_ns: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = build_command(program, args, timeout_ns)
+    let out_res = try { std.sys.Process.run_status(cmd)? } catch { _ => return .None }
+    if out_res.timed_out {
+        return .None
+    }
+    if out_res.stdout.trim().is_empty() && !exit_ok(out_res.status) {
+        return .None
+    }
+    .Some(out_res.stdout)
+}
+
+/// Runs multiple commands in parallel via `std.sys.run_batch`, falling back per-command if a binary is missing.
+priv fn run_cmds_parallel(specs: Vec<CmdSpec>, width: u64, timeout_ns: u64, allow_nonzero: bool) -> Vec<Option<str>> needs { std.sys.Process } {
+    let cmds: Vec<std.sys.Command> = []
+    for i in 0u64..specs.len() {
+        cmds.push(build_command(specs[i].program, specs[i].args, timeout_ns))
+    }
+    let batch_ok: Option<Vec<std.sys.Output>> = try {
+        .Some(std.sys.run_batch(cmds, width)?)
+    } catch {
+        _ => .None
+    }
+    let results: Vec<Option<str>> = []
+    if batch_ok is .Some(outs) {
+        for i in 0u64..outs.len() {
+            let o = outs[i]
+            if o.timed_out {
+                results.push(.None)
+            } else if exit_ok(o.status) {
+                results.push(.Some(o.stdout.clone()))
+            } else if allow_nonzero && !o.stdout.trim().is_empty() {
+                results.push(.Some(o.stdout.clone()))
+            } else {
+                results.push(.None)
+            }
+        }
+        return results
+    }
+    for i in 0u64..specs.len() {
+        if allow_nonzero {
+            results.push(run_cmd_allow_nonzero(specs[i].program, specs[i].args, timeout_ns))
+        } else {
+            results.push(run_cmd_safe(specs[i].program, specs[i].args, timeout_ns))
+        }
+    }
+    results
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+priv fn read_text_safe(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+}
+
+priv fn list_dir_safe(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { _ => [] }
+}
+
+priv fn stat_safe(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(path)?) } catch { _ => .None }
+}
+
+priv fn is_dir_safe(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(st) = stat_safe(path) else {
+        return false
+    }
+    match st.kind {
+        .Dir => true
+        _ => false
+    }
+}
+
+priv fn bounded_dir_size_rec(dir: str, depth: u64, max_depth: u64, mut remaining: u64) -> u64 needs { std.sys.Fs } {
+    if remaining == 0u64 || depth > max_depth {
+        return 0u64
+    }
+    let entries = list_dir_safe(dir)
+    let total: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if remaining == 0u64 {
+            break
+        }
+        remaining -= 1u64
+        let e = entries[i]
+        let child = cp.core.join_path(dir, e.name)
+        match e.kind {
+            .File => {
+                if stat_safe(child) is .Some(st) {
+                    total += st.len
+                }
+            }
+            .Dir => {
+                if depth < max_depth {
+                    total += bounded_dir_size_rec(child, depth + 1u64, max_depth, mut remaining)
+                }
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+priv fn bounded_dir_size(path: str, max_depth: u64, max_entries: u64) -> u64 needs { std.sys.Fs } {
+    let .Some(st) = stat_safe(path) else {
+        return 0u64
+    }
+    match st.kind {
+        .File => st.len
+        .Dir => {
+            let budget = max_entries
+            bounded_dir_size_rec(path, 0u64, max_depth, mut budget)
+        }
+        _ => 0u64
+    }
+}
+
+/// Converts unix epoch nanoseconds to epoch day index (UTC).
+priv fn day_from_ns(ns: i64) -> i64 {
+    let secs = ns / 1_000_000_000i64
+    if secs >= 0i64 {
+        secs / 86400i64
+    } else {
+        (secs - 86399i64) / 86400i64
+    }
+}
+
+/// Formats epoch day as "YYYY-MM-DD".
+priv fn date_str_from_day(day: i64) -> str {
+    let d = std.time.civil_from_days(day)
+    std.time.format_date(d)
+}
+
+/// Parses "YYYY-MM-DD" (or RFC3339 prefix "YYYY-MM-DDT...") into epoch day index.
+priv fn day_from_date_prefix(s: str) -> Option<i64> {
+    let trimmed = s.trim()
+    if trimmed.len() < 10u64 || !trimmed.is_char_boundary(10u64) {
+        return .None
+    }
+    let date_part: view str = trimmed[..10u64]
+    let d_res = try { std.time.parse_date(date_part.to_owned())? } catch { _ => return .None }
+    .Some(std.time.days_from_civil(d_res))
+}
+
+/// Returns short weekday label ("Mon".."Sun") for an epoch day.
+priv fn weekday_short_from_day(day: i64) -> str {
+    let d = std.time.civil_from_days(day)
+    std.time.weekday_short(std.time.weekday(d))
+}
+
+/// Returns short month+day label ("28 Dec") for an epoch day.
+priv fn short_day_label(day: i64) -> str {
+    let d = std.time.civil_from_days(day)
+    let m = std.time.month_short(d.month)
+    let day_num = std.time.format_date(d)
+    if day_num.len() >= 10u64 {
+        let dd: view str = day_num[8u64..10u64]
+        return "${m} ${dd}"
+    }
+    m
+}

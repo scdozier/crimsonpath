@@ -1,0 +1,275 @@
+namespace crimsonpath
+
+priv fn search_test_on(
+    mut st: AppState,
+    move msg: AppMsg,
+    move c: ui.Cmds<AppMsg>,
+) -> ui.Cmds<AppMsg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    update(mut st, move msg, mut c)
+    c
+}
+
+priv fn search_test_render(s: AppState) {
+    let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    assert shell.quads > 0u64
+    assert shell.runs > 0u64
+    assert run_layout_audit(s).is_empty()
+}
+
+test "search mode, scope, duration, filters, and Spotlight TSV parsing" {
+    assert search_format_duration(0u64) == ""
+    assert search_format_duration(3u64) == "0:03"
+    assert search_format_duration(65u64) == "1:05"
+    assert search_format_duration(3669u64) == "1:01:09"
+
+    assert search_mode_code(.Name) == 0
+    assert search_mode_code(.Contents) == 1
+    assert search_mode_label(.Name) == "Name"
+    assert search_mode_label(.Contents) == "Contents"
+    assert search_mode_from_name("contents") == .Contents
+    assert search_mode_from_name("name") == .Name
+    assert search_scope_label(.Everywhere) == "This Mac"
+    assert search_scope_label(.ThisFolder) == "This Folder"
+
+    assert search_matches_kind(.Any, .Document, false, false)
+    assert !search_matches_kind(.Any, .Bookmark, false, false)
+    assert search_matches_kind(.Pdf, .Document, true, false)
+    assert !search_matches_kind(.Pdf, .Document, false, false)
+    assert search_matches_kind(.Screenshot, .Image, false, true)
+    assert !search_matches_kind(.Screenshot, .Image, false, false)
+    assert search_matches_kind(.Video, .Video, false, false)
+    assert search_matches_kind(.Folder, .Folder, false, false)
+
+    assert search_size_min_bytes(.Over10MB) == 10u64 * 1024u64 * 1024u64
+    assert search_size_min_bytes(.Over100MB) == 100u64 * 1024u64 * 1024u64
+    assert search_size_min_bytes(.Over1GB) == 1024u64 * 1024u64 * 1024u64
+
+    let tsv = "4\tdemo.mp4\t/Users/demo/Movies/demo.mp4\tToday, 10:00 AM\t4200000\t125\t0\t0\t0\t\t0\t0\t1767000000000000000\t5000\t0\t0\tRed,Blue\n"
+    tsv.push("3\tScreenshot 2026.png\t/Users/demo/Desktop/Screenshot 2026.png\tToday, 9:30 AM\t180000\t0\t1\t0\t0\t\t0\t0\t1767000000000000000\t4000\t0\t0\t\n")
+    tsv.push("2\tSpec.pdf\t/Users/demo/Docs/Spec.pdf\tYesterday\t95000\t0\t0\t1\t1\t\t0\t0\t1766900000000000000\t2000\n")
+    let (hits, extras) = search_parse_spotlight_tsv(tsv)
+    assert hits.len() == 3u64
+    assert hits[0].kind == .Video
+    assert hits[0].title == "demo.mp4"
+    let ex0 = extras.lookup("/Users/demo/Movies/demo.mp4") ?? SearchHitExtra {}
+    assert ex0.duration_secs == 125u64
+    assert ex0.tags.contains("Red")
+    assert ex0.tags.contains("Blue")
+    let ent0 = search_hit_to_fs_entry(hits[0], ex0, cp.core.LocalTimeZone {})
+    assert ent0.tags.contains("Red")
+    assert ent0.size_bytes == 4200000u64
+
+    let ex1 = extras.lookup("/Users/demo/Desktop/Screenshot 2026.png") ?? SearchHitExtra {}
+    assert ex1.is_screenshot
+    let ex2 = extras.lookup("/Users/demo/Docs/Spec.pdf") ?? SearchHitExtra {}
+    assert ex2.is_pdf
+    assert ex2.is_content_only
+}
+
+test "pane search separates Name vs Contents, renders in normal file list, supports Quick Look & Esc restore" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_search_ui")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let docs = cp.core.join_path(root, "Documents")
+        let hidden = cp.core.join_path(docs, ".cp2test-hidden")
+        std.sys.Fs.make_dir_all(hidden)?
+
+        let notes_path = cp.core.join_path(docs, "cp2test-notes.md")
+        let cloud_path = cp.core.join_path(docs, "cp2test-cloud-only.md")
+        std.sys.write_text(notes_path, "# Plan\nUnique keyword QUARTZ77 inside markdown.\n")?
+        std.sys.write_text(cloud_path, "# Cloud\nUnique keyword QUARTZ77 inside cloud-only file.\n")?
+        std.sys.Fs.write(cp.core.join_path(docs, "cp2test-report.pdf"), std.bytes.of_str("%PDF-1.4\n"))?
+        std.sys.Fs.write(cp.core.join_path(docs, "Screenshot 2026-12-29.png"), std.bytes.of_str("png-bytes"))?
+        std.sys.Fs.write(cp.core.join_path(docs, "cp2test-clip.mp4"), std.bytes.of_str("mp4-bytes"))?
+        std.sys.write_text(cp.core.join_path(hidden, ".cp2test-secret.env"), "TOKEN=redacted")?
+
+        let now_ns = std.time.wall_ns()
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state_with_root(db, root, now_ns, true, .Some(docs.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Mark cloud_path as CloudOnly so we verify content search NEVER reads or returns it.
+        s.cloud.status_map.insert(cloud_path.clone(), CloudItemState {
+            is_ubiquitous: true,
+            status: .CloudOnly,
+            is_mock: true,
+        })
+
+        // Verify Everywhere resolves to whole-Mac "/" (not home_dir!)
+        s.search.scope_filter = .Everywhere
+        assert search_resolve_scope_dir(s) == "/"
+
+        // Submit Name search from toolbar: enters pane search mode, renders inside normal file list
+        update(mut s, .Search(.SubmitToolbarSearch { query: "QUARTZ77", mode: .Name }), mut cmds)
+        assert s.search_open
+        assert s.panes[0u64].path == finder_search_uri()
+        // Name search must NOT match files that only contain "QUARTZ77" in their contents!
+        assert s.panes[0u64].entries.is_empty()
+
+        // Switch to Contents mode: finds local notes_path, NEVER reads/returns CloudOnly cloud_path!
+        update(mut s, .Search(.SetMode(.Contents)), mut cmds)
+        assert s.panes[0u64].entries.len() == 1u64
+        assert s.panes[0u64].entries[0u64].path == notes_path
+        search_test_render(s)
+        s.theme = Theme.light()
+        search_test_render(s)
+        s.theme = Theme.dark()
+
+        // Name search for "cp2test-report" populates normal file list in List & Grid views
+        update(mut s, .Search(.SubmitToolbarSearch { query: "cp2test-report", mode: .Name }), mut cmds)
+        assert s.panes[0u64].entries.len() == 1u64
+        assert s.panes[0u64].entries[0u64].name == "cp2test-report.pdf"
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+        search_test_render(s)
+
+        // Real keyboard Space opens Quick Look on selected search result, then Esc closes Quick Look first,
+        // and second Esc exits search mode and restores the exact prior folder (`docs`)!
+        s.panes[0u64].selected_paths = [s.panes[0u64].entries[0u64].path.clone()]
+        let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Space, mods: ui.Mods {} }, draw_app, search_test_on)
+        assert s.peek_open
+        assert s.search_open
+
+        // First Esc closes Quick Look, keeping search results intact
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw_app, search_test_on)
+        assert !s.peek_open
+        assert s.search_open
+        assert s.panes[0u64].path == finder_search_uri()
+
+        // Second Esc exits search and restores exact prior folder `docs`
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let _ = sess.scene.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw_app, search_test_on)
+        assert !s.search_open
+        assert s.panes[0u64].path == docs
+        assert s.panes[0u64].entries.len() >= 4u64
+
+        // Re-open, test combinable filters (Kind=Screenshot + Last 7 Days in This Folder),
+        // truncation & unindexed banners, and × exit button
+        update(mut s, .OpenGlobalSearch, mut cmds)
+        update(mut s, .Search(.SetScope(.ThisFolder)), mut cmds)
+        update(mut s, .Search(.SetKind(.Screenshot)), mut cmds)
+        update(mut s, .Search(.SetDate(.Last7Days)), mut cmds)
+        assert s.panes[0u64].entries.len() == 1u64
+        assert s.panes[0u64].entries[0u64].name == "Screenshot 2026-12-29.png"
+
+        // Truncated & unindexed banners render cleanly in Light & Dark themes
+        s.search.truncated = true
+        search_test_render(s)
+        s.search.truncated = false
+        s.search.unindexed_location = true
+        s.theme = Theme.light()
+        search_test_render(s)
+        s.theme = Theme.dark()
+        s.search.unindexed_location = false
+
+        // Filter menu open -> Esc closes menu only; ExitSearch restores `docs`
+        update(mut s, .Search(.ToggleMenu(1u8)), mut cmds)
+        assert s.search.open_menu == 1u8
+        search_test_render(s)
+        update(mut s, .Search(.EscapePressed), mut cmds)
+        assert s.search.open_menu == 0u8
+        assert s.search_open
+        update(mut s, .Search(.ExitSearch), mut cmds)
+        assert !s.search_open
+        assert s.panes[0u64].path == docs
+    }
+}
+
+test "tag pages query macOS tags and never resurrect deleted tags from SQLite db_tags" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_tags_page")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let docs = cp.core.join_path(root, "Documents")
+        std.sys.Fs.make_dir_all(docs)?
+        let f1 = cp.core.join_path(docs, "cp2test-deleted-tag.txt")
+        std.sys.write_text(f1, "removed in finder")?
+
+        let now_ns = std.time.wall_ns()
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state_with_root(db, root, now_ns, true, .Some(docs.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Seed a stale SQLite db_tags entry (simulating a tag that was later removed in Finder).
+        store_set_tags(db, f1.clone(), ["Red"])
+        sync_pane(mut s, 0u64)
+        // Must NEVER resurrect "Red" from SQLite onto entries!
+        for ent in s.panes[0u64].entries {
+            if ent.path == f1 {
+                assert ent.tags.is_empty()
+            }
+        }
+
+        // Opening finder://tag/Red must NOT pull stale SQLite tags either!
+        update(mut s, .OpenLocation("finder://tag/Red"), mut cmds)
+        assert s.panes[0u64].entries.is_empty()
+
+        // When macOS tag index reports a tagged item, finder://tag/Red displays it cleanly
+        let tagged_entry = cp.core.FsEntry {
+            name: "cp2test-red.png",
+            display_name: "cp2test-red.png",
+            path: cp.core.join_path(docs, "cp2test-red.png"),
+            is_dir: false,
+            category: .Image,
+            ext: "png",
+            kind_desc: "PNG Image",
+            size_bytes: 1024u64,
+            size_known: true,
+            size_str: "1.0 KB",
+            tags: ["Red"],
+        }
+        s.search.fake_tag_results.insert("Red", [tagged_entry])
+        sync_pane(mut s, 0u64)
+        assert s.panes[0u64].entries.len() == 1u64
+        assert s.panes[0u64].entries[0u64].name == "cp2test-red.png"
+        assert s.panes[0u64].entries[0u64].tags.contains("Red")
+        search_test_render(s)
+    }
+}
+
+test "native CpSearch detects unindexed scopes and executes macOS Spotlight tag & search queries" {
+    provide { std.sys.Host, CpSearch } {
+        let fd = CpSearch.init()
+        assert fd >= 0
+        let root_b = std.bytes.of_str("/")
+        assert CpSearch.scope_indexed(root_b.view_of()) == 1
+        let tmp_b = std.bytes.of_str("/tmp")
+        assert CpSearch.scope_indexed(tmp_b.view_of()) == 0
+        let priv_tmp_b = std.bytes.of_str("/private/tmp/foo")
+        assert CpSearch.scope_indexed(priv_tmp_b.view_of()) == 0
+        let hidden_b = std.bytes.of_str("/Users/test/.config")
+        assert CpSearch.scope_indexed(hidden_b.view_of()) == 0
+        let vols_b = std.bytes.of_str("/Volumes")
+        assert CpSearch.scope_indexed(vols_b.view_of()) == 0
+
+        // Directory with .metadata_never_index is also reported unindexed
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_no_index")?
+        defer { tmp.close_quiet() }
+        let never_file = cp.core.join_path(tmp.path(), ".metadata_never_index")
+        std.sys.write_text(never_file, "")?
+        let never_b = std.bytes.of_str(tmp.path())
+        assert CpSearch.scope_indexed(never_b.view_of()) == 0
+
+        // Exercise real macOS Spotlight tag query API cleanly (starts & cancels cleanly)
+        let red_b = std.bytes.of_str("Red")
+        let home_b = std.bytes.of_str("/")
+        let ok_tag = CpSearch.tag_start(1u64, red_b.view_of(), home_b.view_of(), 0)
+        assert ok_tag == 1
+        let _ = CpSearch.tag_cancel(2u64)
+        let _ = CpSearch.cancel(1u64)
+    }
+}

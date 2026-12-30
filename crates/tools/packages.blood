@@ -1,0 +1,985 @@
+namespace cp.tools
+
+priv fn ninety_days_ns() -> i64 {
+    90i64 * 86400i64 * 1_000_000_000i64
+}
+
+priv fn normalize_pkg_name(name: str) -> str {
+    let low = cp.core.ascii_lower(name.trim())
+    // Strip npm scope like "@scope/pkg" -> "pkg" for cross-tool duplicate matching
+    if low.starts_with("@") {
+        if (try low.find("/")) is .Ok(slash) {
+            if slash + 1u64 < low.len() {
+                let tail: view str = low[slash + 1u64..]
+                return tail.to_owned()
+            }
+        }
+    }
+    low
+}
+
+priv fn find_brew_prefix() -> str needs { std.sys.Fs } {
+    if is_dir_safe("/opt/homebrew/Cellar") || is_dir_safe("/opt/homebrew/Caskroom") {
+        return "/opt/homebrew"
+    }
+    if is_dir_safe("/usr/local/Cellar") || is_dir_safe("/usr/local/Caskroom") {
+        return "/usr/local"
+    }
+    "/opt/homebrew"
+}
+
+priv fn collect_app_names(home: str) -> Set<str> needs { std.sys.Fs } {
+    let apps = Set.new<str>()
+    let dirs: Vec<str> = ["/Applications", cp.core.join_path(home, "Applications")]
+    for di in 0u64..dirs.len() {
+        let entries = list_dir_safe(dirs[di])
+        for i in 0u64..entries.len() {
+            let nm = entries[i].name
+            let low = cp.core.ascii_lower(nm)
+            if low.ends_with(".app") && low.len() > 4u64 {
+                let stem: view str = low[..low.len() - 4u64]
+                let stem_str = stem.to_owned()
+                apps.insert(stem_str.clone())
+                apps.insert(stem_str.replace(" ", "-"))
+                apps.insert(stem_str.replace(" ", ""))
+            }
+        }
+    }
+    apps
+}
+
+priv fn parse_brew_leaves(raw: str) -> Set<str> {
+    let leaves = Set.new<str>()
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if !ln.is_empty() {
+            leaves.insert(ln.clone())
+            // Also insert basename if tap-qualified (e.g. "user/tap/pkg")
+            if (try ln.rfind("/")) is .Ok(pos) {
+                if pos + 1u64 < ln.len() {
+                    let base: view str = ln[pos + 1u64..]
+                    leaves.insert(base.to_owned())
+                }
+            }
+        }
+    }
+    leaves
+}
+
+priv fn parse_brew_versions_lines(
+    raw: str,
+    is_cask: bool,
+    leaves: Set<str>,
+    apps: Set<str>,
+    prefix: str,
+    now_ns: i64,
+    mut size_budget: u64,
+) -> Vec<cp.core.InstalledPkg> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<cp.core.InstalledPkg> = []
+    let base_dir = if is_cask {
+        cp.core.join_path(prefix, "Caskroom")
+    } else {
+        cp.core.join_path(prefix, "Cellar")
+    }
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() {
+            continue
+        }
+        let cols = std.text.split_whitespace(ln)
+        if cols.is_empty() {
+            continue
+        }
+        let name = cols[0].clone()
+        let version = if cols.len() >= 2u64 { cols[cols.len() - 1u64].clone() } else { "" }
+        let low = cp.core.ascii_lower(name)
+        let install_path = cp.core.join_path(base_dir, name)
+        let size_bytes: u64 = 0u64
+        let installed_str = ""
+        let not_run_lately = false
+        let has_app_inside = false
+
+        if stat_safe(install_path) is .Some(st) {
+            let mtime = st.modified.ns
+            installed_str = cp.core.format_date_ns_local(mtime)
+            if mtime > 0i64 && now_ns > mtime && (now_ns - mtime) > ninety_days_ns() {
+                not_run_lately = true
+            }
+            if size_budget > 0u64 {
+                let per_pkg = std.num.min(size_budget, 48u64)
+                let rem = per_pkg
+                size_bytes = bounded_dir_size_rec(install_path, 0u64, 3u64, mut rem)
+                let used = per_pkg - rem
+                if used >= size_budget {
+                    size_budget = 0u64
+                } else {
+                    size_budget -= used
+                }
+            }
+            if is_cask {
+                // Check if Caskroom/<name>/<version> contains a .app
+                let ver_dir = if !version.is_empty() {
+                    cp.core.join_path(install_path, version)
+                } else {
+                    install_path
+                }
+                let sub = list_dir_safe(ver_dir)
+                for si in 0u64..sub.len() {
+                    if cp.core.ascii_lower(sub[si].name).ends_with(".app") {
+                        has_app_inside = true
+                        break
+                    }
+                }
+            }
+        }
+
+        let is_app = is_cask || has_app_inside || apps.contains(low) || apps.contains(low.replace("-", ""))
+        let you_installed = is_cask || leaves.is_empty() || leaves.contains(name)
+        let why_here = if is_cask {
+            "Installed via Homebrew Cask"
+        } else if you_installed {
+            "You installed via Homebrew"
+        } else {
+            "Dependency of another Homebrew formula"
+        }
+        let description = if is_cask {
+            "Homebrew Cask application"
+        } else {
+            "Homebrew formula"
+        }
+        let uninstall_cmd = if is_cask {
+            "brew uninstall --cask ${name}"
+        } else {
+            "brew uninstall ${name}"
+        }
+
+        out.push(cp.core.InstalledPkg {
+            name,
+            version,
+            description,
+            tool: .Homebrew,
+            why_here,
+            is_app,
+            you_installed,
+            installed_str,
+            size_bytes,
+            install_path,
+            uninstall_cmd,
+            has_duplicate: false,
+            not_run_lately,
+            cache_bytes: 0u64,
+        })
+    }
+    out
+}
+
+/// Fallback when `brew` CLI is unavailable: scan Cellar and Caskroom directories directly.
+priv fn scan_brew_dirs_fallback(
+    prefix: str,
+    apps: Set<str>,
+    now_ns: i64,
+    mut size_budget: u64,
+) -> Vec<cp.core.InstalledPkg> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<cp.core.InstalledPkg> = []
+    let roots: Vec<(str, bool)> = [
+        (cp.core.join_path(prefix, "Cellar"), false),
+        (cp.core.join_path(prefix, "Caskroom"), true),
+    ]
+    for ri in 0u64..roots.len() {
+        let (root_dir, is_cask) = roots[ri]
+        let entries = list_dir_safe(root_dir)
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            if e.name.starts_with(".") {
+                continue
+            }
+            match e.kind {
+                .Dir => {
+                    let pkg_dir = cp.core.join_path(root_dir, e.name)
+                    let vers = list_dir_safe(pkg_dir)
+                    let version = ""
+                    for vi in 0u64..vers.len() {
+                        if !vers[vi].name.starts_with(".") {
+                            version = vers[vi].name.clone()
+                        }
+                    }
+                    let installed_str = ""
+                    let not_run_lately = false
+                    let size_bytes: u64 = 0u64
+                    if stat_safe(pkg_dir) is .Some(st) {
+                        installed_str = cp.core.format_date_ns_local(st.modified.ns)
+                        if st.modified.ns > 0i64 && now_ns > st.modified.ns && (now_ns - st.modified.ns) > ninety_days_ns() {
+                            not_run_lately = true
+                        }
+                    }
+                    if size_budget > 0u64 {
+                        let per_pkg = std.num.min(size_budget, 32u64)
+                        let rem = per_pkg
+                        size_bytes = bounded_dir_size_rec(pkg_dir, 0u64, 2u64, mut rem)
+                        let used = per_pkg - rem
+                        size_budget = if used >= size_budget { 0u64 } else { size_budget - used }
+                    }
+                    let low = cp.core.ascii_lower(e.name)
+                    let is_app = is_cask || apps.contains(low)
+                    out.push(cp.core.InstalledPkg {
+                        name: e.name.clone(),
+                        version,
+                        description: if is_cask { "Homebrew Cask application" } else { "Homebrew formula" },
+                        tool: .Homebrew,
+                        why_here: if is_cask { "Installed via Homebrew Cask" } else { "Installed in Homebrew Cellar" },
+                        is_app,
+                        you_installed: true,
+                        installed_str,
+                        size_bytes,
+                        install_path: pkg_dir,
+                        uninstall_cmd: if is_cask { "brew uninstall --cask ${e.name}" } else { "brew uninstall ${e.name}" },
+                        has_duplicate: false,
+                        not_run_lately,
+                        cache_bytes: 0u64,
+                    })
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+priv fn attach_brew_cache(home: str, mut brew_pkgs: Vec<cp.core.InstalledPkg>) -> u64 needs { std.sys.Fs } {
+    let cache_dir = cp.core.join_path(home, "Library/Caches/Homebrew")
+    let total_cache = bounded_dir_size(cache_dir, 3u64, 1500u64)
+    if total_cache == 0u64 || brew_pkgs.is_empty() {
+        return total_cache
+    }
+
+    // Try matching individual download files to brew package names
+    let downloads_dir = cp.core.join_path(cache_dir, "downloads")
+    let dl_entries = list_dir_safe(downloads_dir)
+    let matched_any = false
+    for di in 0u64..dl_entries.len() {
+        if di >= 300u64 {
+            break
+        }
+        let fname = cp.core.ascii_lower(dl_entries[di].name)
+        let fpath = cp.core.join_path(downloads_dir, dl_entries[di].name)
+        let .Some(st) = stat_safe(fpath) else {
+            continue
+        }
+        if st.len == 0u64 {
+            continue
+        }
+        // Brew download filenames look like "<sha>--<name>-<ver>.bottle.tar.gz"
+        let needle_part = if (try fname.find("--")) is .Ok(pos) {
+            let tail: view str = fname[pos + 2u64..]
+            tail.to_owned()
+        } else {
+            fname
+        }
+        for pi in 0u64..brew_pkgs.len() {
+            let pname = cp.core.ascii_lower(brew_pkgs[pi].name)
+            if !pname.is_empty() && (needle_part.starts_with("${pname}-") || needle_part.starts_with("${pname}@") || needle_part.starts_with("${pname}_")) {
+                brew_pkgs[pi].cache_bytes += st.len
+                matched_any = true
+                break
+            }
+        }
+    }
+
+    if !matched_any && !brew_pkgs.is_empty() {
+        brew_pkgs[0].cache_bytes = total_cache
+    }
+    total_cache
+}
+
+priv fn parse_npm_root_output(raw: str) -> str {
+    let lines = raw.lines()
+    let best = ""
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if !ln.is_empty() && !ln.starts_with("npm ") {
+            best = ln
+        }
+    }
+    best
+}
+
+priv fn parse_npm_global_json(raw: str, now_ns: i64) -> Vec<cp.core.InstalledPkg> needs { std.sys.Fs, std.sys.Clock } {
+    parse_npm_global_json_with_root(raw, "", now_ns)
+}
+
+priv fn parse_npm_global_json_with_root(raw: str, npm_root: str, now_ns: i64) -> Vec<cp.core.InstalledPkg> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<cp.core.InstalledPkg> = []
+    let doc = try { std.json.Doc.parse(raw)? } catch { _ => return out }
+    let root = doc.root()
+    let base_path = if root.get("path") is .Some(pn) {
+        pn.as_str() ?? ""
+    } else {
+        ""
+    }
+    let modules_dir = if !base_path.trim().is_empty() {
+        cp.core.join_path(base_path.trim(), "node_modules")
+    } else {
+        npm_root.trim()
+    }
+    let .Some(deps) = root.get("dependencies") else {
+        return out
+    }
+    if !deps.is_object() {
+        return out
+    }
+    let it = deps.fields()
+    while it.next(deps) is .Some(f) {
+        let name = f.key_str()
+        if name.is_empty() {
+            continue
+        }
+        let version = if f.value.get("version") is .Some(vn) {
+            vn.as_str() ?? ""
+        } else {
+            ""
+        }
+        let install_path = if !modules_dir.is_empty() {
+            cp.core.join_path(modules_dir, name)
+        } else {
+            ""
+        }
+        let description = "Global npm package"
+        let size_bytes: u64 = 0u64
+        let installed_str = ""
+        let not_run_lately = false
+        if !install_path.is_empty() && stat_safe(install_path) is .Some(st) {
+            installed_str = cp.core.format_date_ns_local(st.modified.ns)
+            if st.modified.ns > 0i64 && now_ns > st.modified.ns && (now_ns - st.modified.ns) > ninety_days_ns() {
+                not_run_lately = true
+            }
+            size_bytes = bounded_dir_size(install_path, 3u64, 120u64)
+            let pkg_json_path = cp.core.join_path(install_path, "package.json")
+            if read_text_safe(pkg_json_path) is .Some(pj) {
+                if (try std.json.Doc.parse(pj)) is .Ok(pdoc) {
+                    if pdoc.root().get("description") is .Some(dn) {
+                        if dn.as_str() is .Some(ds) && !ds.trim().is_empty() {
+                            description = ds.trim()
+                        }
+                    }
+                }
+            }
+        }
+        out.push(cp.core.InstalledPkg {
+            name,
+            version,
+            description,
+            tool: .Npm,
+            why_here: "Installed globally via npm",
+            is_app: false,
+            you_installed: true,
+            installed_str,
+            size_bytes,
+            install_path,
+            uninstall_cmd: "npm uninstall -g ${name}",
+            has_duplicate: false,
+            not_run_lately,
+            cache_bytes: 0u64,
+        })
+    }
+    out
+}
+
+priv fn parse_pip_list_json(raw: str) -> Vec<cp.core.InstalledPkg> {
+    let out: Vec<cp.core.InstalledPkg> = []
+    let doc = try { std.json.Doc.parse(raw)? } catch { _ => return out }
+    let root = doc.root()
+    if !root.is_array() {
+        return out
+    }
+    let it = root.elems()
+    while it.next(root) is .Some(elem) {
+        let name = if elem.get("name") is .Some(nn) { nn.as_str() ?? "" } else { "" }
+        if name.is_empty() {
+            continue
+        }
+        let version = if elem.get("version") is .Some(vn) { vn.as_str() ?? "" } else { "" }
+        let low = cp.core.ascii_lower(name)
+        let is_core_py = low == "pip" || low == "setuptools" || low == "wheel"
+        out.push(cp.core.InstalledPkg {
+            name,
+            version,
+            description: "Python package",
+            tool: .Pip,
+            why_here: if is_core_py { "Bundled with Python toolchain" } else { "Installed via pip3" },
+            is_app: false,
+            you_installed: !is_core_py,
+            installed_str: "",
+            size_bytes: 0u64,
+            install_path: "",
+            uninstall_cmd: "pip3 uninstall -y ${name}",
+            has_duplicate: false,
+            not_run_lately: false,
+            cache_bytes: 0u64,
+        })
+    }
+    out
+}
+
+priv fn parse_cargo_crate_key(key: str) -> (str, str) {
+    // Format: "<name> <version> (<source>)"
+    let cols = std.text.split_whitespace(key.trim())
+    if cols.is_empty() {
+        return ("", "")
+    }
+    let name = cols[0].clone()
+    let version = if cols.len() >= 2u64 { cols[1].clone() } else { "" }
+    (name, version)
+}
+
+priv fn scan_cargo_packages(home: str, now_ns: i64) -> Vec<cp.core.InstalledPkg> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<cp.core.InstalledPkg> = []
+    let cargo_dir = cp.core.join_path(home, ".cargo")
+    let bin_dir = cp.core.join_path(cargo_dir, "bin")
+    let seen_bins = Set.new<str>()
+    let seen_crates = Set.new<str>()
+
+    // 1. Parse ~/.cargo/.crates2.json if present
+    let crates2_path = cp.core.join_path(cargo_dir, ".crates2.json")
+    if read_text_safe(crates2_path) is .Some(raw) {
+        if (try std.json.Doc.parse(raw)) is .Ok(doc) {
+            if doc.root().get("installs") is .Some(installs) && installs.is_object() {
+                let it = installs.fields()
+                while it.next(installs) is .Some(f) {
+                    let raw_key = f.key_str()
+                    let (name, version) = parse_cargo_crate_key(raw_key)
+                    if name.is_empty() || seen_crates.contains(name) {
+                        continue
+                    }
+                    let crate_src = parse_cargo_crate_source(raw_key)
+                    let crate_desc = lookup_cargo_description(home, name, version, crate_src) ?? "Rust crate installed via Cargo"
+                    let crate_why = format_cargo_why_here(crate_src)
+                    seen_crates.insert(name.clone())
+                    let size_bytes: u64 = 0u64
+                    let first_bin_path = ""
+                    let latest_mtime: i64 = 0i64
+                    if f.value.get("bins") is .Some(bins) && bins.is_array() {
+                        let bit = bins.elems()
+                        while bit.next(bins) is .Some(bn) {
+                            if bn.as_str() is .Some(bname) && !bname.is_empty() {
+                                seen_bins.insert(bname.clone())
+                                let bpath = cp.core.join_path(bin_dir, bname)
+                                if first_bin_path.is_empty() {
+                                    first_bin_path = bpath.clone()
+                                }
+                                if stat_safe(bpath) is .Some(st) {
+                                    size_bytes += st.len
+                                    if st.modified.ns > latest_mtime {
+                                        latest_mtime = st.modified.ns
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let not_run_lately = latest_mtime > 0i64 && now_ns > latest_mtime && (now_ns - latest_mtime) > ninety_days_ns()
+                    out.push(cp.core.InstalledPkg {
+                        name,
+                        version,
+                        description: crate_desc,
+                        tool: .Cargo,
+                        why_here: crate_why,
+                        is_app: false,
+                        you_installed: true,
+                        installed_str: cp.core.format_date_ns_local(latest_mtime),
+                        size_bytes,
+                        install_path: first_bin_path,
+                        uninstall_cmd: "cargo uninstall ${name}",
+                        has_duplicate: false,
+                        not_run_lately,
+                        cache_bytes: 0u64,
+                    })
+                }
+            }
+        }
+    }
+
+    // 2. Parse ~/.cargo/.crates.toml if present (captures crates not in .crates2.json)
+    let crates_toml_path = cp.core.join_path(cargo_dir, ".crates.toml")
+    if read_text_safe(crates_toml_path) is .Some(raw) {
+        if (try toml.parse(raw)) is .Ok(val) {
+            if val.get_table("v1") is .Some(v1) {
+                match v1 {
+                    .Table { entries } => {
+                        for ei in 0u64..entries.len() {
+                            let raw_key = entries[ei].key
+                            let (name, version) = parse_cargo_crate_key(raw_key)
+                            if name.is_empty() || seen_crates.contains(name) {
+                                continue
+                            }
+                            let crate_src = parse_cargo_crate_source(raw_key)
+                            let crate_desc = lookup_cargo_description(home, name, version, crate_src) ?? "Rust crate installed via Cargo"
+                            let crate_why = format_cargo_why_here(crate_src)
+                            seen_crates.insert(name.clone())
+                            let size_bytes: u64 = 0u64
+                            let first_bin_path = ""
+                            let latest_mtime: i64 = 0i64
+                            match entries[ei].value {
+                                .Array { items } => {
+                                    for bi in 0u64..items.len() {
+                                        match items[bi] {
+                                            .Str { v } => {
+                                                seen_bins.insert(v.clone())
+                                                let bpath = cp.core.join_path(bin_dir, v)
+                                                if first_bin_path.is_empty() {
+                                                    first_bin_path = bpath.clone()
+                                                }
+                                                if stat_safe(bpath) is .Some(st) {
+                                                    size_bytes += st.len
+                                                    if st.modified.ns > latest_mtime {
+                                                        latest_mtime = st.modified.ns
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            let not_run_lately = latest_mtime > 0i64 && now_ns > latest_mtime && (now_ns - latest_mtime) > ninety_days_ns()
+                            out.push(cp.core.InstalledPkg {
+                                name,
+                                version,
+                                description: crate_desc,
+                                tool: .Cargo,
+                                why_here: crate_why,
+                                is_app: false,
+                                you_installed: true,
+                                installed_str: cp.core.format_date_ns_local(latest_mtime),
+                                size_bytes,
+                                install_path: first_bin_path,
+                                uninstall_cmd: "cargo uninstall ${name}",
+                                has_duplicate: false,
+                                not_run_lately,
+                                cache_bytes: 0u64,
+                            })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 3. Scan ~/.cargo/bin for any remaining binaries (e.g. rustup proxies or manually copied tools)
+    let bin_entries = list_dir_safe(bin_dir)
+    for i in 0u64..bin_entries.len() {
+        let e = bin_entries[i]
+        if e.name.starts_with(".") || seen_bins.contains(e.name) || seen_crates.contains(e.name) {
+            continue
+        }
+        match e.kind {
+            .File | .Symlink => {
+                let bpath = cp.core.join_path(bin_dir, e.name)
+                let size_bytes: u64 = 0u64
+                let mtime: i64 = 0i64
+                if stat_safe(bpath) is .Some(st) {
+                    size_bytes = st.len
+                    mtime = st.modified.ns
+                }
+                let is_toolchain = e.name == "cargo" || e.name == "rustc" || e.name == "rustup" || e.name == "rustdoc" || e.name == "rustfmt" || e.name == "cargo-clippy" || e.name == "clippy-driver" || e.name == "cargo-fmt" || e.name == "cargo-miri" || e.name == "rust-gdb" || e.name == "rust-lldb" || e.name == "rust-analyzer"
+                let not_run_lately = mtime > 0i64 && now_ns > mtime && (now_ns - mtime) > ninety_days_ns()
+                out.push(cp.core.InstalledPkg {
+                    name: e.name.clone(),
+                    version: "",
+                    description: if is_toolchain { "Rust toolchain binary" } else { "Cargo binary" },
+                    tool: .Cargo,
+                    why_here: if is_toolchain { "Installed by rustup" } else { "Present in ~/.cargo/bin" },
+                    is_app: false,
+                    you_installed: !is_toolchain,
+                    installed_str: cp.core.format_date_ns_local(mtime),
+                    size_bytes,
+                    install_path: bpath,
+                    uninstall_cmd: if is_toolchain { "rustup self uninstall" } else { "cargo uninstall ${e.name}" },
+                    has_duplicate: false,
+                    not_run_lately,
+                    cache_bytes: 0u64,
+                })
+            }
+            _ => {}
+        }
+    }
+
+    // Attach Cargo registry cache bytes if present
+    let cargo_cache = bounded_dir_size(cp.core.join_path(cargo_dir, "registry/cache"), 2u64, 500u64)
+    if cargo_cache > 0u64 && !out.is_empty() {
+        out[0].cache_bytes += cargo_cache
+    }
+
+    out
+}
+
+priv fn scan_go_packages(home: str, now_ns: i64) -> Vec<cp.core.InstalledPkg> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<cp.core.InstalledPkg> = []
+    let bin_dir = cp.core.join_path(home, "go/bin")
+    let entries = list_dir_safe(bin_dir)
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.name.starts_with(".") {
+            continue
+        }
+        match e.kind {
+            .File | .Symlink => {
+                let bpath = cp.core.join_path(bin_dir, e.name)
+                let size_bytes: u64 = 0u64
+                let mtime: i64 = 0i64
+                if stat_safe(bpath) is .Some(st) {
+                    size_bytes = st.len
+                    mtime = st.modified.ns
+                }
+                let not_run_lately = mtime > 0i64 && now_ns > mtime && (now_ns - mtime) > ninety_days_ns()
+                out.push(cp.core.InstalledPkg {
+                    name: e.name.clone(),
+                    version: "",
+                    description: "Go binary",
+                    tool: .Go,
+                    why_here: "Installed in ~/go/bin via go install",
+                    is_app: false,
+                    you_installed: true,
+                    installed_str: cp.core.format_date_ns_local(mtime),
+                    size_bytes,
+                    install_path: bpath.clone(),
+                    uninstall_cmd: "rm -f ${shell_single_quote(bpath)}",
+                    has_duplicate: false,
+                    not_run_lately,
+                    cache_bytes: 0u64,
+                })
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn shell_single_quote(s: str) -> str {
+    let q = "'"
+    for i in 0u64..s.len() {
+        if s.byte(i) == '\'' {
+            q.push("'\\''")
+        } else {
+            let end = i + 1u64
+            if s.is_char_boundary(i) && s.is_char_boundary(end) {
+                let piece: view str = s[i..end]
+                q.push(piece)
+            } else {
+                q.push("?")
+            }
+        }
+    }
+    q.push("'")
+    q
+}
+
+priv fn tool_bit(t: cp.core.PackageTool) -> u8 {
+    match t {
+        .Homebrew => 1u8
+        .Npm => 2u8
+        .Pip => 4u8
+        .Cargo => 8u8
+        .Go => 16u8
+    }
+}
+
+priv fn mark_cross_tool_duplicates(mut pkgs: Vec<cp.core.InstalledPkg>) {
+    let seen = Map.new<str, u8>()
+    for i in 0u64..pkgs.len() {
+        let key = normalize_pkg_name(pkgs[i].name)
+        if key.is_empty() {
+            continue
+        }
+        let bit = tool_bit(pkgs[i].tool)
+        let prev = seen.lookup(key) ?? 0u8
+        seen.insert(key, prev | bit)
+    }
+    for i in 0u64..pkgs.len() {
+        let key = normalize_pkg_name(pkgs[i].name)
+        let mask = seen.lookup(key) ?? 0u8
+        // More than one bit set => present in at least 2 different package tools
+        if mask != 0u8 && (mask & (mask - 1u8)) != 0u8 {
+            pkgs[i].has_duplicate = true
+        }
+    }
+}
+
+priv fn build_tool_summaries(
+    pkgs: Vec<cp.core.InstalledPkg>,
+    brew_extra_cache: u64,
+    npm_cache: u64,
+    pip_cache: u64,
+) -> Vec<cp.core.ToolSummary> {
+    let tools: Vec<cp.core.PackageTool> = [.Homebrew, .Npm, .Pip, .Cargo, .Go]
+    let out: Vec<cp.core.ToolSummary> = []
+    for ti in 0u64..tools.len() {
+        let t = tools[ti]
+        let count: u64 = 0u64
+        let total_bytes: u64 = 0u64
+        let sum_pkg_cache: u64 = 0u64
+        for pi in 0u64..pkgs.len() {
+            if pkgs[pi].tool == t {
+                count += 1u64
+                total_bytes += pkgs[pi].size_bytes
+                sum_pkg_cache += pkgs[pi].cache_bytes
+            }
+        }
+        match t {
+            .Homebrew => {
+                total_bytes += std.num.max(sum_pkg_cache, brew_extra_cache)
+            }
+            .Npm => {
+                total_bytes += std.num.max(sum_pkg_cache, npm_cache)
+            }
+            .Pip => {
+                total_bytes += std.num.max(sum_pkg_cache, pip_cache)
+            }
+            _ => {
+                total_bytes += sum_pkg_cache
+            }
+        }
+        out.push(cp.core.ToolSummary {
+            tool: t,
+            count,
+            total_bytes,
+        })
+    }
+    out
+}
+
+/// Scans installed packages across Homebrew, npm, pip3, Cargo, and Go.
+pub fn scan_installed_packages(home: str) -> (Vec<cp.core.ToolSummary>, Vec<cp.core.InstalledPkg>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now_ns = std.time.wall_ns()
+    let timeout_ns: u64 = 5_000_000_000u64
+
+    let specs: Vec<CmdSpec> = [
+        CmdSpec { program: "brew", args: ["list", "--versions"] },
+        CmdSpec { program: "brew", args: ["list", "--cask", "--versions"] },
+        CmdSpec { program: "brew", args: ["leaves"] },
+        CmdSpec { program: "npm", args: ["list", "-g", "--depth=0", "--json"] },
+        CmdSpec { program: "pip3", args: ["list", "--format=json"] },
+        CmdSpec { program: "npm", args: ["root", "-g"] },
+        CmdSpec { program: "brew", args: ["info", "--json=v2", "--installed"] },
+        CmdSpec { program: "python3", args: ["-c", "import site; print('\\n'.join(dict.fromkeys([*site.getsitepackages(), site.getusersitepackages()])))"] },
+    ]
+    let outs = run_cmds_parallel(specs, 6u64, timeout_ns, true)
+
+    let prefix = find_brew_prefix()
+    let apps = collect_app_names(home)
+    let leaves = if outs.len() > 2u64 && outs[2] is .Some(s) {
+        parse_brew_leaves(s)
+    } else {
+        Set.new<str>()
+    }
+
+    let size_budget: u64 = 3000u64
+    let brew_pkgs: Vec<cp.core.InstalledPkg> = []
+    if outs.len() > 0u64 && outs[0] is .Some(raw_formulae) && !raw_formulae.trim().is_empty() {
+        let formulae = parse_brew_versions_lines(raw_formulae, false, leaves, apps, prefix, now_ns, mut size_budget)
+        for i in 0u64..formulae.len() {
+            brew_pkgs.push(formulae[i].clone())
+        }
+    }
+    if outs.len() > 1u64 && outs[1] is .Some(raw_casks) && !raw_casks.trim().is_empty() {
+        let casks = parse_brew_versions_lines(raw_casks, true, leaves, apps, prefix, now_ns, mut size_budget)
+        for i in 0u64..casks.len() {
+            brew_pkgs.push(casks[i].clone())
+        }
+    }
+    if brew_pkgs.is_empty() {
+        brew_pkgs = scan_brew_dirs_fallback(prefix, apps, now_ns, mut size_budget)
+    }
+    let brew_meta = if outs.len() > 6u64 && outs[6] is .Some(raw_info) {
+        parse_brew_info_v2(raw_info)
+    } else {
+        BrewMetaMap {}
+    }
+    enrich_brew_from_local_cellar(prefix, brew_pkgs, mut brew_meta)
+    apply_brew_metadata(mut brew_pkgs, brew_meta, leaves)
+    let brew_cache_total = attach_brew_cache(home, mut brew_pkgs)
+
+    let npm_root = if outs.len() > 5u64 && outs[5] is .Some(raw_root) {
+        parse_npm_root_output(raw_root)
+    } else {
+        ""
+    }
+    let npm_pkgs = if outs.len() > 3u64 && outs[3] is .Some(raw_npm) {
+        parse_npm_global_json_with_root(raw_npm, npm_root, now_ns)
+    } else {
+        []
+    }
+    enrich_npm_packages(mut npm_pkgs, npm_root)
+    let npm_cache_total = bounded_dir_size(cp.core.join_path(home, ".npm/_cacache"), 2u64, 400u64)
+    if npm_cache_total > 0u64 && !npm_pkgs.is_empty() {
+        npm_pkgs[0].cache_bytes += npm_cache_total
+    }
+
+    let pip_pkgs = if outs.len() > 4u64 && outs[4] is .Some(raw_pip) {
+        parse_pip_list_json(raw_pip)
+    } else {
+        []
+    }
+    if !pip_pkgs.is_empty() && outs.len() > 7u64 && outs[7] is .Some(raw_sites) {
+        let site_dirs = parse_site_dirs_output(raw_sites)
+        enrich_pip_packages_from_site_dirs(mut pip_pkgs, site_dirs, now_ns)
+    }
+    let pip_cache_total = bounded_dir_size(cp.core.join_path(home, "Library/Caches/pip"), 2u64, 400u64)
+    if pip_cache_total > 0u64 && !pip_pkgs.is_empty() {
+        pip_pkgs[0].cache_bytes += pip_cache_total
+    }
+
+    let cargo_pkgs = scan_cargo_packages(home, now_ns)
+    let go_pkgs = scan_go_packages(home, now_ns)
+
+    let all: Vec<cp.core.InstalledPkg> = []
+    for i in 0u64..brew_pkgs.len() { all.push(brew_pkgs[i].clone()) }
+    for i in 0u64..npm_pkgs.len() { all.push(npm_pkgs[i].clone()) }
+    for i in 0u64..pip_pkgs.len() { all.push(pip_pkgs[i].clone()) }
+    for i in 0u64..cargo_pkgs.len() { all.push(cargo_pkgs[i].clone()) }
+    for i in 0u64..go_pkgs.len() { all.push(go_pkgs[i].clone()) }
+
+    mark_cross_tool_duplicates(mut all)
+    let summaries = build_tool_summaries(all, brew_cache_total, npm_cache_total, pip_cache_total)
+    (summaries, all)
+}
+
+/// Filters installed packages by semantic filter, optional tool filter, and case-insensitive search query.
+pub fn filter_packages(
+    pkgs: Vec<cp.core.InstalledPkg>,
+    filter: cp.core.PackageFilter,
+    tool_filter: Option<cp.core.PackageTool>,
+    query: str,
+) -> Vec<cp.core.InstalledPkg> {
+    let q = cp.core.ascii_lower(query.trim())
+    let out: Vec<cp.core.InstalledPkg> = []
+    for i in 0u64..pkgs.len() {
+        let p = pkgs[i]
+        if tool_filter is .Some(want_tool) {
+            if p.tool != want_tool {
+                continue
+            }
+        }
+        let matches_filter = match filter {
+            .All => true
+            .Apps => p.is_app
+            .YouInstalled => p.you_installed
+            .CameWithOthers => !p.you_installed
+            .Caches => p.cache_bytes > 0u64
+            .Duplicates => p.has_duplicate
+            .NotRunLately => p.not_run_lately
+        }
+        if !matches_filter {
+            continue
+        }
+        if !q.is_empty() {
+            let hit = cp.core.ascii_lower(p.name).contains(q)
+                || cp.core.ascii_lower(p.description).contains(q)
+                || cp.core.ascii_lower(p.why_here).contains(q)
+                || cp.core.ascii_lower(p.version).contains(q)
+                || cp.core.ascii_lower(p.tool.label()).contains(q)
+            if !hit {
+                continue
+            }
+        }
+        out.push(p.clone())
+    }
+    out
+}
+
+/// Exports installed packages as a combined Brewfile + npm / pip / cargo / go manifest.
+pub fn format_packages_export(pkgs: Vec<cp.core.InstalledPkg>) -> str {
+    let brew_formulae: Vec<str> = []
+    let brew_casks: Vec<str> = []
+    let npm_lines: Vec<str> = []
+    let pip_lines: Vec<str> = []
+    let cargo_lines: Vec<str> = []
+    let go_lines: Vec<str> = []
+
+    for i in 0u64..pkgs.len() {
+        let p = pkgs[i]
+        match p.tool {
+            .Homebrew => {
+                if p.is_app || p.uninstall_cmd.contains("--cask") {
+                    brew_casks.push("cask \"${p.name}\"")
+                } else {
+                    brew_formulae.push("brew \"${p.name}\"")
+                }
+            }
+            .Npm => {
+                if p.version.is_empty() {
+                    npm_lines.push("npm install -g ${p.name}")
+                } else {
+                    npm_lines.push("npm install -g ${p.name}@${p.version}")
+                }
+            }
+            .Pip => {
+                if p.version.is_empty() {
+                    pip_lines.push("pip3 install ${p.name}")
+                } else {
+                    pip_lines.push("pip3 install ${p.name}==${p.version}")
+                }
+            }
+            .Cargo => {
+                if p.version.is_empty() {
+                    cargo_lines.push("cargo install ${p.name}")
+                } else {
+                    cargo_lines.push("cargo install ${p.name} --version ${p.version}")
+                }
+            }
+            .Go => {
+                go_lines.push("# go binary: ${p.name}")
+            }
+        }
+    }
+
+    let b = std.text.Builder.new()
+    b.push_line("# CrimsonPath Installed Packages Manifest")
+
+    if !brew_formulae.is_empty() || !brew_casks.is_empty() {
+        b.push_line("")
+        b.push_line("# === Brewfile ===")
+        for i in 0u64..brew_formulae.len() {
+            b.push_line(brew_formulae[i])
+        }
+        for i in 0u64..brew_casks.len() {
+            b.push_line(brew_casks[i])
+        }
+    }
+
+    if !npm_lines.is_empty() {
+        b.push_line("")
+        b.push_line("# === npm global ===")
+        for i in 0u64..npm_lines.len() {
+            b.push_line(npm_lines[i])
+        }
+    }
+
+    if !pip_lines.is_empty() {
+        b.push_line("")
+        b.push_line("# === pip3 ===")
+        for i in 0u64..pip_lines.len() {
+            b.push_line(pip_lines[i])
+        }
+    }
+
+    if !cargo_lines.is_empty() {
+        b.push_line("")
+        b.push_line("# === Cargo ===")
+        for i in 0u64..cargo_lines.len() {
+            b.push_line(cargo_lines[i])
+        }
+    }
+
+    if !go_lines.is_empty() {
+        b.push_line("")
+        b.push_line("# === Go ===")
+        for i in 0u64..go_lines.len() {
+            b.push_line(go_lines[i])
+        }
+    }
+
+    b.finish()
+}

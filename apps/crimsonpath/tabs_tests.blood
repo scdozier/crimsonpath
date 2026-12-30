@@ -1,0 +1,205 @@
+namespace crimsonpath
+
+priv fn make_tabs_test_state(home: str, dark: bool) -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let s = open_app_state("", home, 1_766_900_000_000_000_000i64, true)
+    s.theme = Theme.for_dark(dark)
+    s.settings.dark_theme = dark
+    s.win_w = 1360.0
+    s.win_h = 860.0
+    s
+}
+
+priv fn step_tabs_and_audit(s: AppState) {
+    let sess = ui.Session.open<AppMsg>(4096u64, s.win_w, s.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    assert shell.quads > 0u64
+    assert shell.runs > 0u64
+    let violations = run_layout_audit(s)
+    assert violations.is_empty()
+}
+
+test "tab bar visibility per-tab isolation and reopen closed tab" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("cp-tabs-iso-") else { assert false; return }
+        defer { tmp.close_quiet() }
+        let base = tmp.path()
+        let dir_a = cp.core.join_path(base, "Alpha")
+        let dir_b = cp.core.join_path(base, "Beta")
+        let dir_c = cp.core.join_path(base, "Gamma")
+        let desktop = cp.core.join_path(base, "Desktop")
+        let _ = try std.sys.Fs.make_dir_all(dir_a)
+        let _ = try std.sys.Fs.make_dir_all(dir_b)
+        let _ = try std.sys.Fs.make_dir_all(dir_c)
+        let _ = try std.sys.Fs.make_dir_all(desktop)
+        let file_a = cp.core.join_path(dir_a, "notes.txt")
+        let _ = try std.sys.write_text(file_a, "hello")
+
+        let s = make_tabs_test_state(base, false)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Hidden with a single tab by default
+        assert active_window_tab_count(s) == 1u64
+        assert !is_tab_bar_visible(s)
+
+        // ToggleTabBar shows bar even with 1 tab
+        update(mut s, .Tab(.ToggleTabBar), mut cmds)
+        assert is_tab_bar_visible(s)
+        update(mut s, .Tab(.ToggleTabBar), mut cmds)
+        assert !is_tab_bar_visible(s)
+
+        // Configure tab 1: Alpha -> Beta history, List view, Size descending, selection
+        update(mut s, .OpenFolderInActivePane(dir_a.clone()), mut cmds)
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .List }, mut cmds)
+        update(mut s, .SetPaneSort { pane: 0u64, key: .Size }, mut cmds)
+        assert !s.panes[0u64].sort_asc
+        update(mut s, .SelectEntry { pane: 0u64, path: file_a.clone(), multi: false, range: false }, mut cmds)
+        let tab1_id = active_tab_uid(s)
+
+        // Open tab 2 in Gamma with Grid view, Name ascending
+        update(mut s, .Tab(.OpenPathInNewTab(dir_c.clone())), mut cmds)
+        assert active_window_tab_count(s) == 2u64
+        assert is_tab_bar_visible(s)
+        let tab2_id = active_tab_uid(s)
+        assert tab2_id != tab1_id
+        update(mut s, .SetPaneViewMode { pane: 0u64, mode: .Grid }, mut cmds)
+        update(mut s, .SetPaneSort { pane: 0u64, key: .Name }, mut cmds)
+        update(mut s, .OpenFolderInActivePane(dir_b.clone()), mut cmds)
+        assert active_pane_path(s) == dir_b
+        assert s.panes[0u64].history_back.contains(dir_c)
+
+        // Switch back to tab 1 via PrevTab / NextTab and verify full isolation
+        update(mut s, .Tab(.PrevTab), mut cmds)
+        assert active_tab_uid(s) == tab1_id
+        assert active_pane_path(s) == dir_a
+        assert s.panes[0u64].view_mode == .List
+        assert s.panes[0u64].sort_key == .Size
+        assert !s.panes[0u64].sort_asc
+        assert s.panes[0u64].selected_paths.contains(file_a)
+
+        // NextTab wraps around properly
+        update(mut s, .Tab(.NextTab), mut cmds)
+        assert active_tab_uid(s) == tab2_id
+        assert active_pane_path(s) == dir_b
+        assert s.panes[0u64].view_mode == .Grid
+
+        // Close tab 2 -> tab bar hides again, closed_tabs records tab 2
+        update(mut s, .Tab(.CloseActiveTab), mut cmds)
+        assert active_window_tab_count(s) == 1u64
+        assert !is_tab_bar_visible(s)
+        assert s.win_mgr.closed_tabs.len() == 1u64
+
+        // Reopen closed tab (Cmd+Shift+T) restores path, history, and view mode
+        update(mut s, .Tab(.ReopenClosedTab), mut cmds)
+        assert active_window_tab_count(s) == 2u64
+        assert active_pane_path(s) == dir_b
+        assert s.panes[0u64].view_mode == .Grid
+        assert s.panes[0u64].history_back.contains(dir_c)
+
+        // Cmd+Shift+D goes to Desktop
+        update(mut s, .Tab(.GoDesktop), mut cmds)
+        assert active_pane_path(s) == desktop
+    }
+}
+
+test "tab reorder detach to new window merge all windows and close others" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("cp-tabs-win-") else { assert false; return }
+        defer { tmp.close_quiet() }
+        let base = tmp.path()
+        let d1 = cp.core.join_path(base, "One")
+        let d2 = cp.core.join_path(base, "Two")
+        let d3 = cp.core.join_path(base, "Three")
+        let _ = try std.sys.Fs.make_dir_all(d1)
+        let _ = try std.sys.Fs.make_dir_all(d2)
+        let _ = try std.sys.Fs.make_dir_all(d3)
+
+        let s = make_tabs_test_state(base, false)
+        let cmds = ui.Cmds.new<AppMsg>()
+        update(mut s, .OpenFolderInActivePane(d1.clone()), mut cmds)
+        let t1 = active_tab_uid(s)
+        update(mut s, .Tab(.OpenPathInNewTab(d2.clone())), mut cmds)
+        let t2 = active_tab_uid(s)
+        update(mut s, .Tab(.OpenPathInNewTab(d3.clone())), mut cmds)
+        let t3 = active_tab_uid(s)
+
+        assert active_window_tab_count(s) == 3u64
+        // Reorder tab index 2 (t3) to index 0
+        update(mut s, .Tab(.ReorderTab { from_idx: 2u64, to_idx: 0u64 }), mut cmds)
+        assert s.win_mgr.windows[0u64].tabs[0u64].id == t3
+        assert s.win_mgr.windows[0u64].tabs[1u64].id == t1
+        assert s.win_mgr.windows[0u64].tabs[2u64].id == t2
+        assert active_tab_uid(s) == t3
+
+        // Drag t3 vertically out of the tab bar to detach into a new window
+        let start_ev = ui.DragEvent { kind: .Start, x: 320.0, y: 66.0, start_x: 320.0, start_y: 66.0, dx: 0.0, dy: 0.0, rect: ui.Rect.zero() }
+        let move_ev = ui.DragEvent { kind: .Move, x: 320.0, y: 130.0, start_x: 320.0, start_y: 66.0, dx: 0.0, dy: 64.0, rect: ui.Rect.zero() }
+        let end_ev = ui.DragEvent { kind: .End, x: 320.0, y: 130.0, start_x: 320.0, start_y: 66.0, dx: 0.0, dy: 64.0, rect: ui.Rect.zero() }
+        update(mut s, .Tab(.DragTab { tab_id: t3, ev: start_ev }), mut cmds)
+        update(mut s, .Tab(.DragTab { tab_id: t3, ev: move_ev }), mut cmds)
+        assert s.win_mgr.windows[0u64].tab_drag_detaching
+        update(mut s, .Tab(.DragTab { tab_id: t3, ev: end_ev }), mut cmds)
+
+        assert s.win_mgr.windows.len() == 2u64
+        assert active_pane_path(s) == d3
+        assert active_window_tab_count(s) == 1u64
+
+        // Merge All Windows collapses all windows back into 1 with all 3 tabs
+        update(mut s, .Tab(.MergeAllWindows), mut cmds)
+        assert s.win_mgr.windows.len() == 1u64
+        assert active_window_tab_count(s) == 3u64
+
+        // Close Other Tabs keeps only the requested tab
+        update(mut s, .Tab(.CloseOtherTabs(t2)), mut cmds)
+        assert active_window_tab_count(s) == 1u64
+        assert active_tab_uid(s) == t2
+        assert active_pane_path(s) == d2
+
+        // Closing last tab in last window requests quit
+        update(mut s, .Tab(.CloseActiveTab), mut cmds)
+        assert s.quit_requested
+    }
+}
+
+test "tab overflow context menu show all tabs and rendering audit" {
+    provide { std.sys.Host } {
+        let s = make_tabs_test_state("/tmp", false)
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        // Create 12 tabs to exercise overflow controls
+        for _ in 0u64..11u64 {
+            update(mut s, .Tab(.NewTab), mut cmds)
+        }
+        assert active_window_tab_count(s) == 12u64
+        assert is_tab_bar_visible(s)
+
+        // Scroll tab bar left & right
+        update(mut s, .Tab(.ScrollTabBar(-1i8)), mut cmds)
+        update(mut s, .Tab(.ScrollTabBar(1i8)), mut cmds)
+
+        // Render overflowing tab bar in Light & Dark modes with 0 layout violations
+        step_tabs_and_audit(s)
+        update(mut s, .ToggleTheme, mut cmds)
+        step_tabs_and_audit(s)
+
+        // Render Tab Context Menu
+        let tid = active_tab_uid(s)
+        update(mut s, .Tab(.OpenTabContextMenu { tab_id: tid, x: 400.0, y: 80.0 }), mut cmds)
+        step_tabs_and_audit(s)
+        update(mut s, .Tab(.CloseTabContextMenu), mut cmds)
+
+        // Render Show All Tabs overlay
+        update(mut s, .Tab(.ToggleShowAllTabs), mut cmds)
+        step_tabs_and_audit(s)
+        update(mut s, .Tab(.CloseShowAllTabs), mut cmds)
+
+        // Verify selective invalidation classifier
+        assert !msg_affects_all_windows(.NavigateBack)
+        assert !msg_affects_all_windows(.Tab(.NextTab))
+        assert msg_affects_all_windows(.ToggleTheme)
+        assert msg_affects_all_windows(.ToggleSidebar)
+    }
+}

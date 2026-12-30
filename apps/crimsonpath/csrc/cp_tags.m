@@ -1,5 +1,5 @@
 #import <CoreServices/CoreServices.h>
-#import <Foundation/Foundation.h>
+#import "cp_tags.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -11,7 +11,8 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
-static const char *kUserTagsXattr = "com.apple.metadata:_kMDItemUserTags";
+static const char *kUserTagsXattr   = "com.apple.metadata:_kMDItemUserTags";
+static const char *kFinderInfoXattr = "com.apple.FinderInfo";
 
 static int             g_tags_pipe[2]        = { -1, -1 };
 static BOOL            g_tags_inited         = NO;
@@ -68,42 +69,53 @@ static int32_t tags_default_color_for_name(NSString *name) {
 
 /// Reads raw plist tag strings ("Name\n<colorIdx>" or "Name") from xattr, falling back to NSURLTagNamesKey.
 /// Never downloads cloud files and never modifies the file.
-static NSArray<NSString *> *tags_read_entries_for_path(NSString *path) {
-    if (path == nil || path.length == 0) return @[];
-    const char *cpath = [path fileSystemRepresentation];
-    if (cpath != NULL) {
-        ssize_t sz = getxattr(cpath, kUserTagsXattr, NULL, 0, 0, XATTR_NOFOLLOW);
-        if (sz > 0 && sz <= (ssize_t)(512 * 1024)) {
-            NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)sz];
-            ssize_t got = getxattr(cpath, kUserTagsXattr, buf.mutableBytes, (size_t)sz, 0, XATTR_NOFOLLOW);
-            if (got > 0) {
-                [buf setLength:(NSUInteger)got];
-                id plist = [NSPropertyListSerialization propertyListWithData:buf
-                                                                     options:NSPropertyListImmutable
-                                                                      format:NULL
-                                                                       error:nil];
-                if ([plist isKindOfClass:[NSArray class]]) {
-                    NSMutableArray<NSString *> *out = [NSMutableArray array];
-                    for (id item in (NSArray *)plist) {
-                        if ([item isKindOfClass:[NSString class]] && ((NSString *)item).length > 0) {
-                            [out addObject:(NSString *)item];
-                        }
+NSArray<NSString *> *cp_tags_read_entries(NSString *path) {
+    const char *cpath = path.fileSystemRepresentation;
+    if (cpath == NULL) return nil;
+    ssize_t sz = getxattr(cpath, kUserTagsXattr, NULL, 0, 0, XATTR_NOFOLLOW);
+    if (sz < 0 && errno != ENOATTR && errno != ENOTSUP && errno != EOPNOTSUPP) return nil;
+    if (sz > (ssize_t)(512 * 1024)) return nil;
+    if (sz > 0) {
+        NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)sz];
+        ssize_t got = getxattr(cpath, kUserTagsXattr, buf.mutableBytes, (size_t)sz, 0, XATTR_NOFOLLOW);
+        if (got < 0 && errno != ENOATTR) return nil;
+        if (got > 0) {
+            [buf setLength:(NSUInteger)got];
+            id plist = [NSPropertyListSerialization propertyListWithData:buf
+                                                                 options:NSPropertyListImmutable
+                                                                  format:NULL
+                                                                   error:NULL];
+            if ([plist isKindOfClass:[NSArray class]]) {
+                NSMutableArray<NSString *> *out = [NSMutableArray array];
+                for (id item in (NSArray *)plist) {
+                    if ([item isKindOfClass:[NSString class]] && ((NSString *)item).length > 0) {
+                        [out addObject:(NSString *)item];
                     }
-                    return out;
                 }
+                if (out.count > 0) return out;
             }
         }
     }
     struct stat lst;
-    if (lstat([path fileSystemRepresentation], &lst) == 0 && !S_ISLNK(lst.st_mode)) {
+    if (lstat(cpath, &lst) != 0) return nil;
+    if (!S_ISLNK(lst.st_mode)) {
         NSURL *url = [NSURL fileURLWithPath:path];
         if (url != nil) {
+            [url removeCachedResourceValueForKey:NSURLTagNamesKey];
             id val = nil;
-            if ([url getResourceValue:&val forKey:NSURLTagNamesKey error:nil] && [val isKindOfClass:[NSArray class]]) {
+            if (![url getResourceValue:&val forKey:NSURLTagNamesKey error:NULL]) return nil;
+            if ([val isKindOfClass:[NSArray class]]) {
                 NSMutableArray<NSString *> *out = [NSMutableArray array];
                 for (id item in (NSArray *)val) {
                     if ([item isKindOfClass:[NSString class]] && ((NSString *)item).length > 0) {
-                        [out addObject:(NSString *)item];
+                        NSString *nm = tags_clean_name((NSString *)item);
+                        if (nm.length == 0) continue;
+                        int32_t col = tags_default_color_for_name(nm);
+                        if (col >= 1 && col <= 7) {
+                            [out addObject:[NSString stringWithFormat:@"%@\n%d", nm, col]];
+                        } else {
+                            [out addObject:nm];
+                        }
                     }
                 }
                 return out;
@@ -138,28 +150,87 @@ static NSString *tags_format_raw_entry(NSString *name, int32_t colorIdx) {
     return clean;
 }
 
-static int32_t tags_write_entries_for_path(NSString *path, NSArray<NSString *> *plistEntries) {
-    if (path == nil || path.length == 0) return -1;
-    const char *cpath = [path fileSystemRepresentation];
-    if (cpath == NULL) return -2;
+/// Synchronizes macOS's legacy 3-bit Finder label color in `com.apple.FinderInfo` (bits 1..3 of byte 9)
+/// so `NSURLTagNamesKey` and Finder stay consistent when tags are updated or removed.
+/// Preserves all other FinderInfo bytes/flags (custom icon, stationery, invisible, type/creator)
+/// and removes `com.apple.FinderInfo` if all 32 bytes become zero.
+static BOOL tags_sync_finder_info_label(const char *cpath, int32_t labelColor) {
+    uint8_t info[32] = { 0 };
+    uint8_t label = (uint8_t)(tags_clamp_color(labelColor) << 1);
+    ssize_t got = getxattr(cpath, kFinderInfoXattr, info, sizeof(info), 0, XATTR_NOFOLLOW);
+    if (got < 0) {
+        if (errno == ENOTSUP || errno == EOPNOTSUPP) return YES;
+        if (errno != ENOATTR) return NO;
+        if (label == 0) return YES;
+        info[9] = label;
+        return setxattr(cpath, kFinderInfoXattr, info, sizeof(info), 0, XATTR_NOFOLLOW | XATTR_CREATE) == 0
+            || errno == ENOTSUP || errno == EOPNOTSUPP;
+    }
+    if (got != (ssize_t)sizeof(info)) return NO;
+    uint8_t prev_b9 = info[9];
+    info[9] = (uint8_t)((prev_b9 & ~0x0Eu) | label);
+    const uint8_t zero[32] = { 0 };
+    if (memcmp(info, zero, sizeof(info)) == 0) {
+        return removexattr(cpath, kFinderInfoXattr, XATTR_NOFOLLOW) == 0 || errno == ENOATTR;
+    }
+    return prev_b9 == info[9] || setxattr(cpath, kFinderInfoXattr, info, sizeof(info), 0, XATTR_NOFOLLOW) == 0;
+}
 
-    if (plistEntries.count == 0) {
-        int rc = removexattr(cpath, kUserTagsXattr, XATTR_NOFOLLOW);
-        if (rc != 0 && errno != ENOATTR && errno != ENOENT) {
-            return -3;
+static int32_t tags_primary_color_from_plist(NSArray<NSString *> *plistEntries) {
+    int32_t lastColor = 0;
+    for (NSString *raw in plistEntries) {
+        NSString *nm = nil;
+        int32_t col = 0;
+        tags_parse_raw_entry(raw, &nm, &col);
+        if (col >= 1 && col <= 7) {
+            lastColor = col;
         }
-        return 1;
+    }
+    return lastColor;
+}
+
+int32_t cp_tags_write_entries(NSString *path, NSArray<NSString *> *entries, int32_t labelColor) {
+    if (path.length == 0) return -1;
+    const char *cpath = path.fileSystemRepresentation;
+    if (cpath == NULL || cpath[0] == '\0') return -2;
+
+    NSData *next = nil;
+    if (entries.count > 0) {
+        next = [NSPropertyListSerialization dataWithPropertyList:entries
+                                                         format:NSPropertyListBinaryFormat_v1_0
+                                                        options:0
+                                                          error:NULL];
+        if (next.length == 0) return -4;
     }
 
-    NSError *err = nil;
-    NSData *bin = [NSPropertyListSerialization dataWithPropertyList:plistEntries
-                                                             format:NSPropertyListBinaryFormat_v1_0
-                                                            options:0
-                                                              error:&err];
-    if (bin == nil || bin.length == 0) return -4;
-    int rc = setxattr(cpath, kUserTagsXattr, bin.bytes, bin.length, 0, XATTR_NOFOLLOW);
-    if (rc != 0) return -5;
-    return 1;
+    // Snapshot bytes, not parsed tags: an empty or unparseable attribute is still present.
+    NSMutableData *previous = nil;
+    ssize_t size = getxattr(cpath, kUserTagsXattr, NULL, 0, 0, XATTR_NOFOLLOW);
+    if (size >= 0) {
+        previous = [NSMutableData dataWithLength:(NSUInteger)MAX(size, 1)];
+        ssize_t got = getxattr(cpath, kUserTagsXattr, previous.mutableBytes, previous.length, 0, XATTR_NOFOLLOW);
+        if (got < 0) return CP_TAGS_ERR_READ;
+        previous.length = (NSUInteger)got;
+    } else if (errno != ENOATTR) {
+        return CP_TAGS_ERR_READ;
+    }
+
+    BOOL changed = NO;
+    if (next != nil && (previous == nil || ![next isEqualToData:previous])) {
+        if (setxattr(cpath, kUserTagsXattr, next.bytes, next.length, 0, XATTR_NOFOLLOW) != 0) return -5;
+        changed = YES;
+    } else if (next == nil && previous != nil) {
+        changed = removexattr(cpath, kUserTagsXattr, XATTR_NOFOLLOW) == 0;
+        if (!changed && errno != ENOATTR) return -3;
+    }
+    if (tags_sync_finder_info_label(cpath, labelColor)) return 1;
+    if (changed) {
+        BOOL restored = previous != nil
+            ? setxattr(cpath, kUserTagsXattr, previous.bytes, previous.length, 0, XATTR_NOFOLLOW) == 0
+            : (removexattr(cpath, kUserTagsXattr, XATTR_NOFOLLOW) == 0 || errno == ENOATTR);
+        if (!restored) return CP_TAGS_ERR_ROLLBACK;
+    }
+    return CP_TAGS_ERR_FINDERINFO;
 }
 
 int32_t cp_tags_init(void) {
@@ -185,7 +256,8 @@ int32_t cp_tags_read_raw(
     @autoreleasepool {
         NSString *path = tags_nsstr(path_bytes, path_len);
         if (path.length == 0) return -1;
-        NSArray<NSString *> *entries = tags_read_entries_for_path(path);
+        NSArray<NSString *> *entries = cp_tags_read_entries(path);
+        if (entries == nil) return CP_TAGS_ERR_READ;
         if (entries.count == 0) return 0;
 
         NSMutableString *out = [NSMutableString string];
@@ -233,11 +305,11 @@ int32_t cp_tags_write_raw(
                 }
             }
         }
-        return tags_write_entries_for_path(path, plistEntries);
+        return cp_tags_write_entries(path, plistEntries, tags_primary_color_from_plist(plistEntries));
     }
 }
 
-/// Atomically updates tags on `path`, preserving ALL unrelated existing tags & their exact colors.
+/// Updates tags on `path`, preserving unrelated existing tags and their colors.
 /// `add_spec`: newline-separated `Name\t<colorIdx>` entries to add or update color.
 /// `remove_spec`: newline-separated `Name` entries to remove.
 int32_t cp_tags_apply_op(
@@ -280,7 +352,8 @@ int32_t cp_tags_apply_op(
             }
         }
 
-        NSArray<NSString *> *existing = tags_read_entries_for_path(path);
+        NSArray<NSString *> *existing = cp_tags_read_entries(path);
+        if (existing == nil) return CP_TAGS_ERR_READ;
         NSMutableArray<NSString *> *result = [NSMutableArray arrayWithCapacity:existing.count + addOrder.count];
         NSMutableSet<NSString *> *emitted = [NSMutableSet set];
 
@@ -312,7 +385,7 @@ int32_t cp_tags_apply_op(
             }
         }
 
-        return tags_write_entries_for_path(path, result);
+        return cp_tags_write_entries(path, result, tags_primary_color_from_plist(result));
     }
 }
 

@@ -8,7 +8,7 @@ priv fn make_undo_test_state(home: str, db_path: str) -> AppState needs { std.sy
 }
 
 test "all listed file operations round-trip through multi-level undo and redo" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, CpTags } {
         let tmp = std.r#test.TempDir.with_prefix("cp2test_undo_ops")?
         defer { tmp.close_quiet() }
         let root = tmp.path()
@@ -67,6 +67,7 @@ test "all listed file operations round-trip through multi-level undo and redo" {
         // 5. Apply & Remove Tags (multi-file as ONE undoable op)
         s.panes[0u64].selected_paths = [f1.clone(), f2.clone()]
         update(mut s, .ToggleFileColorTag { path: f1.clone(), tag: "Blue" }, mut cmds)
+        assert tags_flush_disk_ops(mut s)
         assert store_get_tags(db, f1).contains("Blue")
         assert store_get_tags(db, f2).contains("Blue")
         assert s.undo_stack.len() == 5u64
@@ -74,6 +75,7 @@ test "all listed file operations round-trip through multi-level undo and redo" {
 
         // Remove tag as ONE undoable op
         update(mut s, .ToggleFileColorTag { path: f1.clone(), tag: "Blue" }, mut cmds)
+        assert tags_flush_disk_ops(mut s)
         assert !store_get_tags(db, f1).contains("Blue")
         assert !store_get_tags(db, f2).contains("Blue")
         assert s.undo_stack.len() == 6u64
@@ -109,6 +111,7 @@ test "all listed file operations round-trip through multi-level undo and redo" {
         // Undo ALL 9 operations consecutively
         for _ in 0u64..9u64 {
             update(mut s, .UndoLastOp, mut cmds)
+            let _ = tags_flush_disk_ops(mut s)
         }
         assert s.undo_stack.is_empty()
         assert s.redo_stack.len() == 9u64
@@ -125,6 +128,7 @@ test "all listed file operations round-trip through multi-level undo and redo" {
         // Redo ALL 9 operations consecutively
         for _ in 0u64..9u64 {
             update(mut s, .RedoLastOp, mut cmds)
+            let _ = tags_flush_disk_ops(mut s)
         }
         assert s.undo_stack.len() == 9u64
         assert s.redo_stack.is_empty()

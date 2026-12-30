@@ -167,7 +167,7 @@ priv fn get_info_invalidate_path_caches(mut s: AppState, path: str) {
 pub fn get_info_drain_events(
     mut s: AppState,
     mut r: ui.app.Runner<WinId, AppMsg>,
-) needs { std.sys.Fs, CpGetInfo } {
+) needs { std.sys.Fs, CpGetInfo, CpTags } {
     if !s.get_info.native_ready { return }
     let buf = std.Vec.zeroed_u8(2048u64)
     let kind: i32 = 0
@@ -203,29 +203,19 @@ pub fn get_info_drain_events(
                 any_dirty = true
             }
         } else if kind == GETINFO_EVT_TAGS_CHANGED {
-            let parts = payload.split("\t")
-            if parts.len() >= 1u64 {
-                let target_p = parts[0u64]
-                let next_tags: Vec<str> = []
-                if parts.len() >= 2u64 && !parts[1u64].trim().is_empty() {
-                    for raw_t in parts[1u64].split(",") {
-                        let clean_t = tag_clean_name(raw_t)
-                        if !clean_t.is_empty() {
-                            if !tags_vec_contains_ci(next_tags, clean_t) {
-                                next_tags.push(clean_t.clone())
-                            }
-                            if tags_lookup(s, clean_t).is_none() {
-                                let c = tag_color_from_name(clean_t)
-                                let _ = tags_registry_add(mut s, clean_t, c, true, false)
-                            }
+            if !payload.is_empty() {
+                let disk = tags_read_disk(payload)
+                if disk is .Some(names) {
+                    for name in names {
+                        if tags_lookup(s, name).is_none() {
+                            let _ = tags_registry_add(mut s, name, tag_color_from_name(name), true, false)
                         }
                     }
+                    tags_reconcile_on_path(mut s, payload, disk)
+                    tags_refresh_views(mut s, [payload.clone()])
+                } else {
+                    push_toast(mut s, tags_write_error(payload, -7), false)
                 }
-                store_set_tags(s.db_path, target_p, next_tags)
-                tags_update_live_entries(mut s, target_p, next_tags)
-                get_info_invalidate_path_caches(mut s, target_p)
-                refresh_all_panes(mut s)
-                refresh_all_windows_active_tabs(mut s)
                 any_dirty = true
             }
         } else if kind == GETINFO_EVT_ATTR_CHANGED {

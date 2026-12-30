@@ -164,7 +164,7 @@ priv fn dialog_open(s: AppState) -> bool {
         || s.clean_confirm_open || s.ai_confirm_stop_pid.is_some() || s.ai_add_project_open
         || s.about_mac_open || s.settings_open || s.new_folder_open || s.undo.batch_rename_open
         || s.copy_jobs.close_warn_open || s.tab_ext.rename_open || s.places.empty_trash_confirm_open || s.places.error_modal_open
-        || s.network.connect_open
+        || s.network.connect_open || s.tag_ui.popover_open
 }
 
 /// Declared inside the Peek overlay, which is modal.

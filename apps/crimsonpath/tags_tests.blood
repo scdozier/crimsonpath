@@ -100,22 +100,15 @@ test "w3 tags: unified registry seeding, discovery merge, favorites, folder tint
 
 test "w3 tags: cp2test xattr Name+colorIdx format, preserves unrelated tags, NSURLTagNamesKey, and Settings remove never touches disk" {
     provide { std.sys.Host, CpTags } {
-        let data_dir = "qa/artifacts/data"
-        std.sys.Fs.make_dir_all(data_dir)?
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-tags-xattr")?
+        defer { tmp.close_quiet() }
+        let data_dir = tmp.path()
         let f1 = "${data_dir}/cp2test-tags-xattr-a.txt"
         let f2 = "${data_dir}/cp2test-tags-xattr-b.txt"
         let prof_dir = "${data_dir}/cp2test-tags-prof"
         std.sys.Fs.make_dir_all(prof_dir)?
         std.sys.write_text(f1, "hello tag test a\n")?
         std.sys.write_text(f2, "hello tag test b\n")?
-        defer {
-            let _ = try std.sys.Fs.remove(f1)
-            let _ = try std.sys.Fs.remove(f2)
-            let _ = try std.sys.Fs.remove("${prof_dir}/prof.db")
-            let _ = try std.sys.Fs.remove("${prof_dir}/prof.db-wal")
-            let _ = try std.sys.Fs.remove("${prof_dir}/prof.db-shm")
-            let _ = try std.sys.Fs.remove(prof_dir)
-        }
 
         // Pre-seed unrelated Finder tags directly on disk (simulating Finder-applied tags)
         let f1b = std.bytes.of_str(f1)
@@ -134,7 +127,7 @@ test "w3 tags: cp2test xattr Name+colorIdx format, preserves unrelated tags, NSU
         update(mut s, .Tag(.OpenPopover { paths: [f1.clone()], x: 300.0, y: 180.0 }), mut cmds)
         update(mut s, .Tag(.SetPopoverInput("Work")), mut cmds)
         update(mut s, .Tag(.SubmitPopoverInput), mut cmds)
-        tags_flush_disk_ops(mut s)
+        let _ = tags_flush_disk_ops(mut s)
 
         // Verify xattr has "Work\t4" AND preserved "CustomTag\t0" and "LegacyPurple\t3"
         let raw1 = tags_test_read_raw_str(f1)
@@ -152,7 +145,7 @@ test "w3 tags: cp2test xattr Name+colorIdx format, preserves unrelated tags, NSU
         update(mut s, .Tag(.SetPopoverInput("Notes")), mut cmds)
         update(mut s, .Tag(.SetPopoverNewColor(TAG_COLOR_NONE)), mut cmds)
         update(mut s, .Tag(.SubmitPopoverInput), mut cmds)
-        tags_flush_disk_ops(mut s)
+        let _ = tags_flush_disk_ops(mut s)
         let raw1_notes = tags_test_read_raw_str(f1)
         assert raw1_notes.contains("Notes\t0")
         assert raw1_notes.contains("Work\t4")
@@ -170,7 +163,7 @@ test "w3 tags: cp2test xattr Name+colorIdx format, preserves unrelated tags, NSU
         update(mut s, .Tag(.SetPopoverInput("Sprint")), mut cmds)
         update(mut s, .Tag(.SetPopoverNewColor(TAG_COLOR_RED)), mut cmds)
         update(mut s, .Tag(.SubmitPopoverInput), mut cmds)
-        tags_flush_disk_ops(mut s)
+        let _ = tags_flush_disk_ops(mut s)
         assert tags_test_read_raw_str(f1).contains("Sprint\t6")
         assert tags_test_read_raw_str(f1).contains("CustomTag\t0")
         assert tags_test_read_raw_str(f2).contains("Sprint\t6")
@@ -178,7 +171,7 @@ test "w3 tags: cp2test xattr Name+colorIdx format, preserves unrelated tags, NSU
 
         // Single Undo removes "Sprint" from BOTH f1 and f2 while preserving all unrelated tags
         update(mut s, .UndoLastOp, mut cmds)
-        tags_flush_disk_ops(mut s)
+        let _ = tags_flush_disk_ops(mut s)
         let raw1_u = tags_test_read_raw_str(f1)
         let raw2_u = tags_test_read_raw_str(f2)
         assert !raw1_u.contains("Sprint")
@@ -195,7 +188,7 @@ test "w3 tags: cp2test xattr Name+colorIdx format, preserves unrelated tags, NSU
 }
 
 test "w3 tags: hollow ring rendering, folder tinting, right-click menu Tags..., and popover real input" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, CpTags } {
         let tmp = std.r#test.TempDir.with_prefix("cp2test_tags_ui")?
         defer { tmp.close_quiet() }
         let root = tmp.path()
@@ -213,6 +206,7 @@ test "w3 tags: hollow ring rendering, folder tinting, right-click menu Tags..., 
         update(mut s, .Tag(.AddRegistryTag { name: "Notes", color: TAG_COLOR_NONE, show_in_sidebar: true, favorite: true }), mut cmds)
         update(mut s, .ToggleFileColorTag { path: sub.clone(), tag: "Work" }, mut cmds)
         update(mut s, .ToggleFileColorTag { path: doc.clone(), tag: "Notes" }, mut cmds)
+        assert tags_flush_disk_ops(mut s)
 
         // Folder tint disabled by default, enabled when setting is on
         let dir_ent = cp.core.FsEntry { path: sub.clone(), name: "cp2test-tinted-dir", is_dir: true, tags: ["Work"] }
@@ -289,6 +283,7 @@ test "w3 tags: hollow ring rendering, folder tinting, right-click menu Tags..., 
                 tmp_cmds
             },
         )
+        assert tags_flush_disk_ops(mut s)
         assert tags_lookup(s, "QuickKeyTag").is_some()
         assert tag_color_for_name(s, "QuickKeyTag") == TAG_COLOR_GREEN
         assert tags_known_on_path(s, doc).contains("QuickKeyTag")
@@ -379,7 +374,7 @@ test "w3 tags: right-click context menu shows applied X dot, Remove caption on h
         // Click Red dot -> removes "Red" (and disk "red") while preserving "KeepBlue"
         let _ = sess.scene.input_with(mut s, .Down { x: r0.x + r0.w * 0.5, y: r0.y + r0.h * 0.5 }, draw_app, tags_test_on)
         let _ = sess.scene.input_with(mut s, .Up { x: r0.x + r0.w * 0.5, y: r0.y + r0.h * 0.5 }, draw_app, tags_test_on)
-        tags_flush_disk_ops(mut s)
+        let _ = tags_flush_disk_ops(mut s)
         assert !s.ctx_menu_open
         assert s.tag_ui.ctx_hover_tag.is_none()
         assert !tags_vec_contains_ci(tags_known_on_path(s, doc), "Red")
@@ -412,7 +407,7 @@ test "w3 tags: dir_cache, search tag_cache, disk-only removal, inspector pills, 
 
         // Explicit removal still deletes disk-only tag even when prev memory didn't cache it
         update(mut s, .Tag(.RemoveFilesTag { paths: [f1.clone()], tag: "diskonly" }), mut cmds)
-        tags_flush_disk_ops(mut s)
+        let _ = tags_flush_disk_ops(mut s)
         assert tags_test_read_raw_str(f1).is_empty()
 
         // Tag both f1 and f2 with 5 tags so popover wraps >4 pills and dir_cache/tag_cache get populated
@@ -423,7 +418,7 @@ test "w3 tags: dir_cache, search tag_cache, disk-only removal, inspector pills, 
             s.panes[0u64].selected_paths = [f1.clone(), f2.clone()]
             update(mut s, .ToggleFileColorTag { path: f1.clone(), tag: t.clone() }, mut cmds)
         }
-        tags_flush_disk_ops(mut s)
+        let _ = tags_flush_disk_ops(mut s)
         assert selected_tags_csv(s).contains("Red")
         assert selected_tags_csv(s).contains("Blue")
 
@@ -457,7 +452,7 @@ test "w3 tags: dir_cache, search tag_cache, disk-only removal, inspector pills, 
         let .Some(pr) = sess.scene.rect_of(pill_id) else { assert false; return }
         let _ = sess.scene.input_with(mut s, .Down { x: pr.x + pr.w * 0.5, y: pr.y + pr.h * 0.5 }, draw_app, tags_test_on)
         let _ = sess.scene.input_with(mut s, .Up { x: pr.x + pr.w * 0.5, y: pr.y + pr.h * 0.5 }, draw_app, tags_test_on)
-        tags_flush_disk_ops(mut s)
+        let _ = tags_flush_disk_ops(mut s)
 
         assert !tags_vec_contains_ci(tags_known_on_path(s, f1), "Red")
         assert !tags_test_read_raw_str(f1).contains("Red\t")
@@ -472,12 +467,12 @@ test "w3 tags: dir_cache, search tag_cache, disk-only removal, inspector pills, 
         let .Some(mpr) = sess.scene.rect_of(pill_id) else { assert false; return }
         let _ = sess.scene.input_with(mut s, .Down { x: mpr.x + mpr.w * 0.5, y: mpr.y + mpr.h * 0.5 }, draw_app, tags_test_on)
         let _ = sess.scene.input_with(mut s, .Up { x: mpr.x + mpr.w * 0.5, y: mpr.y + mpr.h * 0.5 }, draw_app, tags_test_on)
-        tags_flush_disk_ops(mut s)
+        let _ = tags_flush_disk_ops(mut s)
         assert !tags_vec_contains_ci(tags_known_on_path(s, f1), "Orange")
         assert !tags_vec_contains_ci(tags_known_on_path(s, f2), "Orange")
         assert !tags_test_read_raw_str(f2).contains("Orange\t")
         update(mut s, .UndoLastOp, mut cmds)
-        tags_flush_disk_ops(mut s)
+        let _ = tags_flush_disk_ops(mut s)
         assert tags_vec_contains_ci(tags_known_on_path(s, f1), "Orange")
         assert tags_vec_contains_ci(tags_known_on_path(s, f2), "Orange")
         assert selected_tags_csv(s).contains("Orange")
@@ -485,6 +480,7 @@ test "w3 tags: dir_cache, search tag_cache, disk-only removal, inspector pills, 
 
         // Remaining 4 tags on f1 + add "Purple" -> 5 tags -> Tags... popover wraps onto second row (ap_row_1)
         update(mut s, .ToggleFileColorTag { path: f1.clone(), tag: "Purple" }, mut cmds)
+        assert tags_flush_disk_ops(mut s)
         update(mut s, .Tag(.OpenPopover { paths: [f1.clone()], x: 360.0, y: 180.0 }), mut cmds)
         sess.scene.invalidate()
         let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
@@ -498,8 +494,9 @@ test "w3 tags: dir_cache, search tag_cache, disk-only removal, inspector pills, 
         let .Some(ap1_pill) = sess.scene.rect_of(pop_row1.child("apill_1_0")) else { assert false; return }
         let _ = sess.scene.input_with(mut s, .Down { x: ap1_pill.x + ap1_pill.w * 0.5, y: ap1_pill.y + ap1_pill.h * 0.5 }, draw_app, tags_test_on)
         let _ = sess.scene.input_with(mut s, .Up { x: ap1_pill.x + ap1_pill.w * 0.5, y: ap1_pill.y + ap1_pill.h * 0.5 }, draw_app, tags_test_on)
-        tags_flush_disk_ops(mut s)
-        assert !tags_vec_contains_ci(tags_known_on_path(s, f1), "Blue")
+        let _ = tags_flush_disk_ops(mut s)
+        assert !tags_vec_contains_ci(tags_known_on_path(s, f1), "Orange")
+        assert tags_test_read_raw_str(f1).contains("Blue\t4")
 
         // Second pill on wrapped row ("Purple") shifts to apill_1_0 and is also clickable to remove
         sess.scene.invalidate()
@@ -507,8 +504,303 @@ test "w3 tags: dir_cache, search tag_cache, disk-only removal, inspector pills, 
         let .Some(ap1_next) = sess.scene.rect_of(pop_row1.child("apill_1_0")) else { assert false; return }
         let _ = sess.scene.input_with(mut s, .Down { x: ap1_next.x + ap1_next.w * 0.5, y: ap1_next.y + ap1_next.h * 0.5 }, draw_app, tags_test_on)
         let _ = sess.scene.input_with(mut s, .Up { x: ap1_next.x + ap1_next.w * 0.5, y: ap1_next.y + ap1_next.h * 0.5 }, draw_app, tags_test_on)
-        tags_flush_disk_ops(mut s)
+        let _ = tags_flush_disk_ops(mut s)
         assert !tags_vec_contains_ci(tags_known_on_path(s, f1), "Purple")
         assert run_layout_audit(s).is_empty()
+    }
+}
+
+test "w3 tags: failed batch reconciles readable paths and preserves unreadable state" {
+    provide { std.sys.Host, CpTags } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-tags-batch-failure")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let a = "${root}/writable.txt"
+        let b = "${root}/locked.txt"
+        let c = "${root}/unreadable.txt"
+        let moved = "${root}/moved.txt"
+        for path in [a.clone(), b.clone(), c.clone()] {
+            std.sys.write_text(path, "fixture")?
+            assert CpTags.write_raw(std.bytes.of_str(path).view_of(), std.bytes.of_str("Keep\t0\nRed\t6\n").view_of()) > 0
+        }
+        let db = "${root}/profile.db"
+        let s = open_app_state(db, root, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        for (path, known) in [(a.clone(), "Red"), (b.clone(), "Stale"), (c.clone(), "Red")] {
+            store_set_tags(db, path, [known.clone()])
+            tags_update_live_entries(mut s, path, [known.clone()])
+        }
+        cloud_dir_cache_store(mut s, root, s.settings.show_hidden, s.panes[0u64].entries.clone())
+        s.search.tag_cache_name = "Red"
+        s.search.tag_cache_entries = s.panes[0u64].entries.clone()
+
+        let lock = std.sys.command("/usr/bin/chflags")
+        lock.args = ["uchg", b.clone()]
+        let unlock = std.sys.command("/usr/bin/chflags")
+        unlock.args = ["nouchg", b.clone()]
+        defer { let _ignored: Option<std.sys.Output> = try std.sys.Process.run(unlock) }
+        let _ = std.sys.Process.run(lock)?
+        std.sys.Fs.rename(c, moved)?
+
+        update(mut s, .Tag(.RemoveFilesTag { paths: [a.clone(), b.clone(), c.clone()], tag: "Red" }), mut cmds)
+        assert !s.status_toast.contains("Removed")
+        assert store_get_tags(db, a) == ["Red"]
+        assert s.undo_stack.is_empty()
+        assert tags_flush_disk_ops(mut s)
+        assert s.status_toast.contains("failed on 2 of 3 items")
+        assert tags_test_read_raw_str(a) == "Keep\t0\n"
+        assert tags_test_read_raw_str(b) == "Keep\t0\nRed\t6\n"
+        assert store_get_tags(db, a) == ["Keep"]
+        assert store_get_tags(db, b) == ["Keep", "Red"]
+        assert store_get_tags(db, c) == ["Red"]
+        assert tags_known_on_path(s, a) == ["Keep"]
+        assert tags_known_on_path(s, b) == ["Keep", "Red"]
+        assert tags_known_on_path(s, c) == ["Red"]
+        assert (s.list_cols.meta_cache.lookup(c) ?? LazyColMeta {}).tags == ["Red"]
+        assert s.search.tag_cache_entries.is_empty()
+        let cached = cloud_dir_cache_lookup(mut s, root, s.settings.show_hidden) ?? []
+        for row in cached {
+            if row.path == a || row.path == b || row.path == c {
+                assert row.tags == store_get_tags(db, row.path)
+            }
+        }
+        assert s.undo_stack.len() == 1u64 && s.undo_stack[0u64].ops.len() == 1u64
+        update(mut s, .Tag(.RemoveFilesTag { paths: [c.clone()], tag: "Red" }), mut cmds)
+        assert tags_flush_disk_ops(mut s)
+        assert s.status_toast == "Could not read tags for 'unreadable.txt'"
+        assert store_get_tags(db, c) == ["Red"]
+
+        // The next successful read replaces the last known state of the unreadable path.
+        assert CpTags.write_raw(std.bytes.of_str(moved).view_of(), std.bytes.of_str("Green\t2\n").view_of()) > 0
+        std.sys.Fs.rename(moved, c)?
+        tags_queue_hydrate(mut s, [c.clone()])
+        assert tags_hydrate_pending_from_disk(mut s)
+        assert store_get_tags(db, c) == ["Green"]
+
+        // A partial undo and an unsuccessful redo must also report failure and preserve retryable history.
+        let _ = std.sys.Process.run(unlock)?
+        s.panes[0u64].selected_paths = [a.clone(), b.clone()]
+        update(mut s, .ToggleFileColorTag { path: a.clone(), tag: "Blue" }, mut cmds)
+        assert tags_flush_disk_ops(mut s)
+        let _ = std.sys.Process.run(lock)?
+        update(mut s, .UndoLastOp, mut cmds)
+        assert tags_flush_disk_ops(mut s)
+        assert s.status_toast.contains("Undo failed on 1 of 2 items")
+        assert store_get_tags(db, a) == ["Keep"]
+        assert store_get_tags(db, b) == ["Keep", "Red", "Blue"]
+        assert s.undo_stack[1u64].ops.len() == 1u64 && s.redo_stack[0u64].ops.len() == 1u64
+        let lock_a = std.sys.command("/usr/bin/chflags")
+        lock_a.args = ["uchg", a.clone()]
+        let unlock_a = std.sys.command("/usr/bin/chflags")
+        unlock_a.args = ["nouchg", a.clone()]
+        defer { let _ignored: Option<std.sys.Output> = try std.sys.Process.run(unlock_a) }
+        let _ = std.sys.Process.run(lock_a)?
+        update(mut s, .RedoLastOp, mut cmds)
+        assert tags_flush_disk_ops(mut s)
+        assert s.status_toast.contains("Redo failed on 1 of 1 items")
+        assert store_get_tags(db, a) == ["Keep"]
+        assert s.redo_stack.len() == 1u64
+        let _ = std.sys.Process.run(unlock_a)?
+        update(mut s, .RedoLastOp, mut cmds)
+        assert tags_flush_disk_ops(mut s)
+        assert s.status_toast.starts_with("Redid:")
+        assert store_get_tags(db, a) == ["Keep", "Blue"]
+        assert s.redo_stack.is_empty()
+    }
+}
+
+priv fn tags_test_finder_info_bytes(b8: u8, b9: u8) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(32u64)
+    out[8u64] = b8
+    out[9u64] = b9
+    out
+}
+
+priv fn tags_test_set_xattr_bytes(path: str, name: str, data: Vec<u8>) needs { CpSafeSave } {
+    let pb = std.bytes.of_str(path)
+    let nb = std.bytes.of_str(name)
+    assert CpSafeSave.set_xattr(pb.view_of(), nb.view_of(), data.view_of()) == 0
+}
+
+priv fn tags_test_get_xattr_bytes(path: str, name: str) -> Option<Vec<u8>> needs { CpSafeSave } {
+    let pb = std.bytes.of_str(path)
+    let nb = std.bytes.of_str(name)
+    let buf = std.Vec.zeroed_u8(4096u64)
+    let got = CpSafeSave.get_xattr(pb.view_of(), nb.view_of(), mut buf.view_of_mut())
+    if got < 0 { return .None }
+    .Some(buf.slice(0u64, got.to_u64()))
+}
+
+test "w3 tags: popover x pill and checked suggestion row remove FinderInfo-only Red tag cleanly" {
+    provide { std.sys.Host, CpTags, CpSafeSave } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_pop_rm")?
+        defer { tmp.close_quiet() }
+        let data_dir = tmp.path()
+        let f_pill = "${data_dir}/crimson_pill.png"
+        let f_row = "${data_dir}/crimson_row.png"
+        let prof_dir = "${data_dir}/prof"
+        std.sys.Fs.make_dir_all(prof_dir)?
+        std.sys.write_text(f_pill, "fake png a\n")?
+        std.sys.write_text(f_row, "fake png b\n")?
+
+        // Seed legacy FinderInfo Red label (byte 9 = 0x0C, color 6) with NO _kMDItemUserTags xattr
+        tags_test_set_xattr_bytes(f_pill, "com.apple.FinderInfo", tags_test_finder_info_bytes(0u8, 0x0cu8))
+        tags_test_set_xattr_bytes(f_row, "com.apple.FinderInfo", tags_test_finder_info_bytes(0u8, 0x0cu8))
+        assert tags_test_read_nsurl_str(f_pill) == "Red"
+        assert tags_test_read_raw_str(f_pill).contains("Red\t6")
+        assert tags_test_read_nsurl_str(f_row) == "Red"
+
+        let db = "${prof_dir}/prof.db"
+        let s = open_app_state(db, data_dir, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        let sess = ui.Session.open<AppMsg>(2048u64, 1280.0, 900.0)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        let panel_id = ui.Id.root()
+            .child("cp_root")
+            .child("tags_popover_root")
+            .child("placement")
+            .child("tags_popover_panel")
+
+        // 1. Click the '×' directly on the applied 'Red' tag pill
+        update(mut s, .Tag(.OpenPopover { paths: [f_pill.clone()], x: 420.0, y: 180.0 }), mut cmds)
+        assert tags_hydrate_pending_from_disk(mut s)
+        assert tags_vec_contains_ci(tags_known_on_path(s, f_pill), "Red")
+
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let pill_ax_id = panel_id.child("applied_wrap").child("ap_row_0").child("apill_0_0").child("ax")
+        let .Some(axr) = sess.scene.rect_of(pill_ax_id) else { assert false; return }
+        let _ = sess.scene.input_with(mut s, .Down { x: axr.x + axr.w * 0.5, y: axr.y + axr.h * 0.5 }, draw_app, tags_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: axr.x + axr.w * 0.5, y: axr.y + axr.h * 0.5 }, draw_app, tags_test_on)
+        let _ = tags_flush_disk_ops(mut s)
+
+        assert s.tag_ui.popover_open
+        assert !tags_vec_contains_ci(tags_known_on_path(s, f_pill), "Red")
+        assert tags_test_read_nsurl_str(f_pill).is_empty()
+        assert tags_test_read_raw_str(f_pill).is_empty()
+        assert tags_test_get_xattr_bytes(f_pill, "com.apple.FinderInfo").is_none()
+
+        // Re-hydrating from disk must NOT resurrect Red
+        tags_queue_hydrate(mut s, [f_pill.clone()])
+        assert !tags_hydrate_pending_from_disk(mut s)
+        assert !tags_vec_contains_ci(tags_known_on_path(s, f_pill), "Red")
+
+        // 2. Click the checked 'Red' row inside tag_suggestions scroll container
+        update(mut s, .Tag(.OpenPopover { paths: [f_row.clone()], x: 420.0, y: 180.0 }), mut cmds)
+        assert tags_hydrate_pending_from_disk(mut s)
+        assert tags_vec_contains_ci(tags_known_on_path(s, f_row), "Red")
+
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let sugg0_id = panel_id.child("tag_suggestions").child("sugg_0")
+        let .Some(sr) = sess.scene.rect_of(sugg0_id) else { assert false; return }
+        assert sess.scene.rect_of(sugg0_id.child("smark")).is_some()
+        let _ = sess.scene.input_with(mut s, .Down { x: sr.x + sr.w * 0.5, y: sr.y + sr.h * 0.5 }, draw_app, tags_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: sr.x + sr.w * 0.5, y: sr.y + sr.h * 0.5 }, draw_app, tags_test_on)
+        let _ = tags_flush_disk_ops(mut s)
+
+        assert s.tag_ui.popover_open
+        assert !tags_vec_contains_ci(tags_known_on_path(s, f_row), "Red")
+        assert tags_test_read_nsurl_str(f_row).is_empty()
+        assert tags_test_read_raw_str(f_row).is_empty()
+        assert tags_test_get_xattr_bytes(f_row, "com.apple.FinderInfo").is_none()
+
+        // Re-rendered popover has no applied pill and no checkmark on Red row
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        assert sess.scene.rect_of(panel_id.child("applied_wrap")).is_none()
+        assert sess.scene.rect_of(sugg0_id.child("smark")).is_none()
+
+        // Clicking Red row again re-applies Red (and writes FinderInfo 0x0C), then clicking its checkmark removes it again
+        let .Some(sr2) = sess.scene.rect_of(sugg0_id) else { assert false; return }
+        let _ = sess.scene.input_with(mut s, .Down { x: sr2.x + sr2.w * 0.5, y: sr2.y + sr2.h * 0.5 }, draw_app, tags_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: sr2.x + sr2.w * 0.5, y: sr2.y + sr2.h * 0.5 }, draw_app, tags_test_on)
+        let _ = tags_flush_disk_ops(mut s)
+        assert tags_test_read_nsurl_str(f_row) == "Red"
+
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let .Some(cmr) = sess.scene.rect_of(sugg0_id.child("smark")) else { assert false; return }
+        let _ = sess.scene.input_with(mut s, .Down { x: cmr.x + cmr.w * 0.5, y: cmr.y + cmr.h * 0.5 }, draw_app, tags_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: cmr.x + cmr.w * 0.5, y: cmr.y + cmr.h * 0.5 }, draw_app, tags_test_on)
+        let _ = tags_flush_disk_ops(mut s)
+        assert tags_test_read_nsurl_str(f_row).is_empty()
+
+        // Clicking outside popover closes it
+        let _ = sess.scene.input_with(mut s, .Down { x: 40.0, y: 120.0 }, draw_app, tags_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: 40.0, y: 120.0 }, draw_app, tags_test_on)
+        assert !s.tag_ui.popover_open
+    }
+}
+
+test "w3 tags: FinderInfo preserves unrelated flags, syncs remaining tag color, and handles empty _kMDItemUserTags" {
+    provide { std.sys.Host, CpTags, CpSafeSave } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_finfo_sync")?
+        defer { tmp.close_quiet() }
+        let dir = tmp.path()
+
+        // A: FinderInfo with BOTH kHasCustomIcon (byte 8 = 0x04) and Red label (byte 9 = 0x0C)
+        let fa = "${dir}/custom_icon.txt"
+        std.sys.write_text(fa, "a\n")?
+        tags_test_set_xattr_bytes(fa, "com.apple.FinderInfo", tags_test_finder_info_bytes(0x04u8, 0x0cu8))
+        assert tags_test_read_nsurl_str(fa) == "Red"
+
+        let fab = std.bytes.of_str(fa)
+        assert CpTags.apply_op(fab.view_of(), std.bytes.of_str("").view_of(), std.bytes.of_str("Red").view_of()) > 0
+        assert tags_test_read_nsurl_str(fa).is_empty()
+        let .Some(fa_got) = tags_test_get_xattr_bytes(fa, "com.apple.FinderInfo") else { assert false; return }
+        assert fa_got.len() == 32u64
+        assert fa_got[8u64] == 0x04u8
+        assert fa_got[9u64] == 0x00u8
+
+        // B: Red + Blue -> removing Red syncs FinderInfo to Blue (0x08), removing Blue clears FinderInfo
+        let fb = "${dir}/multi.txt"
+        std.sys.write_text(fb, "b\n")?
+        let fbb = std.bytes.of_str(fb)
+        assert CpTags.write_raw(fbb.view_of(), std.bytes.of_str("Blue\t4\nRed\t6\n").view_of()) > 0
+        let .Some(fb_pre) = tags_test_get_xattr_bytes(fb, "com.apple.FinderInfo") else { assert false; return }
+        assert fb_pre[9u64] == 0x0cu8
+        assert CpTags.apply_op(fbb.view_of(), std.bytes.of_str("").view_of(), std.bytes.of_str("Red").view_of()) > 0
+        assert tags_test_read_nsurl_str(fb) == "Blue"
+        let .Some(fb_mid) = tags_test_get_xattr_bytes(fb, "com.apple.FinderInfo") else { assert false; return }
+        assert fb_mid[9u64] == 0x08u8
+        assert CpTags.apply_op(fbb.view_of(), std.bytes.of_str("").view_of(), std.bytes.of_str("Blue").view_of()) > 0
+        assert tags_test_read_nsurl_str(fb).is_empty()
+        assert tags_test_get_xattr_bytes(fb, "com.apple.FinderInfo").is_none()
+
+        // C: Red + untinted Notes -> removing Red clears FinderInfo so removing Notes never resurrects Red
+        let fc = "${dir}/untinted.txt"
+        std.sys.write_text(fc, "c\n")?
+        let fcb = std.bytes.of_str(fc)
+        assert CpTags.write_raw(fcb.view_of(), std.bytes.of_str("Red\t6\nNotes\t0\n").view_of()) > 0
+        assert CpTags.apply_op(fcb.view_of(), std.bytes.of_str("").view_of(), std.bytes.of_str("Red").view_of()) > 0
+        assert tags_test_read_nsurl_str(fc) == "Notes"
+        assert tags_test_get_xattr_bytes(fc, "com.apple.FinderInfo").is_none()
+        assert CpTags.apply_op(fcb.view_of(), std.bytes.of_str("").view_of(), std.bytes.of_str("Notes").view_of()) > 0
+        assert tags_test_read_nsurl_str(fc).is_empty()
+
+        // D: Empty binary plist array () in _kMDItemUserTags + FinderInfo Red (0x0C)
+        let fd = "${dir}/empty_plist.txt"
+        std.sys.write_text(fd, "d\n")?
+        let empty_bplist: Vec<u8> = [
+            0x62u8, 0x70u8, 0x6cu8, 0x69u8, 0x73u8, 0x74u8, 0x30u8, 0x30u8,
+            0xa0u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x09u8,
+        ]
+        tags_test_set_xattr_bytes(fd, "com.apple.metadata:_kMDItemUserTags", empty_bplist)
+        tags_test_set_xattr_bytes(fd, "com.apple.FinderInfo", tags_test_finder_info_bytes(0u8, 0x0cu8))
+        assert tags_test_read_nsurl_str(fd) == "Red"
+        assert tags_test_read_raw_str(fd).contains("Red\t6")
+        let fdb = std.bytes.of_str(fd)
+        assert CpTags.apply_op(fdb.view_of(), std.bytes.of_str("").view_of(), std.bytes.of_str("Red").view_of()) > 0
+        assert tags_test_read_nsurl_str(fd).is_empty()
+        assert tags_test_read_raw_str(fd).is_empty()
+        assert tags_test_get_xattr_bytes(fd, "com.apple.FinderInfo").is_none()
     }
 }

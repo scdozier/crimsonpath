@@ -21,11 +21,11 @@ Package {
         Dep { name: "fuzzy", source: .Blood },
     ]
     ffi: Ffi {
-        symbols: ["cp_macos_*", "cp_glass_*", "cp_cloud_*", "cp_drag_*", "cp_search_*", "cp_import_*", "cp_devtools_*", "cp_preview_*", "cp_copy_*", "cp_views_*", "cp_tabs_*", "cp_places_*", "cp_cleanup_*", "cp_settings_*", "cp_network_*", "cp_tags_*", "cp_safesave_*", "cp_getinfo_*"]
+        symbols: ["cp_macos_*", "cp_glass_*", "cp_cloud_*", "cp_drag_*", "cp_search_*", "cp_import_*", "cp_devtools_*", "cp_preview_*", "cp_copy_*", "cp_views_*", "cp_tabs_*", "cp_places_*", "cp_cleanup_*", "cp_settings_*", "cp_network_*", "cp_tags_*", "cp_safesave_*", "cp_getinfo_*", "cp_updater_*"]
         macos: Link {
-            c_sources: ["csrc/cp_macos.m", "csrc/cp_undo.m", "csrc/cp_glass.m", "csrc/cp_cloud.m", "csrc/cp_drag.m", "csrc/cp_memory.m", "csrc/cp_md.m", "csrc/cp_search.m", "csrc/cp_import.m", "csrc/cp_devtools.m", "csrc/cp_preview.m", "csrc/cp_copy.m", "csrc/cp_views.m", "csrc/cp_tabs.m", "csrc/cp_places.m", "csrc/cp_cleanup.m", "csrc/cp_settings.m", "csrc/cp_network.m", "csrc/cp_tags.m", "csrc/cp_safesave.m", "csrc/cp_getinfo.m"]
+            c_sources: ["csrc/cp_macos.m", "csrc/cp_undo.m", "csrc/cp_glass.m", "csrc/cp_cloud.m", "csrc/cp_drag.m", "csrc/cp_memory.m", "csrc/cp_md.m", "csrc/cp_search.m", "csrc/cp_import.m", "csrc/cp_devtools.m", "csrc/cp_preview.m", "csrc/cp_copy.m", "csrc/cp_views.m", "csrc/cp_tabs.m", "csrc/cp_places.m", "csrc/cp_cleanup.m", "csrc/cp_settings.m", "csrc/cp_network.m", "csrc/cp_tags.m", "csrc/cp_safesave.m", "csrc/cp_getinfo.m", "csrc/cp_updater.m"]
             c_flags: ["-fobjc-arc"]
-            frameworks: ["AppKit", "Foundation", "CoreServices", "QuickLookThumbnailing", "ImageIO", "UniformTypeIdentifiers", "QuartzCore", "Metal", "IOSurface", "CoreVideo", "NetFS", "Network"]
+            frameworks: ["AppKit", "Foundation", "CoreServices", "QuickLookThumbnailing", "ImageIO", "UniformTypeIdentifiers", "QuartzCore", "Metal", "IOSurface", "CoreVideo", "NetFS", "Network", "Security"]
         }
     }
 }

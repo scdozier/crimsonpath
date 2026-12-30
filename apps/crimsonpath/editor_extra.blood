@@ -1107,28 +1107,33 @@ pub fn editor_guard_close_window(mut s: AppState, wid: WinId) -> bool {
     false
 }
 
-/// Returns true if quitting the app was intercepted by an unsaved-edits prompt.
-pub fn editor_guard_quit(mut s: AppState) -> bool {
-    if s.md_dirty {
-        editor_prompt_unsaved(mut s, .QuitApp)
-        return true
-    }
-    if !s.win_mgr.initialized { return false }
+priv fn editor_dirty_inactive_tab(s: AppState) -> Option<(WinId, u64)> {
+    if !s.win_mgr.initialized { return .None }
     for wi in 0u64..s.win_mgr.windows.len() {
         let wid = s.win_mgr.windows[wi].id
         let is_active_win = wid == s.win_mgr.active_win
         let cur_ti = s.win_mgr.windows[wi].active_tab_idx
         for ti in 0u64..s.win_mgr.windows[wi].tabs.len() {
             if is_active_win && ti == cur_ti { continue }
-            if s.win_mgr.windows[wi].tabs[ti].md_dirty {
-                activate_window_into_state(mut s, wid)
-                switch_tab_in_active_window_unchecked(mut s, ti)
-                editor_prompt_unsaved(mut s, .QuitApp)
-                return true
-            }
+            if s.win_mgr.windows[wi].tabs[ti].md_dirty { return .Some((wid, ti)) }
         }
     }
-    false
+    .None
+}
+
+pub fn editor_has_unsaved_edits(s: AppState) -> bool {
+    s.md_dirty || editor_dirty_inactive_tab(s).is_some()
+}
+
+/// Returns true if quitting the app was intercepted by an unsaved-edits prompt.
+pub fn editor_guard_quit(mut s: AppState) -> bool {
+    if !s.md_dirty {
+        let .Some((wid, ti)) = editor_dirty_inactive_tab(s) else { return false }
+        activate_window_into_state(mut s, wid)
+        switch_tab_in_active_window_unchecked(mut s, ti)
+    }
+    editor_prompt_unsaved(mut s, .QuitApp)
+    true
 }
 
 priv fn editor_discard_current_edits(mut s: AppState) needs { std.sys.Fs } {

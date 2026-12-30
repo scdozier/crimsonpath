@@ -1,0 +1,87 @@
+namespace crimsonpath
+
+priv fn release_kind(json: str, installed: str) -> i32 needs { CpUpdater } {
+    CpUpdater.release_kind(std.bytes.of_str(json), std.bytes.of_str(installed))
+}
+
+test "updater compares strict numeric versions" {
+    provide { CpUpdater } {
+        assert CpUpdater.newer(std.bytes.of_str("0.10.0"), std.bytes.of_str("0.2.0")) == 1
+        assert CpUpdater.newer(std.bytes.of_str("0.2.0"), std.bytes.of_str("0.10.0")) == 0
+        assert CpUpdater.newer(std.bytes.of_str("0.2.0"), std.bytes.of_str("0.2.0")) == 0
+        assert CpUpdater.newer(std.bytes.of_str("1.0.0-rc"), std.bytes.of_str("0.2.0")) == 0
+        assert CpUpdater.newer(std.bytes.of_str("01.0.0"), std.bytes.of_str("0.2.0")) == 0
+    }
+}
+
+test "updater accepts only stable releases and the exact signed asset" {
+    provide { CpUpdater } {
+        let json = """
+{"tag_name":"v0.10.0","draft":false,"prerelease":false,"html_url":"https://github.com/scdozier/crimsonpath/releases/tag/v0.10.0","assets":[{"name":"CrimsonPath-0.10.0-macos-arm64.dmg","browser_download_url":"https://github.com/scdozier/crimsonpath/releases/download/v0.10.0/CrimsonPath-0.10.0-macos-arm64.dmg"}]}
+"""
+        assert release_kind(json, "0.2.0") == 2
+        assert release_kind(json.replace("arm64.dmg", "arm64-unsigned.dmg"), "0.2.0") == 1
+        assert release_kind(json, "0.10.0") == 0
+        assert release_kind(json, "1.0.0") == 0
+        assert release_kind(json.replace("\"draft\":false", "\"draft\":true"), "0.2.0") == -1
+        assert release_kind(json.replace("\"prerelease\":false", "\"prerelease\":true"), "0.2.0") == -1
+        assert release_kind(json.replace("v0.10.0", "v0.10.0-rc.1"), "0.2.0") == -1
+        assert release_kind("[]", "0.2.0") == -1
+    }
+}
+
+test "updater restart authorization is isolated from ordinary and guarded quits" {
+    provide { std.sys.Host } {
+        let cmds = ui.Cmds.new<AppMsg>()
+        let ordinary = AppState {}
+        assert !update_restart_authorized(mut ordinary, false)
+        assert !ordinary.quit_requested
+        update(mut ordinary, .Quit, mut cmds)
+        assert ordinary.quit_requested
+        assert !update_restart_authorized(mut ordinary, true)
+
+        let clean = AppState {}
+        assert update_restart_authorized(mut clean, true)
+        assert clean.quit_requested
+
+        let dirty = AppState {}
+        dirty.md_dirty = true
+        assert !update_restart_authorized(mut dirty, true)
+        assert !dirty.quit_requested
+        assert dirty.md_dirty && dirty.editor.prompt == .None
+        assert !dirty.status_toast.is_empty()
+        dirty.md_dirty = false
+        assert update_restart_authorized(mut dirty, true)
+
+        let inactive = AppState {}
+        ensure_win_mgr_init(mut inactive)
+        inactive.win_mgr.windows[0].tabs.push(BrowserTab { id: 2u64, md_dirty: true })
+        assert !update_restart_authorized(mut inactive, true)
+        assert !inactive.quit_requested && inactive.editor.prompt == .None
+        assert inactive.win_mgr.windows[0].active_tab_idx == 0u64
+        assert inactive.win_mgr.windows[0].tabs[1].md_dirty
+        update(mut inactive, .Quit, mut cmds)
+        assert !inactive.quit_requested && inactive.editor.prompt != .None
+        assert inactive.win_mgr.windows[0].active_tab_idx == 1u64
+        update(mut inactive, .Editor(.UnsavedDontSave), mut cmds)
+        assert inactive.quit_requested
+
+        let copying = AppState {}
+        copying.copy_jobs.active = true
+        assert !update_restart_authorized(mut copying, true)
+        assert !copying.quit_requested && !copying.copy_jobs.close_warn_open
+        assert copying.copy_jobs.active && !copying.status_toast.is_empty()
+
+        let queued = AppState {}
+        queued.copy_jobs.queued_count = 1u32
+        assert !update_restart_authorized(mut queued, true)
+        assert !queued.quit_requested && !queued.copy_jobs.close_warn_open
+        assert queued.copy_jobs.queued_count == 1u32
+        queued.copy_jobs.queued_count = 0u32
+        assert update_restart_authorized(mut queued, true)
+
+        let qa = AppState { qa_audit_mode: true }
+        assert !update_restart_authorized(mut qa, true)
+        assert !qa.quit_requested
+    }
+}

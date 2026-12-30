@@ -1,0 +1,24 @@
+namespace crimsonpath
+
+extern service CpUpdater {
+    fn init() -> i32 = "cp_updater_init"
+    fn poll() -> i32 = "cp_updater_poll"
+    fn finish(authorized: i32, socket: [u8], profile: [u8]) -> i32 = "cp_updater_finish"
+    fn newer(candidate: [u8], installed: [u8]) -> i32 = "cp_updater_compare_versions"
+    fn release_kind(json: [u8], installed: [u8]) -> i32 = "cp_updater_classify_release"
+}
+
+pub fn update_restart_authorized(mut s: AppState, confirmed: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !confirmed || s.quit_requested || s.qa_audit_mode { return false }
+    if editor_has_unsaved_edits(s) {
+        push_toast(mut s, "Save or discard editor changes before installing the update.", false)
+        return false
+    }
+    if copy_jobs_has_active_work(s) {
+        push_toast(mut s, "Wait for file operations to finish before installing the update.", false)
+        return false
+    }
+    let cmds = ui.Cmds.new<AppMsg>()
+    update(mut s, .Quit, mut cmds)
+    s.quit_requested
+}

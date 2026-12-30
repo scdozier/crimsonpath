@@ -397,6 +397,7 @@ static int             g_meta_tail = 0;
 
 typedef struct {
     uint64_t gen;
+    uint64_t request_id;
     int32_t  status; // 1 = ok, 2 = cloud_only, -1 = failed
     uint32_t w;
     uint32_t h;
@@ -1241,13 +1242,22 @@ static NSData *render_local_pdf_thumb(NSURL *url, uint32_t max_dim, uint32_t *ou
 @implementation CpQlWaitState
 @end
 
-static NSData *render_ql_thumb_sync(NSURL *url, uint32_t max_dim, uint32_t *out_w, uint32_t *out_h) {
+static CGFloat clamp_display_scale(CGFloat scale) {
+    if (!isfinite(scale) || scale <= 0.0) return 2.0;
+    if (scale < 1.0) return 1.0;
+    if (scale > 3.0) return 3.0;
+    return scale;
+}
+
+static NSData *render_ql_thumb_sync(NSURL *url, uint32_t max_dim, CGFloat scale, uint32_t *out_w, uint32_t *out_h) {
     if (@available(macOS 10.15, *)) {
         if (url == nil || max_dim == 0) return nil;
+        CGFloat sc = clamp_display_scale(scale);
+        CGFloat pt = fmax(1.0, ceil((CGFloat)max_dim / sc));
         QLThumbnailGenerationRequest *req = [[QLThumbnailGenerationRequest alloc]
             initWithFileAtURL:url
-                         size:CGSizeMake((CGFloat)max_dim, (CGFloat)max_dim)
-                        scale:1.0
+                         size:CGSizeMake(pt, pt)
+                        scale:sc
           representationTypes:QLThumbnailGenerationRequestRepresentationTypeThumbnail];
         if (req == nil) return nil;
         req.iconMode = YES;
@@ -1315,7 +1325,7 @@ static BOOL should_render_file_thumbnail(NSString *path) {
 }
 
 static void push_img_item(pthread_mutex_t *mtx, _Atomic uint64_t *gen_atomic, CloudImgItem *ring, int *head, int *tail, uint32_t wakeBit,
-                          uint64_t gen, int32_t status, uint32_t w, uint32_t h, NSString *key, NSData *rgba) {
+                          uint64_t gen, uint64_t request_id, int32_t status, uint32_t w, uint32_t h, NSString *key, NSData *rgba) {
     pthread_mutex_lock(mtx);
     if (atomic_load(gen_atomic) != gen) {
         pthread_mutex_unlock(mtx);
@@ -1328,6 +1338,7 @@ static void push_img_item(pthread_mutex_t *mtx, _Atomic uint64_t *gen_atomic, Cl
         *head = (*head + 1) % CLOUD_IMG_RING_CAP;
     }
     ring[*tail].gen = gen;
+    ring[*tail].request_id = request_id;
     ring[*tail].status = status;
     ring[*tail].w = w;
     ring[*tail].h = h;
@@ -1375,12 +1386,13 @@ int32_t cp_cloud_thumb_cancel(uint64_t new_gen) {
     return 1;
 }
 
-int32_t cp_cloud_thumb_request(uint64_t gen, const uint8_t *key_bytes, size_t key_len,
-                                   const uint8_t *path_bytes, size_t path_len, uint32_t max_dim) {
+int32_t cp_cloud_thumb_request(uint64_t gen, uint64_t request_id, const uint8_t *key_bytes, size_t key_len,
+                                   const uint8_t *path_bytes, size_t path_len, uint32_t max_dim, float scale) {
     @autoreleasepool {
         if (!g_cloud_inited && cp_cloud_init() < 0) return 0;
         if (g_thumb_queue == nil || g_thumb_sem == nil) return 0;
-        if (max_dim == 0 || max_dim > 128u) max_dim = 128u;
+        if (max_dim == 0 || max_dim > 256u) max_dim = 256u;
+        CGFloat reqScale = clamp_display_scale((CGFloat)scale);
         advance_img_gen_and_purge(&g_thumb_gen, &g_thumb_lock, g_thumb_ring, &g_thumb_head, &g_thumb_tail, gen);
         if (gen < atomic_load(&g_thumb_gen)) return 0;
 
@@ -1397,12 +1409,12 @@ int32_t cp_cloud_thumb_request(uint64_t gen, const uint8_t *key_bytes, size_t ke
                     // CRITICAL CLOUD GUARD: never open or thumbnail dataless/cloud-only files!
                     if (!is_path_locally_available(path)) {
                         push_img_item(&g_thumb_lock, &g_thumb_gen, g_thumb_ring, &g_thumb_head, &g_thumb_tail, CLOUD_WAKE_THUMB,
-                                      gen, 2, 0u, 0u, key, nil);
+                                      gen, request_id, 2, 0u, 0u, key, nil);
                         return;
                     }
                     if (!should_render_file_thumbnail(path)) {
                         push_img_item(&g_thumb_lock, &g_thumb_gen, g_thumb_ring, &g_thumb_head, &g_thumb_tail, CLOUD_WAKE_THUMB,
-                                      gen, -1, 0u, 0u, key, nil);
+                                      gen, request_id, -1, 0u, 0u, key, nil);
                         return;
                     }
                     NSURL *url = [NSURL fileURLWithPath:path];
@@ -1415,15 +1427,15 @@ int32_t cp_cloud_thumb_request(uint64_t gen, const uint8_t *key_bytes, size_t ke
                         rgba = render_local_image_thumb(url, max_dim, &w, &h, NULL, NULL);
                     }
                     if (rgba == nil && is_path_locally_available(path) && atomic_load(&g_thumb_gen) == gen) {
-                        rgba = render_ql_thumb_sync(url, max_dim, &w, &h);
+                        rgba = render_ql_thumb_sync(url, max_dim, reqScale, &w, &h);
                     }
                     if (atomic_load(&g_thumb_gen) != gen) return;
                     if (rgba != nil && w > 0u && h > 0u) {
                         push_img_item(&g_thumb_lock, &g_thumb_gen, g_thumb_ring, &g_thumb_head, &g_thumb_tail, CLOUD_WAKE_THUMB,
-                                      gen, 1, w, h, key, rgba);
+                                      gen, request_id, 1, w, h, key, rgba);
                     } else {
                         push_img_item(&g_thumb_lock, &g_thumb_gen, g_thumb_ring, &g_thumb_head, &g_thumb_tail, CLOUD_WAKE_THUMB,
-                                      gen, -1, 0u, 0u, key, nil);
+                                      gen, request_id, -1, 0u, 0u, key, nil);
                     }
                 } @finally {
                     atomic_fetch_sub(&g_thumb_pending, 1u);
@@ -1437,6 +1449,7 @@ int32_t cp_cloud_thumb_request(uint64_t gen, const uint8_t *key_bytes, size_t ke
 
 int32_t cp_cloud_thumb_poll(
     uint64_t *out_gen,
+    uint64_t *out_request_id,
     int32_t  *out_status,
     uint8_t  *out_key,
     size_t    key_cap,
@@ -1446,7 +1459,7 @@ int32_t cp_cloud_thumb_poll(
     uint32_t *out_w,
     uint32_t *out_h
 ) {
-    if (out_gen == NULL || out_status == NULL || out_key == NULL || out_key_len == NULL || out_rgba == NULL || out_w == NULL || out_h == NULL) {
+    if (out_gen == NULL || out_request_id == NULL || out_status == NULL || out_key == NULL || out_key_len == NULL || out_rgba == NULL || out_w == NULL || out_h == NULL) {
         return 0;
     }
     pthread_mutex_lock(&g_thumb_lock);
@@ -1462,6 +1475,7 @@ int32_t cp_cloud_thumb_poll(
         memcpy(out_key, kdata.bytes, kdata.length);
         *out_key_len = (uint32_t)kdata.length;
         *out_gen = it.gen;
+        *out_request_id = it.request_id;
         *out_status = it.status;
         *out_w = it.w;
         *out_h = it.h;
@@ -1530,16 +1544,17 @@ static NSData *raster_cgimage_square_rgba(CGImageRef img, uint32_t pixel_size) {
     return data;
 }
 
-static NSData *render_ql_icon_square_rgba(NSString *path, uint32_t pixel_size) {
+static NSData *render_ql_icon_square_rgba(NSString *path, uint32_t pixel_size, CGFloat scale) {
     if (@available(macOS 10.15, *)) {
         if (path == nil || path.length == 0 || pixel_size == 0 || pixel_size > 1024u) return nil;
         NSURL *url = [NSURL fileURLWithPath:path];
         if (url == nil) return nil;
-        CGFloat pt = fmax(1.0, (CGFloat)pixel_size * 0.5);
+        CGFloat sc = clamp_display_scale(scale);
+        CGFloat pt = fmax(1.0, ceil((CGFloat)pixel_size / sc));
         QLThumbnailGenerationRequest *req = [[QLThumbnailGenerationRequest alloc]
             initWithFileAtURL:url
                          size:CGSizeMake(pt, pt)
-                        scale:2.0
+                        scale:sc
           representationTypes:QLThumbnailGenerationRequestRepresentationTypeIcon];
         if (req == nil) return nil;
         req.iconMode = NO;
@@ -1717,15 +1732,20 @@ static NSData *render_workspace_icon_square_rgba(NSString *path, uint32_t pixel_
 // On macOS 26/27, `NSWorkspace.iconForFile:` returns the generic UTTypeApplicationBundle
 // icon for most .app bundles; QuickLookThumbnailing's icon pipeline resolves all modern
 // Assets.car / Liquid Glass / .icns bundle icons (including symlinked .app bundles).
-NSData *cp_cloud_render_file_icon_rgba(NSString *path, uint32_t pixel_size) {
+NSData *cp_cloud_render_file_icon_rgba_scaled(NSString *path, uint32_t pixel_size, float scale) {
     if (path == nil || path.length == 0 || pixel_size == 0 || pixel_size > 1024u) return nil;
+    CGFloat sc = clamp_display_scale((CGFloat)scale);
     if (is_app_bundle_path(path)) {
-        NSData *qlData = render_ql_icon_square_rgba(path, pixel_size);
+        NSData *qlData = render_ql_icon_square_rgba(path, pixel_size, sc);
         if (qlData != nil) return qlData;
         NSData *icnsData = render_bundle_icns_square_rgba(path, pixel_size);
         if (icnsData != nil) return icnsData;
     }
     return render_workspace_icon_square_rgba(path, pixel_size);
+}
+
+NSData *cp_cloud_render_file_icon_rgba(NSString *path, uint32_t pixel_size) {
+    return cp_cloud_render_file_icon_rgba_scaled(path, pixel_size, 2.0f);
 }
 
 int32_t cp_cloud_icon_cancel(uint64_t new_gen) {
@@ -1734,11 +1754,12 @@ int32_t cp_cloud_icon_cancel(uint64_t new_gen) {
 }
 
 int32_t cp_cloud_icon_request(uint64_t gen, const uint8_t *key_bytes, size_t key_len,
-                                  const uint8_t *path_bytes, size_t path_len, uint32_t pixel_size) {
+                                  const uint8_t *path_bytes, size_t path_len, uint32_t pixel_size, float scale) {
     @autoreleasepool {
         if (!g_cloud_inited && cp_cloud_init() < 0) return 0;
         if (g_icon_queue == nil || g_icon_sem == nil) return 0;
-        if (pixel_size == 0 || pixel_size > 64u) pixel_size = 64u;
+        if (pixel_size == 0 || pixel_size > 256u) pixel_size = 256u;
+        float reqScale = (float)clamp_display_scale((CGFloat)scale);
         advance_img_gen_and_purge(&g_icon_gen, &g_icon_lock, g_icon_ring, &g_icon_head, &g_icon_tail, gen);
         if (gen < atomic_load(&g_icon_gen)) return 0;
 
@@ -1756,18 +1777,18 @@ int32_t cp_cloud_icon_request(uint64_t gen, const uint8_t *key_bytes, size_t key
                 if (atomic_load(&g_icon_gen) != gen) return;
                 if (!is_path_locally_available(path)) {
                     push_img_item(&g_icon_lock, &g_icon_gen, g_icon_ring, &g_icon_head, &g_icon_tail, CLOUD_WAKE_ICON,
-                                  gen, 2, 0u, 0u, key, nil);
+                                  gen, 0u, 2, 0u, 0u, key, nil);
                     return;
                 }
-                NSData *data = cp_cloud_render_file_icon_rgba(path, pixel_size);
+                NSData *data = cp_cloud_render_file_icon_rgba_scaled(path, pixel_size, reqScale);
                 if (atomic_load(&g_icon_gen) != gen) return;
                 if (data == nil) {
                     push_img_item(&g_icon_lock, &g_icon_gen, g_icon_ring, &g_icon_head, &g_icon_tail, CLOUD_WAKE_ICON,
-                                  gen, -1, 0u, 0u, key, nil);
+                                  gen, 0u, -1, 0u, 0u, key, nil);
                     return;
                 }
                 push_img_item(&g_icon_lock, &g_icon_gen, g_icon_ring, &g_icon_head, &g_icon_tail, CLOUD_WAKE_ICON,
-                              gen, 1, pixel_size, pixel_size, key, data);
+                              gen, 0u, 1, pixel_size, pixel_size, key, data);
             } @finally {
                 atomic_fetch_sub(&g_icon_pending, 1u);
                 if (heldSem) dispatch_semaphore_signal(g_icon_sem);
@@ -1852,10 +1873,11 @@ int32_t cp_cloud_inspector_cancel(uint64_t new_gen) {
     return 1;
 }
 
-int32_t cp_cloud_inspector_request(uint64_t gen, const uint8_t *path_bytes, size_t path_len, uint32_t max_dim) {
+int32_t cp_cloud_inspector_request(uint64_t gen, const uint8_t *path_bytes, size_t path_len, uint32_t max_dim, float scale) {
     @autoreleasepool {
         if (!g_cloud_inited) (void)cp_cloud_init();
         if (max_dim == 0 || max_dim > 384u) max_dim = 320u;
+        CGFloat reqScale = clamp_display_scale((CGFloat)scale);
         atomic_store(&g_insp_gen, gen);
         NSString *path = [cloud_nsstr(path_bytes, path_len) copy];
         if (path.length == 0) return 0;
@@ -1912,7 +1934,7 @@ int32_t cp_cloud_inspector_request(uint64_t gen, const uint8_t *path_bytes, size
                         }
                     } else if (st.st_size > 0 && st.st_size <= (off_t)(64 * 1024 * 1024)) {
                         // Try Quick Look thumbnail for locally available documents/media (docx, pages, mp4, etc.)
-                        rgba = render_ql_thumb_sync(url, max_dim, &w, &h);
+                        rgba = render_ql_thumb_sync(url, max_dim, reqScale, &w, &h);
                         if (rgba != nil) status = 1;
                     }
                 }

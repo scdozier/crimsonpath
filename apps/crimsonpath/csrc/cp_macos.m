@@ -2301,3 +2301,35 @@ int32_t cp_macos_show_column_menu(int32_t cg_wid, float x, float y, uint32_t che
         return 1;
     }
 }
+
+float cp_macos_backing_scale(int32_t cg_wid) {
+    @autoreleasepool {
+        if (NSApp != nil) {
+            if (cg_wid > 0) {
+                for (NSWindow *win in [NSApp windows]) {
+                    if ((int32_t)[win windowNumber] == cg_wid) {
+                        CGFloat s = [win backingScaleFactor];
+                        if (isfinite(s) && s >= 0.5 && s <= 4.0) {
+                            return (float)s;
+                        }
+                    }
+                }
+            }
+            NSWindow *kw = [NSApp keyWindow] ?: [NSApp mainWindow];
+            if (kw != nil) {
+                CGFloat s = [kw backingScaleFactor];
+                if (isfinite(s) && s >= 0.5 && s <= 4.0) {
+                    return (float)s;
+                }
+            }
+        }
+        NSScreen *mainScreen = [NSScreen mainScreen];
+        if (mainScreen != nil) {
+            CGFloat s = [mainScreen backingScaleFactor];
+            if (isfinite(s) && s >= 0.5 && s <= 4.0) {
+                return (float)s;
+            }
+        }
+        return 2.0f;
+    }
+}

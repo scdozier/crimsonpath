@@ -416,6 +416,11 @@ pub fn browser_folder_row_card(s: AppState, pane: PaneState, idx: u64, i: u64, m
     views_draw_folder_tile(s, pane, idx, i, mut v)
 }
 
+pub fn browser_grid_card_art_h(icon_scale: cp.core.IconScale) -> f32 {
+    let h = cp.core.IconScale.card_h(icon_scale)
+    std.num.max(54.0, h - 54.0)
+}
+
 pub fn browser_card(s: AppState, pane: PaneState, idx: u64, i: u64, w: f32, h: f32, mut v: ui.View<AppMsg>) {
     let ent = pane.entries[i]
     let th = s.theme

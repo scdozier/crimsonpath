@@ -57,6 +57,7 @@ pub struct WindowRecord {
     pub cg_wid: i32 = 0
     pub win_w: f32 = 1360.0
     pub win_h: f32 = 860.0
+    pub win_scale: f32 = 2.0
     pub initial_origin: Option<ui.app.Point> = .None
     pub sidebar_w: f32 = SIDEBAR_DEFAULT_W
     pub dl_space_panel_open: bool = true
@@ -164,6 +165,7 @@ pub fn ensure_win_mgr_init(mut s: AppState) {
         id: .Main,
         win_w: s.win_w,
         win_h: s.win_h,
+        win_scale: s.win_scale,
         sidebar_w: s.sidebar_w,
         dl_space_panel_open: s.dl_space_panel_open,
         focused: true,
@@ -258,6 +260,7 @@ priv fn swap_window_chrome_fields(mut s: AppState, wi: u64) {
     if wi >= s.win_mgr.windows.len() { return }
     std.mem.swap(mut s.win_w, mut s.win_mgr.windows[wi].win_w)
     std.mem.swap(mut s.win_h, mut s.win_mgr.windows[wi].win_h)
+    std.mem.swap(mut s.win_scale, mut s.win_mgr.windows[wi].win_scale)
     std.mem.swap(mut s.sidebar_w, mut s.win_mgr.windows[wi].sidebar_w)
     std.mem.swap(mut s.dl_space_panel_open, mut s.win_mgr.windows[wi].dl_space_panel_open)
     std.mem.swap(mut s.layout_popover_open, mut s.win_mgr.windows[wi].layout_popover_open)
@@ -742,6 +745,7 @@ priv fn open_new_window(mut s: AppState, target_path: str, origin: Option<ui.app
         id: new_wid,
         win_w: s.win_w,
         win_h: s.win_h,
+        win_scale: s.win_scale,
         initial_origin: cascaded,
         sidebar_w: s.sidebar_w,
         dl_space_panel_open: true,
@@ -836,6 +840,7 @@ priv fn move_tab_to_new_window(mut s: AppState, tab_id: u64, origin: Option<ui.a
         id: new_wid,
         win_w: s.win_w,
         win_h: s.win_h,
+        win_scale: s.win_scale,
         initial_origin: origin,
         sidebar_w: s.sidebar_w,
         dl_space_panel_open: true,
@@ -1166,6 +1171,18 @@ pub fn update_tab_msg(
                     } else {
                         s.win_mgr.windows[widx].win_w = info.w
                         s.win_mgr.windows[widx].win_h = info.h
+                    }
+                }
+                if std.f32.is_finite(info.scale) && info.scale >= 0.5 && info.scale <= 4.0 {
+                    if wid == s.win_mgr.active_win {
+                        if std.f32.abs(s.win_scale - info.scale) > 0.01 {
+                            s.win_scale = info.scale
+                            if !s.win_mgr.dirty_windows.contains(wid) {
+                                s.win_mgr.dirty_windows.push(wid)
+                            }
+                        }
+                    } else {
+                        s.win_mgr.windows[widx].win_scale = info.scale
                     }
                 }
             }

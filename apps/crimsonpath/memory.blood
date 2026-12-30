@@ -1,16 +1,44 @@
 namespace crimsonpath
 
-pub const MEM_IMAGE_MAX_BYTES_NORMAL: u64 = 10u64 * 1024u64 * 1024u64
+pub const MEM_IMAGE_MAX_BYTES_NORMAL: u64 = 16u64 * 1024u64 * 1024u64
 pub const MEM_IMAGE_MAX_ENTRIES_NORMAL: u64 = 160u64
-pub const MEM_IMAGE_MAX_BYTES_WARN: u64 = 2u64 * 1024u64 * 1024u64
+pub const MEM_IMAGE_MAX_BYTES_WARN: u64 = 3u64 * 1024u64 * 1024u64
 pub const MEM_IMAGE_MAX_ENTRIES_WARN: u64 = 32u64
 pub const MEM_IMAGE_MAX_BYTES_CRIT: u64 = 512u64 * 1024u64
 pub const MEM_IMAGE_MAX_ENTRIES_CRIT: u64 = 12u64
 pub const MEM_FAILED_MAX_ENTRIES: u64 = 256u64
 pub const MEM_MAX_HISTORY: u64 = 50u64
 pub const MEM_MAX_UNDO: u64 = 50u64
-pub const MEM_THUMB_MAX_DIM: u32 = 128u32
-pub const MEM_ICON_MAX_DIM: u32 = 64u32
+pub const MEM_THUMB_MAX_DIM: u32 = 256u32
+pub const MEM_ICON_MAX_DIM: u32 = 256u32
+pub const MEM_ICON_LIST_DIM: u32 = 32u32
+
+pub fn mem_clamp_backing_scale(scale: f32) -> f32 {
+    if !std.f32.is_finite(scale) || scale <= 0.0 {
+        2.0
+    } else {
+        std.num.clamp(scale, 1.0, 3.0)
+    }
+}
+
+pub fn mem_bucket_pixel_dim(raw_px: f32, max_dim: u32) -> u32 {
+    let cap = std.num.max(32u32, max_dim)
+    if !std.f32.is_finite(raw_px) || raw_px <= 32.0 {
+        return std.num.min(32u32, cap)
+    }
+    let bucket: u32 = if raw_px <= 64.0 {
+        64u32
+    } else if raw_px <= 96.0 {
+        96u32
+    } else if raw_px <= 128.0 {
+        128u32
+    } else if raw_px <= 192.0 {
+        192u32
+    } else {
+        256u32
+    }
+    std.num.min(bucket, cap)
+}
 
 pub struct MemoryCacheState {
     pub lru_tick: u64 = 0u64
@@ -209,7 +237,9 @@ pub fn mem_collect_live_image_keys(s: AppState) -> Map<str, bool> {
     live
 }
 
-pub fn mem_live_image_headroom(s: AppState) -> u64 {
+/// Returns `(entry_room, byte_room)` available under the current memory pressure budget
+/// after accounting for live cached images and in-flight thumbnail/icon requests (including upgrades).
+pub fn mem_live_image_room(s: AppState) -> (u64, u64) {
     let (max_bytes, max_entries) = mem_image_budget(s.mem_cache.pressure_level)
     let live = mem_collect_live_image_keys(s)
     let live_cached: u64 = 0u64
@@ -227,14 +257,51 @@ pub fn mem_live_image_headroom(s: AppState) -> u64 {
             live_bytes += b
         }
     }
-    let in_flight_thumbs = s.cloud.thumbs_requested.len()
-    let in_flight_icons = s.cloud.icons_requested.len()
-    let used_entries = live_cached + in_flight_thumbs + in_flight_icons
+    let inflight_new_entries: u64 = 0u64
+    let inflight_extra_bytes: u64 = 0u64
+    for key in s.cloud.thumbs_requested.keys() {
+        let req_dim = cloud_pending_thumb_px(s, key)
+        let req_b = mem_estimate_image_bytes(req_dim, req_dim)
+        if s.image_ids.contains_str(key) {
+            let cur_b = match s.mem_cache.entry_bytes.lookup(key) {
+                .Some(v) => v
+                .None => {
+                    let (w, h) = s.image_dims.lookup(key) ?? (64u32, 64u32)
+                    mem_estimate_image_bytes(w, h)
+                }
+            }
+            if req_b > cur_b {
+                inflight_extra_bytes += req_b - cur_b
+            }
+        } else {
+            inflight_new_entries += 1u64
+            inflight_extra_bytes += req_b
+        }
+    }
+    for key in s.cloud.icons_requested.keys() {
+        let req_dim = s.cloud.icons_requested.lookup(key) ?? MEM_ICON_LIST_DIM
+        let req_b = mem_estimate_image_bytes(req_dim, req_dim)
+        if s.image_ids.contains_str(key) {
+            let cur_b = match s.mem_cache.entry_bytes.lookup(key) {
+                .Some(v) => v
+                .None => {
+                    let (w, h) = s.image_dims.lookup(key) ?? (64u32, 64u32)
+                    mem_estimate_image_bytes(w, h)
+                }
+            }
+            if req_b > cur_b {
+                inflight_extra_bytes += req_b - cur_b
+            }
+        } else {
+            inflight_new_entries += 1u64
+            inflight_extra_bytes += req_b
+        }
+    }
+    let used_entries = live_cached + inflight_new_entries
     let entry_room = if max_entries > used_entries { max_entries - used_entries } else { 0u64 }
-    let est_inflight_bytes = in_flight_thumbs * 65536u64 + in_flight_icons * 16384u64
-    let used_bytes = live_bytes + est_inflight_bytes
-    let byte_room = if max_bytes > used_bytes { (max_bytes - used_bytes) / 65536u64 } else { 0u64 }
-    std.num.min(entry_room, byte_room)
+    let used_bytes = live_bytes + inflight_extra_bytes
+    let byte_room = if max_bytes > used_bytes { max_bytes - used_bytes } else { 0u64 }
+    (entry_room, byte_room)
 }
 
 priv fn mem_bump_pane_lru_reverse(mut s: AppState, pi: u64) {
@@ -355,19 +422,21 @@ pub fn mem_select_eviction_keys(
     mem_select_eviction_keys_with_cap(s, live, max_bytes, max_entries, pressure, evict_non_live)
 }
 
-pub fn mem_trim_image_cache_to(
+pub fn mem_trim_image_cache_for(
     mut s: AppState,
     mut sh: ui.Window,
     evict_non_live: bool,
     reserve_slots: u64,
+    reserve_bytes: u64,
 ) -> u64 needs { ui.WindowHost } {
     mem_reconcile_image_cache(mut s)
     let live = mem_collect_live_image_keys(s)
     mem_refresh_live_lru_prioritized(mut s, live)
-    let to_evict = if reserve_slots == 0u64 {
+    let to_evict = if reserve_slots == 0u64 && reserve_bytes == 0u64 {
         mem_select_eviction_keys(s, live, s.mem_cache.pressure_level, evict_non_live)
     } else {
-        let (max_bytes, raw_entries) = mem_image_budget(s.mem_cache.pressure_level)
+        let (raw_bytes, raw_entries) = mem_image_budget(s.mem_cache.pressure_level)
+        let max_bytes = if raw_bytes > reserve_bytes { raw_bytes - reserve_bytes } else { 0u64 }
         let max_entries = if raw_entries > reserve_slots { raw_entries - reserve_slots } else { 0u64 }
         mem_select_eviction_keys_with_cap(
             s, live, max_bytes, max_entries, s.mem_cache.pressure_level, evict_non_live,
@@ -382,6 +451,7 @@ pub fn mem_trim_image_cache_to(
             released += 1u64
         }
         let _ = s.image_dims.remove(key.clone())
+        let _ = s.cloud.thumb_cached_dim.remove(key.clone())
         let _ = s.cloud.thumbs_requested.remove(key.clone())
         let _ = s.cloud.icons_requested.remove(key.clone())
         let _ = s.mem_cache.lru_order.remove(key.clone())
@@ -398,6 +468,15 @@ pub fn mem_trim_image_cache_to(
         s.mem_cache.needs_malloc_trim = true
     }
     released
+}
+
+pub fn mem_trim_image_cache_to(
+    mut s: AppState,
+    mut sh: ui.Window,
+    evict_non_live: bool,
+    reserve_slots: u64,
+) -> u64 needs { ui.WindowHost } {
+    mem_trim_image_cache_for(mut s, mut sh, evict_non_live, reserve_slots, 0u64)
 }
 
 pub fn mem_trim_image_cache(

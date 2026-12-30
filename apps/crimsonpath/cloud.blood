@@ -35,9 +35,10 @@ extern service CpCloud {
     fn aggregate_progress(mut out_active: u32, mut out_pct: u32) -> i32 = "cp_cloud_aggregate_progress"
 
     fn thumb_cancel(new_gen: u64) -> i32 = "cp_cloud_thumb_cancel"
-    fn thumb_request(gen: u64, key: [u8], path: [u8], max_dim: u32) -> i32 = "cp_cloud_thumb_request"
+    fn thumb_request(gen: u64, request_id: u64, key: [u8], path: [u8], max_dim: u32, scale: f32) -> i32 = "cp_cloud_thumb_request"
     fn thumb_poll(
         mut out_gen: u64,
+        mut out_request_id: u64,
         mut out_status: i32,
         mut out_key: [u8],
         mut out_key_len: u32,
@@ -47,7 +48,7 @@ extern service CpCloud {
     ) -> i32 = "cp_cloud_thumb_poll"
 
     fn icon_cancel(new_gen: u64) -> i32 = "cp_cloud_icon_cancel"
-    fn icon_request(gen: u64, key: [u8], path: [u8], pixel_size: u32) -> i32 = "cp_cloud_icon_request"
+    fn icon_request(gen: u64, key: [u8], path: [u8], pixel_size: u32, scale: f32) -> i32 = "cp_cloud_icon_request"
     fn icon_poll(
         mut out_gen: u64,
         mut out_status: i32,
@@ -59,7 +60,7 @@ extern service CpCloud {
     ) -> i32 = "cp_cloud_icon_poll"
 
     fn inspector_cancel(new_gen: u64) -> i32 = "cp_cloud_inspector_cancel"
-    fn inspector_request(gen: u64, path: [u8], max_dim: u32) -> i32 = "cp_cloud_inspector_request"
+    fn inspector_request(gen: u64, path: [u8], max_dim: u32, scale: f32) -> i32 = "cp_cloud_inspector_request"
     fn inspector_poll(
         mut out_gen: u64,
         mut out_status: i32,
@@ -217,10 +218,12 @@ pub struct CloudRuntime {
 
     pub thumb_gen: u64 = 0u64
     pub thumb_gen_synced: u64 = 0u64
-    pub thumbs_requested: Set<str> = Set.new()
+    pub thumb_request_seq: u64 = 0u64
+    pub thumbs_requested: Map<str, Vec<(u64, u32)>> = Map.new()
+    pub thumb_cached_dim: Map<str, u32> = Map.new()
     pub icon_gen: u64 = 0u64
     pub icon_gen_synced: u64 = 0u64
-    pub icons_requested: Set<str> = Set.new()
+    pub icons_requested: Map<str, u32> = Map.new()
 
     pub inspector_gen: u64 = 0u64
     pub inspector_loading: bool = false
@@ -399,6 +402,7 @@ pub fn cloud_evict_gpu_images_to(
                     if id != ui.ImageId.none() { sh.release_image(id) }
                 }
                 let _ = s.image_dims.remove(key.clone())
+                let _ = s.cloud.thumb_cached_dim.remove(key.clone())
                 let _ = s.cloud.thumbs_requested.remove(key.clone())
                 let _ = s.cloud.icons_requested.remove(key.clone())
                 let _ = s.mem_cache.lru_order.remove(key.clone())
@@ -425,6 +429,15 @@ pub fn cloud_upload_image_bounded(
         if old_id != ui.ImageId.none() {
             sh.release_image(old_id)
         }
+        let _ = s.image_dims.remove(key.clone())
+        let _ = s.mem_cache.lru_order.remove(key.clone())
+        if s.mem_cache.entry_bytes.remove(key.clone()) is .Some(prev) {
+            if s.mem_cache.total_bytes >= prev {
+                s.mem_cache.total_bytes -= prev
+            } else {
+                s.mem_cache.total_bytes = 0u64
+            }
+        }
     }
     // Once a thumbnail is ready, immediately release any superseded per-file custom icon for the same path.
     if key.starts_with("thumb:") && key.len() > 6u64 {
@@ -447,10 +460,11 @@ pub fn cloud_upload_image_bounded(
         }
     }
     // Guarantee free slot well below Metal's MAX_IMAGES = 256 and within MemoryCacheState budget
-    // (reserve 1 slot so inserting this image never lands at max_entries + 1).
+    // (reserve 1 slot and this image's byte footprint so inserting never overshoots the cap).
+    let new_bytes = mem_estimate_image_bytes(w, h)
     let (max_bytes, max_entries) = mem_image_budget(s.mem_cache.pressure_level)
-    if s.image_ids.len() >= max_entries || s.mem_cache.total_bytes >= max_bytes {
-        let _ = mem_trim_image_cache_to(mut s, mut sh, false, 1u64)
+    if s.image_ids.len() >= max_entries || s.mem_cache.total_bytes + new_bytes > max_bytes {
+        let _ = mem_trim_image_cache_for(mut s, mut sh, false, 1u64, new_bytes)
     }
     if s.image_ids.len() >= CLOUD_MAX_GPU_IMAGES {
         cloud_evict_gpu_images_to(mut s, mut sh, CLOUD_MAX_GPU_IMAGES - 16u64)
@@ -482,7 +496,8 @@ pub fn cloud_invalidate_path_icons(mut s: AppState, paths: Vec<str>) {
         let _ = s.image_failed.remove(ik.clone())
         let _ = s.image_failed.remove(tk.clone())
         let _ = s.cloud.icons_requested.remove(ik)
-        let _ = s.cloud.thumbs_requested.remove(tk)
+        let _ = s.cloud.thumbs_requested.remove(tk.clone())
+        let _ = s.cloud.thumb_cached_dim.remove(tk)
     }
 }
 
@@ -914,20 +929,203 @@ pub fn cloud_thumbnail_eligible(ent: cp.core.FsEntry, cs: CloudItemState) -> boo
     )
 }
 
+pub fn cloud_inspector_icon_px(s: AppState) -> u32 {
+    let scale = mem_clamp_backing_scale(s.win_scale)
+    mem_bucket_pixel_dim(88.0 * scale, MEM_ICON_MAX_DIM)
+}
+
+pub fn cloud_desired_icon_px(s: AppState, pane_idx: u64, ent: cp.core.FsEntry) -> u32 {
+    let scale = mem_clamp_backing_scale(s.win_scale)
+    let pt: f32 = if pane_idx < s.panes.len() {
+        match s.panes[pane_idx].view_mode {
+            .Grid => {
+                if cp.core.FsEntry.is_expandable_dir(ent) {
+                    32.0
+                } else {
+                    browser_grid_card_art_h(s.settings.icon_scale)
+                }
+            }
+            .GroupByKind => {
+                if cp.core.FsEntry.is_expandable_dir(ent) { 32.0 } else { 16.0 }
+            }
+            .List | .GroupByDate => 16.0
+        }
+    } else {
+        16.0
+    }
+    if s.inspector_open && s.active_tab == .Folder && s.layout_kind == .OnePane {
+        if s.inspector_path == ent.path {
+            pt = std.num.max(pt, 88.0)
+        } else if pane_idx == s.active_pane_idx && pane_idx < s.panes.len() {
+            let sel = s.panes[pane_idx].selected_paths
+            if sel.len() > 1u64 && (sel[0u64] == ent.path || sel[1u64] == ent.path) {
+                pt = std.num.max(pt, 68.0)
+            }
+        }
+    }
+    mem_bucket_pixel_dim(pt * scale, MEM_ICON_MAX_DIM)
+}
+
+pub fn cloud_desired_thumb_px(s: AppState, pane_idx: u64, ent: cp.core.FsEntry) -> u32 {
+    let scale = mem_clamp_backing_scale(s.win_scale)
+    let is_grid = pane_idx < s.panes.len()
+        && s.panes[pane_idx].view_mode == .Grid
+        && !cp.core.FsEntry.is_expandable_dir(ent)
+    let pt: f32 = if is_grid {
+        browser_grid_card_art_h(s.settings.icon_scale)
+    } else {
+        // List thumbnails render at 16pt; 32pt*scale (64px @2x) still fits in one 16KB GPU page
+        // while keeping wide/tall aspect-ratio previews sharp.
+        32.0
+    }
+    mem_bucket_pixel_dim(pt * scale, MEM_THUMB_MAX_DIM)
+}
+
+priv fn cloud_cached_icon_satisfies(s: AppState, key: str, desired_px: u32) -> bool {
+    if !s.image_ids.contains_str(key) {
+        return false
+    }
+    if s.image_dims.lookup(key) is .Some((cw, ch)) {
+        std.num.max(cw, ch) >= desired_px
+    } else {
+        false
+    }
+}
+
+priv fn cloud_cached_thumb_satisfies(s: AppState, key: str, desired_px: u32) -> bool {
+    if !s.image_ids.contains_str(key) {
+        return false
+    }
+    if s.cloud.thumb_cached_dim.lookup(key) is .Some(req_dim) {
+        return req_dim >= desired_px
+    }
+    if s.image_dims.lookup(key) is .Some((cw, ch)) {
+        std.num.max(cw, ch) >= desired_px
+    } else {
+        false
+    }
+}
+
+pub fn cloud_pending_thumb_px(s: AppState, key: str) -> u32 {
+    if s.cloud.thumbs_requested.get_view(key) is .Some(requests) {
+        let (_, px) = requests[requests.len() - 1u64]
+        return px
+    }
+    0u32
+}
+
+priv fn cloud_apply_thumb_result(
+    mut s: AppState,
+    mut sh: ui.Window,
+    gen: u64,
+    request_id: u64,
+    key: str,
+    rgba: [u8],
+    w: u32,
+    h: u32,
+) -> bool needs { ui.WindowHost } {
+    if gen != s.cloud.thumb_gen { return false }
+    let .Some(requests) = s.cloud.thumbs_requested.remove(key.clone()) else { return false }
+    let req_dim: u32 = 0u32
+    for i in 0u64..requests.len() {
+        let (id, dim) = requests[i]
+        if id == request_id {
+            req_dim = dim
+            let _ = requests.try_remove(i)
+            break
+        }
+    }
+    if !requests.is_empty() {
+        s.cloud.thumbs_requested.insert(key.clone(), requests)
+    }
+    if req_dim == 0u32 || cloud_cached_thumb_satisfies(s, key, req_dim) { return false }
+    if rgba.is_empty() || w == 0u32 || h == 0u32 {
+        // A lower-tier failure cannot preempt a pending upgrade.
+        if cloud_pending_thumb_px(s, key) < req_dim {
+            s.image_failed.insert(key.clone(), true)
+        }
+        return false
+    }
+    if !cloud_upload_image_bounded(mut s, mut sh, key, rgba, w, h) { return false }
+    s.cloud.thumb_cached_dim.insert(key.clone(), req_dim)
+    true
+}
+
+priv fn cloud_current_key_bytes(s: AppState, key: str) -> u64 {
+    if !s.image_ids.contains_str(key) {
+        return 0u64
+    }
+    match s.mem_cache.entry_bytes.lookup(key) {
+        .Some(v) => v
+        .None => {
+            let (w, h) = s.image_dims.lookup(key) ?? (64u32, 64u32)
+            mem_estimate_image_bytes(w, h)
+        }
+    }
+}
+
+priv fn queue_icon_at_px(
+    mut s: AppState,
+    path: str,
+    desired_px: u32,
+    scale: f32,
+    mut icon_budget: u64,
+    mut entry_room: u64,
+    mut byte_room: u64,
+) needs { CpCloud } {
+    if icon_budget == 0u64 || !path.starts_with("/") { return }
+    let ikey = "cicon:${path}"
+    if s.image_failed.contains_str(ikey) || cloud_cached_icon_satisfies(s, ikey, desired_px) {
+        return
+    }
+    if s.cloud.icons_requested.lookup(ikey) is .Some(in_px) && in_px >= desired_px {
+        return
+    }
+    let already_cached = s.image_ids.contains_str(ikey)
+    let req_bytes = mem_estimate_image_bytes(desired_px, desired_px)
+    let extra_bytes = if already_cached {
+        let cur_b = cloud_current_key_bytes(s, ikey)
+        if req_bytes > cur_b { req_bytes - cur_b } else { 0u64 }
+    } else {
+        req_bytes
+    }
+    if (!already_cached && entry_room == 0u64) || byte_room < extra_bytes {
+        return
+    }
+    let kb = std.bytes.of_str(ikey)
+    let pb = std.bytes.of_str(path)
+    if CpCloud.icon_request(s.cloud.icon_gen, kb.view_of(), pb.view_of(), desired_px, scale) > 0 {
+        s.cloud.icons_requested.insert(ikey, desired_px)
+        icon_budget -= 1u64
+        if !already_cached && entry_room > 0u64 {
+            entry_room -= 1u64
+        }
+        if byte_room >= extra_bytes {
+            byte_room -= extra_bytes
+        } else {
+            byte_room = 0u64
+        }
+    } else {
+        icon_budget = 0u64
+    }
+}
+
 priv fn queue_visible_async_thumbs_and_icons(
     mut s: AppState,
     pane_idx: u64,
     mut icon_budget: u64,
     mut thumb_budget: u64,
-    mut live_headroom: u64,
+    mut entry_room: u64,
+    mut byte_room: u64,
 ) needs { CpCloud } {
-    if pane_idx >= active_pane_count(s) || live_headroom == 0u64 { return }
+    if pane_idx >= active_pane_count(s) { return }
     let total = s.panes[pane_idx].entries.len()
     if total == 0u64 { return }
     let is_list = s.panes[pane_idx].view_mode == .List
+    let scale = mem_clamp_backing_scale(s.win_scale)
     let vis = browser_pane_visible_indices(s, pane_idx)
     for ei in vis {
-        if live_headroom == 0u64 || (icon_budget == 0u64 && thumb_budget == 0u64) { break }
+        if icon_budget == 0u64 && thumb_budget == 0u64 { break }
         if ei >= total { continue }
         let ent = s.panes[pane_idx].entries[ei]
         let cs = cloud_state_for(s, ent.path)
@@ -942,33 +1140,67 @@ priv fn queue_visible_async_thumbs_and_icons(
         // Only fetch per-file custom icons when no thumbnail is expected (or after a thumbnail fails).
         // Thumbnailable files already render an instant UTType icon via the GPU icon atlas until their thumbnail lands.
         let want_icon = !allow_thumb || s.image_failed.contains_str(tkey)
-        if icon_budget > 0u64 && live_headroom > 0u64 && want_icon {
-            let ikey = "cicon:${ent.path}"
-            if !s.image_ids.contains_str(ikey) && !s.image_failed.contains_str(ikey) && !s.cloud.icons_requested.contains(ikey) {
-                let kb = std.bytes.of_str(ikey)
-                let pb = std.bytes.of_str(ent.path)
-                if CpCloud.icon_request(s.cloud.icon_gen, kb.view_of(), pb.view_of(), MEM_ICON_MAX_DIM) > 0 {
-                    s.cloud.icons_requested.insert(ikey)
-                    icon_budget -= 1u64
-                    live_headroom -= 1u64
-                } else {
-                    icon_budget = 0u64
-                }
-            }
+        if icon_budget > 0u64 && want_icon {
+            let desired_px = cloud_desired_icon_px(s, pane_idx, ent)
+            queue_icon_at_px(mut s, ent.path, desired_px, scale, mut icon_budget, mut entry_room, mut byte_room)
         }
 
-        if thumb_budget > 0u64 && live_headroom > 0u64 && allow_thumb
-            && !s.image_ids.contains_str(tkey) && !s.image_failed.contains_str(tkey) && !s.cloud.thumbs_requested.contains(tkey)
-        {
-            let kb = std.bytes.of_str(tkey)
-            let pb = std.bytes.of_str(ent.path)
-            if CpCloud.thumb_request(s.cloud.thumb_gen, kb.view_of(), pb.view_of(), MEM_THUMB_MAX_DIM) > 0 {
-                s.cloud.thumbs_requested.insert(tkey)
-                thumb_budget -= 1u64
-                live_headroom -= 1u64
-            } else {
-                thumb_budget = 0u64
+        if thumb_budget == 0u64 || !allow_thumb || s.image_failed.contains_str(tkey) { continue }
+        let desired_thumb = cloud_desired_thumb_px(s, pane_idx, ent)
+        let pending_px = cloud_pending_thumb_px(s, tkey)
+        if pending_px >= desired_thumb || cloud_cached_thumb_satisfies(s, tkey, desired_thumb) { continue }
+        let has_slot = pending_px > 0u32 || s.image_ids.contains_str(tkey)
+        let pending_bytes = if pending_px > 0u32 { mem_estimate_image_bytes(pending_px, pending_px) } else { 0u64 }
+        let reserved = std.num.max(pending_bytes, cloud_current_key_bytes(s, tkey))
+        let req_bytes = mem_estimate_image_bytes(desired_thumb, desired_thumb)
+        let extra_bytes = if req_bytes > reserved { req_bytes - reserved } else { 0u64 }
+        if (!has_slot && entry_room == 0u64) || byte_room < extra_bytes { continue }
+        let kb = std.bytes.of_str(tkey)
+        let pb = std.bytes.of_str(ent.path)
+        let id = s.cloud.thumb_request_seq + 1u64
+        if CpCloud.thumb_request(s.cloud.thumb_gen, id, kb.view_of(), pb.view_of(), desired_thumb, scale) > 0 {
+            s.cloud.thumb_request_seq = id
+            let requests = s.cloud.thumbs_requested.remove(tkey) ?? []
+            requests.push((id, desired_thumb))
+            s.cloud.thumbs_requested.insert(tkey, requests)
+            thumb_budget -= 1u64
+            if !has_slot { entry_room -= 1u64 }
+            byte_room -= extra_bytes
+        } else {
+            thumb_budget = 0u64
+        }
+    }
+}
+
+priv fn queue_inspector_icons_if_needed(
+    mut s: AppState,
+    mut icon_budget: u64,
+    mut entry_room: u64,
+    mut byte_room: u64,
+) needs { CpCloud } {
+    if !s.inspector_open || s.active_tab != .Folder || s.layout_kind != .OnePane || icon_budget == 0u64 {
+        return
+    }
+    let scale = mem_clamp_backing_scale(s.win_scale)
+    let active = s.active_pane_idx
+    if active >= s.panes.len() { return }
+    let sel = s.panes[active].selected_paths
+    if sel.len() > 1u64 {
+        let multi_px = mem_bucket_pixel_dim(68.0 * scale, MEM_ICON_MAX_DIM)
+        let cap = std.num.min(2u64, sel.len())
+        for si in 0u64..cap {
+            let sp = sel[si]
+            let cs = cloud_state_for(s, sp)
+            if cloud_art_may_request(cs) {
+                queue_icon_at_px(mut s, sp, multi_px, scale, mut icon_budget, mut entry_room, mut byte_room)
             }
+        }
+    } else if !s.inspector_path.is_empty() && s.cloud.inspector_preview_key.is_empty() && s.inspector_text.is_empty() {
+        let ip = s.inspector_path
+        let cs = cloud_state_for(s, ip)
+        if cloud_art_may_request(cs) {
+            let insp_px = cloud_inspector_icon_px(s)
+            queue_icon_at_px(mut s, ip, insp_px, scale, mut icon_budget, mut entry_room, mut byte_room)
         }
     }
 }
@@ -1248,69 +1480,85 @@ pub fn flush_cloud_runtime(
         let _ = CpCloud.icon_cancel(s.cloud.icon_gen)
     }
 
-    // 8. Poll ready async thumbnails first (up to 16 per frame) to free ring slots before queuing new work.
-    let kbuf = std.Vec.zeroed_u8(4096u64)
-    let tbuf = std.Vec.zeroed_u8(MEM_THUMB_MAX_DIM.to_u64() * MEM_THUMB_MAX_DIM.to_u64() * 4u64)
-    for _ in 0u64..16u64 {
-        let out_gen: u64 = 0u64
-        let out_st: i32 = 0
-        let klen: u32 = 0u32
-        let tw: u32 = 0u32
-        let th: u32 = 0u32
-        let rc = CpCloud.thumb_poll(mut out_gen, mut out_st, mut kbuf.view_of_mut(), mut klen, mut tbuf.view_of_mut(), mut tw, mut th)
-        if rc == 0 { break }
-        if out_gen != s.cloud.thumb_gen || klen == 0u32 { continue }
-        let key = std.text.from_utf8_lossy(kbuf.view_of()[..klen.to_u64()])
-        let _ = s.cloud.thumbs_requested.remove(key.clone())
-        if out_st == 1 && rc > 0 && tw > 0u32 && th > 0u32 {
-            if cloud_upload_image_bounded(mut s, mut sh, key, tbuf.view_of()[..rc.to_u64()], tw, th) {
-                visual = true
-            }
-        } else {
-            // Native non-local results are negative-cached until cloud status changes.
-            s.image_failed.insert(key, true)
-        }
-    }
+    // 8 & 9. Poll ready async thumbnails and custom icons (allocate transfer buffer only when needed).
+    let poll_thumbs = (wake & CLOUD_WAKE_THUMB) != 0 || !s.cloud.thumbs_requested.is_empty()
+    let poll_icons = (wake & CLOUD_WAKE_ICON) != 0 || !s.cloud.icons_requested.is_empty()
+    if poll_thumbs || poll_icons {
+        let kbuf = std.Vec.zeroed_u8(4096u64)
+        let max_buf_dim = std.num.max(MEM_THUMB_MAX_DIM, MEM_ICON_MAX_DIM).to_u64()
+        let img_buf = std.Vec.zeroed_u8(max_buf_dim * max_buf_dim * 4u64)
 
-    // 9. Poll ready async file-specific custom icons (up to 16 per frame) before queuing new work.
-    let ibuf = std.Vec.zeroed_u8(MEM_ICON_MAX_DIM.to_u64() * MEM_ICON_MAX_DIM.to_u64() * 4u64)
-    for _ in 0u64..16u64 {
-        let out_gen: u64 = 0u64
-        let out_st: i32 = 0
-        let klen: u32 = 0u32
-        let iw: u32 = 0u32
-        let ih: u32 = 0u32
-        let rc = CpCloud.icon_poll(mut out_gen, mut out_st, mut kbuf.view_of_mut(), mut klen, mut ibuf.view_of_mut(), mut iw, mut ih)
-        if rc == 0 { break }
-        if out_gen != s.cloud.icon_gen || klen == 0u32 { continue }
-        let key = std.text.from_utf8_lossy(kbuf.view_of()[..klen.to_u64()])
-        let _ = s.cloud.icons_requested.remove(key.clone())
-        if out_st == 1 && rc > 0 && iw > 0u32 && ih > 0u32 {
-            if cloud_upload_image_bounded(mut s, mut sh, key, ibuf.view_of()[..rc.to_u64()], iw, ih) {
-                visual = true
+        if poll_thumbs {
+            for _ in 0u64..16u64 {
+                let out_gen: u64 = 0u64
+                let out_id: u64 = 0u64
+                let out_st: i32 = 0
+                let klen: u32 = 0u32
+                let tw: u32 = 0u32
+                let th: u32 = 0u32
+                let rc = CpCloud.thumb_poll(mut out_gen, mut out_id, mut out_st, mut kbuf.view_of_mut(), mut klen, mut img_buf.view_of_mut(), mut tw, mut th)
+                if rc == 0 { break }
+                if klen == 0u32 { continue }
+                let key = std.text.from_utf8_lossy(kbuf.view_of()[..klen.to_u64()])
+                let rgba_len = if out_st == 1 && rc > 0 { rc.to_u64() } else { 0u64 }
+                if cloud_apply_thumb_result(mut s, mut sh, out_gen, out_id, key, img_buf.view_of()[..rgba_len], tw, th) {
+                    visual = true
+                }
             }
-        } else {
-            s.image_failed.insert(key, true)
+        }
+
+        if poll_icons {
+            for _ in 0u64..16u64 {
+                let out_gen: u64 = 0u64
+                let out_st: i32 = 0
+                let klen: u32 = 0u32
+                let iw: u32 = 0u32
+                let ih: u32 = 0u32
+                let rc = CpCloud.icon_poll(mut out_gen, mut out_st, mut kbuf.view_of_mut(), mut klen, mut img_buf.view_of_mut(), mut iw, mut ih)
+                if rc == 0 { break }
+                if out_gen != s.cloud.icon_gen || klen == 0u32 { continue }
+                let key = std.text.from_utf8_lossy(kbuf.view_of()[..klen.to_u64()])
+                let _ = s.cloud.icons_requested.remove(key.clone())
+                if out_st == 1 && rc > 0 && iw > 0u32 && ih > 0u32 {
+                    let keep_higher = if s.image_ids.contains_str(key) {
+                        if s.image_dims.lookup(key) is .Some((cw, ch)) {
+                            cw > iw || ch > ih
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                    if !keep_higher {
+                        if cloud_upload_image_bounded(mut s, mut sh, key, img_buf.view_of()[..rc.to_u64()], iw, ih) {
+                            visual = true
+                        }
+                    }
+                } else {
+                    s.image_failed.insert(key, true)
+                }
+            }
         }
     }
 
     // 9b. Share a frame budget across visible panes only, with the active pane first,
-    // bounded by live cache headroom so we never evict-and-reload live visible images.
+    // bounded by live cache room so we never evict-and-reload live visible images.
     if s.active_tab == .Folder {
-        let live_headroom = mem_live_image_headroom(s)
-        if live_headroom > 0u64 {
+        let (entry_room, byte_room) = mem_live_image_room(s)
+        if entry_room > 0u64 || byte_room >= 16384u64 {
             let icon_budget: u64 = 12u64
             let thumb_budget: u64 = 12u64
             let visible_panes = active_pane_count(s)
             let active = s.active_pane_idx
             if active < visible_panes {
-                queue_visible_async_thumbs_and_icons(mut s, active, mut icon_budget, mut thumb_budget, mut live_headroom)
+                queue_visible_async_thumbs_and_icons(mut s, active, mut icon_budget, mut thumb_budget, mut entry_room, mut byte_room)
             }
             for pi in 0u64..visible_panes {
                 if pi != s.active_pane_idx {
-                    queue_visible_async_thumbs_and_icons(mut s, pi, mut icon_budget, mut thumb_budget, mut live_headroom)
+                    queue_visible_async_thumbs_and_icons(mut s, pi, mut icon_budget, mut thumb_budget, mut entry_room, mut byte_room)
                 }
             }
+            queue_inspector_icons_if_needed(mut s, mut icon_budget, mut entry_room, mut byte_room)
         }
     }
 
@@ -1318,7 +1566,9 @@ pub fn flush_cloud_runtime(
     if std.mem.take(mut s.cloud.pending_inspector_req) is .Some((igen, ipath)) {
         if igen == s.cloud.inspector_gen && ipath == s.inspector_path {
             let pb = std.bytes.of_str(ipath)
-            let _ = CpCloud.inspector_request(igen, pb.view_of(), 320u32)
+            let scale = mem_clamp_backing_scale(s.win_scale)
+            let insp_max: u32 = if scale >= 1.5 { 384u32 } else { 256u32 }
+            let _ = CpCloud.inspector_request(igen, pb.view_of(), insp_max, scale)
         }
     }
     if s.cloud.inspector_loading {

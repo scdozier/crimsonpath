@@ -1851,10 +1851,17 @@ pub fn update(
             push_toast(mut s, if s.settings.show_hidden { "Showing hidden files" } else { "Hiding dotfiles" }, false)
         }
         .StepIconScale(delta) => {
+            let prev = s.settings.icon_scale
             s.settings.icon_scale = if delta > 0i8 {
                 cp.core.IconScale.step_up(s.settings.icon_scale)
             } else {
                 cp.core.IconScale.step_down(s.settings.icon_scale)
+            }
+            if s.settings.icon_scale != prev {
+                s.cloud.icon_gen += 1u64
+                s.cloud.thumb_gen += 1u64
+                s.cloud.icons_requested.clear()
+                s.cloud.thumbs_requested.clear()
             }
             persist_settings(s)
         }
@@ -3112,6 +3119,15 @@ pub fn flush_pending_macos_ops(
             s.mac_traffic_max_y = my
             s.mac_traffic_lights_ok = cx >= 0.0 && zr > cx && zr <= TRAFFIC_LIGHT_SAFE_W && my <= TRAFFIC_LIGHT_SAFE_H
         }
+    }
+    let active_cg_wid = match find_window_idx(s, s.win_mgr.active_win) {
+        .Some(wi) if s.win_mgr.windows[wi].cg_wid > 0 => s.win_mgr.windows[wi].cg_wid
+        _ => s.mac_cg_wid
+    }
+    let bs = CpMacOs.backing_scale(active_cg_wid)
+    if std.f32.is_finite(bs) && bs >= 0.5 && bs <= 4.0 && std.f32.abs(bs - s.win_scale) > 0.01 {
+        s.win_scale = bs
+        any_visual_update = true
     }
 
     if s.pending_choose_downloads {

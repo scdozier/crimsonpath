@@ -1747,6 +1747,13 @@ int32_t cp_drag_set_targets(int32_t cg_wid, const uint8_t *data, size_t len) {
     }
 }
 
+int32_t cp_drag_has_pending_action(void) {
+    pthread_mutex_lock(&g_drag_lock);
+    int32_t has = (g_action_queue != nil && g_action_queue.count > 0) ? 1 : 0;
+    pthread_mutex_unlock(&g_drag_lock);
+    return has;
+}
+
 int32_t cp_drag_take_action(int32_t *out_kind, int32_t *out_cg_wid, int32_t *out_op,
                                 int32_t *out_i1, int32_t *out_i2, uint64_t *out_u1,
                                 float *out_f1, float *out_f2, float *out_f3,

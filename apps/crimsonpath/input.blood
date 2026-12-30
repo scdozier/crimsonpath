@@ -249,7 +249,11 @@ fn bind_file_keys(s: AppState, mut v: ui.View<AppMsg>) {
 
 /// Hands drags, drops and QA events to the native side; true when the window must redraw.
 fn flush_pointer_ops(mut s: AppState) -> bool needs { std.sys.Fs, std.sys.Clock, CpMacOs } {
-    let _ = CpMacOs.install_drop_targets()
+    let win_cnt = if s.win_mgr.initialized { s.win_mgr.windows.len() } else { 1u64 }
+    if win_cnt != s.last_drop_targets_win_count {
+        s.last_drop_targets_win_count = win_cnt
+        let _ = CpMacOs.install_drop_targets()
+    }
     if !s.pending_drag_paths.is_empty() {
         let joined = std.text.join(std.mem.take(mut s.pending_drag_paths), "\n")
         let bytes = std.bytes.of_str(joined)

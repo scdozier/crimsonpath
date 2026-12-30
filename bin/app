@@ -22,7 +22,7 @@ echo "Assembling macOS app bundle at $APP_DIR..."
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$CONTENTS_DIR/Helpers"
 HELPER="$CONTENTS_DIR/Helpers/CrimsonPathUpdater"
-/usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -fobjc-arc -framework AppKit -framework Security \
+/usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -framework AppKit -framework Security \
     "$ROOT/apps/crimsonpath/csrc/cp_update_helper.m" -o "$HELPER"
 cp "$BIN_PATH" "$MACOS_DIR/CrimsonPath"
 chmod +x "$MACOS_DIR/CrimsonPath"

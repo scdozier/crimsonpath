@@ -166,7 +166,12 @@ pub fn flush_markdown_images(mut s: AppState, mut sh: ui.Window) needs { ui.Wind
     let .Some(path) = s.md_open_path else { return }
     let stamp = "${s.md_doc_rev}:${s.theme.dark}:${path}"
     if stamp != s.md_images_key {
-        s.md_images = md_doc_image_sources(parse_markdown_doc(s.md_text), path, s.theme.dark)
+        let srcs_parsed = if editor_has_valid_md_cache(s) {
+            md_doc_image_sources(s.editor.parsed_md_doc, path, s.theme.dark)
+        } else {
+            md_doc_image_sources(parse_markdown_doc(s.md_text), path, s.theme.dark)
+        }
+        s.md_images = move srcs_parsed
         if path != s.md_images_path || s.md_images_key.is_empty() {
             // Opening a document again retries pictures that failed.
             for src in s.md_images { let _ = s.image_failed.remove(md_image_key(s, src)) }

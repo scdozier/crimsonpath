@@ -674,3 +674,46 @@ test "AI Agents view filters graph cards to last 30 days, balances grid columns,
         basics_render_audit(s, true)
     }
 }
+
+test "Installed Packages caches filtered/sorted list and virtualizes large package lists" {
+    let pkgs: Vec<cp.core.InstalledPkg> = Vec.with_capacity(300u64)
+    for i in 0u64..300u64 {
+        pkgs.push(cp.core.InstalledPkg {
+            name: "pkg-${i}",
+            tool: .Homebrew,
+            version: "1.0.${i}",
+            size_bytes: (i + 1u64) * 1024u64,
+            description: "Tool ${i}",
+            why_here: "You installed",
+            you_installed: true,
+        })
+    }
+    let s = AppState {
+        win_w: 1360.0,
+        win_h: 860.0,
+        active_tab: .Installed,
+        pkg_scanned: true,
+    }
+    pages_apply_packages_result(mut s, 1u64, [cp.core.ToolSummary { tool: .Homebrew, count: 300u64, total_bytes: 50_000_000u64 }], move pkgs, true)
+    assert pages_pkg_cache_matches(s)
+    assert s.pages.pkg_cached_sorted.len() == 300u64
+    assert s.pages.pkg_cached_sorted[0u64].name == "pkg-299"
+
+    // Virtualized table renders 300 packages cleanly within a compact Scene capacity.
+    let sess = ui.Session.open<AppMsg>(2048u64, s.win_w, s.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    assert shell.quads > 10u64 && shell.quads < 1600u64
+
+    // Query update refreshes cache cleanly.
+    let cmds = ui.Cmds.new<AppMsg>()
+    provide { std.sys.Host } {
+        update(mut s, .SetPkgQuery("pkg-42"), mut cmds)
+    }
+    assert pages_pkg_cache_matches(s)
+    assert s.pages.pkg_cached_sorted.len() == 1u64
+    assert s.pages.pkg_cached_sorted[0u64].name == "pkg-42"
+}

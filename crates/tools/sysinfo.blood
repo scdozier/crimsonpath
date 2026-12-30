@@ -194,3 +194,84 @@ pub fn collect_mac_system_info(home: str) -> cp.core.MacSystemInfo needs { std.s
         disk_free_bytes,
     }
 }
+
+priv fn format_uptime_secs(secs: u64) -> str {
+    let total_mins = secs / 60u64
+    let days = total_mins / 1440u64
+    let rem_mins = total_mins % 1440u64
+    let hours = rem_mins / 60u64
+    let mins = rem_mins % 60u64
+    let mm = if mins < 10u64 { "0${mins}" } else { "${mins}" }
+    if days > 1u64 {
+        "${days} days, ${hours}:${mm}"
+    } else if days == 1u64 {
+        "1 day, ${hours}:${mm}"
+    } else if hours > 0u64 {
+        "${hours}:${mm}"
+    } else if mins == 1u64 {
+        "1 min"
+    } else {
+        "${mins} mins"
+    }
+}
+
+/// Parses tab-separated fields emitted by native `cp_macos_sys_info` without spawning subprocesses.
+pub fn parse_native_mac_sysinfo(
+    raw: str,
+    disk_total_bytes: u64,
+    disk_free_bytes: u64,
+) -> cp.core.MacSystemInfo {
+    let cols = raw.split("\t")
+
+    let model_name = if cols.len() > 0u64 && !cols[0].trim().is_empty() {
+        friendly_mac_model(cols[0])
+    } else {
+        "Mac"
+    }
+
+    let chip = if cols.len() > 1u64 && !cols[1].trim().is_empty() {
+        cols[1].trim()
+    } else {
+        "Apple Silicon"
+    }
+
+    let memory_str = if cols.len() > 2u64 && !cols[2].trim().is_empty() {
+        format_memsize_str(cols[2])
+    } else {
+        "16 GB"
+    }
+
+    let macos_version = if cols.len() > 3u64 && !cols[3].trim().is_empty() {
+        cols[3].trim()
+    } else {
+        "macOS"
+    }
+
+    let hostname = if cols.len() > 4u64 && !cols[4].trim().is_empty() {
+        cols[4].trim()
+    } else {
+        "Mac"
+    }
+
+    let uptime_str = if cols.len() > 5u64 && !cols[5].trim().is_empty() {
+        let secs = try { std.text.parse_u64(cols[5].trim())? } catch { _ => 0u64 }
+        if secs > 0u64 {
+            format_uptime_secs(secs)
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+
+    cp.core.MacSystemInfo {
+        model_name,
+        chip,
+        memory_str,
+        macos_version,
+        hostname,
+        uptime_str,
+        disk_total_bytes,
+        disk_free_bytes,
+    }
+}

@@ -2272,6 +2272,17 @@ int32_t cp_getinfo_close_all(void) {
     }
 }
 
+int32_t cp_getinfo_has_pending_event(void) {
+    if (g_getinfo_pipe[0] >= 0) {
+        uint8_t drain[64];
+        while (read(g_getinfo_pipe[0], drain, sizeof(drain)) > 0) {}
+    }
+    pthread_mutex_lock(&g_getinfo_lock);
+    int32_t has = (g_getinfo_head != g_getinfo_tail) ? 1 : 0;
+    pthread_mutex_unlock(&g_getinfo_lock);
+    return has;
+}
+
 int32_t cp_getinfo_poll_event(int32_t *out_kind, uint8_t *out_buf, size_t out_cap) {
     if (out_kind != NULL) *out_kind = GETINFO_EVT_NONE;
     if (g_getinfo_pipe[0] >= 0) {

@@ -49,6 +49,8 @@ pub struct MemoryCacheState {
     pub needs_malloc_trim: bool = false
     pub needs_scene_trim: bool = false
     pub needs_native_trim: bool = false
+    pub needs_native_trim_aggressive: bool = false
+    pub needs_folder_views_trim: bool = false
     pub pressure_level: i32 = 0
 }
 
@@ -225,6 +227,15 @@ pub fn mem_collect_live_image_keys(s: AppState) -> Map<str, bool> {
         live.insert("icon:${s.inspector_path}", true)
         live.insert("cicon:${s.inspector_path}", true)
     }
+    if s.active_tab is .Workspace(wid) {
+        if workspace_by_id(s, wid) is .Some(ws) {
+            for item in ws.items {
+                if !item.is_dir && item.category == .Image {
+                    live.insert("thumb:${item.path}", true)
+                }
+            }
+        }
+    }
     if s.active_tab == .MarkdownDoc && (s.md_open_path.is_some() || !s.md_text.is_empty()) {
         let mode = if s.theme.dark { "d" } else { "l" }
         let prefix = "md_svg:${mode}:${s.md_doc_rev}:"
@@ -232,6 +243,9 @@ pub fn mem_collect_live_image_keys(s: AppState) -> Map<str, bool> {
             if key.starts_with(prefix) {
                 live.insert(key.clone(), true)
             }
+        }
+        for k in md_collect_live_svg_keys(s) {
+            live.insert(k.clone(), true)
         }
     }
     live
@@ -422,6 +436,37 @@ pub fn mem_select_eviction_keys(
     mem_select_eviction_keys_with_cap(s, live, max_bytes, max_entries, pressure, evict_non_live)
 }
 
+priv fn image_key_belongs_to_other_window(key: str, active_win: WinId) -> bool {
+    if !key.starts_with("mdimg:") {
+        return false
+    }
+    let own_prefix = "mdimg:${active_win}:"
+    !key.starts_with(own_prefix)
+}
+
+/// Drops dead per-window image entries and drag target signatures when a window closes.
+pub fn mem_on_window_closed(mut s: AppState, closed_wid: WinId, closed_cg_wid: i32) {
+    drag_prune_closed_window(mut s, closed_cg_wid)
+    let _ = s.last_ctx_sig.remove(closed_wid)
+    let prefix = "mdimg:${closed_wid}:"
+    let dead_keys: Vec<str> = []
+    for key in s.image_ids.keys() {
+        if key.starts_with(prefix) {
+            dead_keys.push(key.clone())
+        }
+    }
+    for key in dead_keys {
+        // The closed window's Metal host releases its own textures; just remove stale metadata.
+        let _ = s.image_ids.remove(key.clone())
+        let _ = s.image_dims.remove(key.clone())
+        let _ = s.cloud.thumb_cached_dim.remove(key.clone())
+        let _ = s.mem_cache.lru_order.remove(key.clone())
+        if s.mem_cache.entry_bytes.remove(key) is .Some(b) {
+            if s.mem_cache.total_bytes >= b { s.mem_cache.total_bytes -= b } else { s.mem_cache.total_bytes = 0u64 }
+        }
+    }
+}
+
 pub fn mem_trim_image_cache_for(
     mut s: AppState,
     mut sh: ui.Window,
@@ -442,8 +487,13 @@ pub fn mem_trim_image_cache_for(
             s, live, max_bytes, max_entries, s.mem_cache.pressure_level, evict_non_live,
         )
     }
+    let active_win = s.win_mgr.active_win
     let released: u64 = 0u64
     for key in to_evict {
+        // Never release another open window's per-window texture through the active window's host.
+        if image_key_belongs_to_other_window(key, active_win) {
+            continue
+        }
         if s.image_ids.remove(key.clone()) is .Some(id) {
             if id != ui.ImageId.none() {
                 sh.release_image(id)
@@ -547,8 +597,24 @@ pub fn mem_compact_inactive_tabs(mut s: AppState, aggressive: bool) {
             inactive_seen += 1u64
             let evict_entries = aggressive || inactive_seen > 2u64
             s.win_mgr.windows[wi].tabs[ti].inspector_text = ""
+            // Always drop lossless derived editor caches on inactive tabs (rebuilt on switch by editor_sync_index).
+            s.win_mgr.windows[wi].tabs[ti].editor.parsed_md_doc = MdParsedDoc {}
+            s.win_mgr.windows[wi].tabs[ti].editor.parsed_md_valid = false
+            s.win_mgr.windows[wi].tabs[ti].editor.cached_code_blocks = Map.new()
+            s.win_mgr.windows[wi].tabs[ti].editor.cached_svg_meta = Map.new()
+            s.win_mgr.windows[wi].tabs[ti].editor.line_starts.clear()
+            s.win_mgr.windows[wi].tabs[ti].editor.line_ends.clear()
+            s.win_mgr.windows[wi].tabs[ti].editor.lex_checkpoints.clear()
             if s.win_mgr.windows[wi].tabs[ti].active_tab != .MarkdownDoc {
                 s.win_mgr.windows[wi].tabs[ti].md_history.clear()
+                if aggressive && !s.win_mgr.windows[wi].tabs[ti].md_dirty && !s.win_mgr.windows[wi].tabs[ti].editor.is_draft {
+                    s.win_mgr.windows[wi].tabs[ti].md_open_path = .None
+                    s.win_mgr.windows[wi].tabs[ti].md_title = ""
+                    s.win_mgr.windows[wi].tabs[ti].md_text = ""
+                    s.win_mgr.windows[wi].tabs[ti].md_saved_text = ""
+                    s.win_mgr.windows[wi].tabs[ti].editor.undo_entries.clear()
+                    s.win_mgr.windows[wi].tabs[ti].editor.undo_bytes = 0u64
+                }
             }
             for pi in 0u64..s.win_mgr.windows[wi].tabs[ti].panes.len() {
                 s.win_mgr.windows[wi].tabs[ti].panes[pi].dir_counts = Map.new()
@@ -636,33 +702,63 @@ pub fn mem_on_pressure(mut s: AppState, level: i32) {
     mem_release_overlay_buffers(mut s)
     mem_compact_inactive_tabs(mut s, true)
     devtools_trim_caches(mut s)
+    list_cols_on_memory_pressure(mut s, level >= 2)
+    if level >= 2 {
+        s.cloud.dir_cache.clear()
+    } else if s.cloud.dir_cache.len() > 4u64 {
+        let start = s.cloud.dir_cache.len() - 4u64
+        let kept_dirs: Vec<DirCacheEntry> = Vec.with_capacity(4u64)
+        for i in start..s.cloud.dir_cache.len() {
+            kept_dirs.push(s.cloud.dir_cache[i].clone())
+        }
+        s.cloud.dir_cache = move kept_dirs
+    }
+    cloud_trim_status_map_to_live(mut s)
     if level >= 2 {
         s.clean_candidates.clear()
         s.clean_scanned = false
         s.pkg_list.clear()
         s.pkg_scanned = false
+        pages_invalidate_pkg_cache(mut s)
         s.ai_snapshot = cp.core.AiAgentsSnapshot {}
+        s.ai_dashboard = cp.tools.AiDashboard {}
         s.ai_scanned = false
         s.image_failed = Map.new()
+        s.win_mgr.closed_tabs.clear()
+        s.db_tags_cache = .None
+        s.mem_cache.needs_native_trim_aggressive = true
     }
     s.mem_cache.needs_trim = true
     s.mem_cache.needs_malloc_trim = true
     s.mem_cache.needs_scene_trim = true
     s.mem_cache.needs_native_trim = true
+    s.mem_cache.needs_folder_views_trim = true
 }
 
 pub fn mem_flush_lifecycle(
     mut s: AppState,
     mut sh: ui.Window,
-) -> bool needs { ui.WindowHost, CpMacOs } {
+) -> bool needs { ui.WindowHost, CpMacOs, CpViews } {
     let pressure = CpMacOs.memory_pressure_take()
     if pressure > 0 {
         mem_on_pressure(mut s, pressure)
-        let _ = CpMacOs.trim_native_caches(if pressure >= 2 { 1 } else { 0 })
+        let agg = pressure >= 2
+        folder_views_on_memory_pressure(mut s, agg)
+        s.mem_cache.needs_folder_views_trim = false
+        let _ = CpMacOs.trim_native_caches(if agg { 1 } else { 0 })
         s.mem_cache.needs_native_trim = false
-    } else if s.mem_cache.needs_native_trim {
-        s.mem_cache.needs_native_trim = false
-        let _ = CpMacOs.trim_native_caches(0)
+        s.mem_cache.needs_native_trim_aggressive = false
+    } else if s.mem_cache.needs_native_trim || s.mem_cache.needs_folder_views_trim {
+        let agg = s.mem_cache.needs_native_trim_aggressive
+        if s.mem_cache.needs_folder_views_trim {
+            s.mem_cache.needs_folder_views_trim = false
+            folder_views_on_memory_pressure(mut s, agg)
+        }
+        if s.mem_cache.needs_native_trim {
+            s.mem_cache.needs_native_trim = false
+            s.mem_cache.needs_native_trim_aggressive = false
+            let _ = CpMacOs.trim_native_caches(if agg { 1 } else { 0 })
+        }
     }
 
     let (max_bytes, max_entries) = mem_image_budget(s.mem_cache.pressure_level)

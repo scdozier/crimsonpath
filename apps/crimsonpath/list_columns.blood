@@ -234,6 +234,7 @@ pub struct ListColumnsState {
     pub colmeta_inflight_mask: u32 = 0u32
     pub colmeta_inflight_paths: Vec<str> = []
     pub colmeta_requested_mask: Map<str, u32> = Map.new()
+    pub colmeta_last_scan_sig: str = ""
 
     // Smooth column divider drag state
     pub drag_active: bool = false
@@ -531,7 +532,14 @@ pub fn list_cols_meta_put(mut s: AppState, path: str, move meta: LazyColMeta) {
 }
 
 pub fn list_cols_on_memory_pressure(mut s: AppState, aggressive: bool) {
-    let limit = if aggressive { 128u64 } else { 384u64 }
+    if aggressive {
+        s.list_cols.meta_cache = Map.new()
+        s.list_cols.meta_order.clear()
+        s.list_cols.colmeta_requested_mask = Map.new()
+        s.list_cols.colmeta_last_scan_sig = ""
+        return
+    }
+    let limit = 384u64
     if s.list_cols.meta_order.len() > limit {
         let drop_n = s.list_cols.meta_order.len() - limit
         let kept: Vec<str> = Vec.with_capacity(limit)
@@ -850,7 +858,7 @@ pub fn list_cols_splice_expanded_children(
     }
 
     let sorted = list_cols_sort_entries(s, move children, s.panes[pane_idx].sort_key, s.panes[pane_idx].sort_asc)
-    let db_tags = store_all_tags(s.db_path)
+    let db_tags = store_all_tags_cached(mut s)
     for ci in 0u64..sorted.len() {
         sorted[ci].depth = pdepth + 1u64
         if sorted[ci].tags.is_empty() && db_tags.lookup(sorted[ci].path) is .Some(tags) {
@@ -1257,7 +1265,31 @@ priv fn lc_parse_i64(raw: str) -> i64 {
 
 // ---------- Native Runtime Flush (called from flush_cloud_runtime) ----------
 
+priv fn list_cols_scan_sig(s: AppState, mask: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_u64(mask.to_u64())
+    out.push_byte('|')
+    out.push_u64(s.active_pane_idx)
+    let cnt = active_pane_count(s)
+    for pi in 0u64..cnt {
+        let p = s.panes[pi]
+        out.push_byte('|')
+        out.push_str(p.path)
+        out.push_byte(':')
+        out.push_u64(p.entries.len())
+        out.push_byte(':')
+        out.push_i64(p.scroll_y.to_i64())
+        out.push_byte(':')
+        out.push_str(p.filter_text)
+    }
+    out.to_str() ?? ""
+}
+
 pub fn list_cols_flush_runtime(mut s: AppState, now_ns: i64) -> bool needs { std.sys.Fs, CpCloud } {
+    list_cols_flush_runtime_with_wake(mut s, now_ns, CLOUD_WAKE_EXPAND | CLOUD_WAKE_COLMETA)
+}
+
+pub fn list_cols_flush_runtime_with_wake(mut s: AppState, now_ns: i64, wake: i32) -> bool needs { std.sys.Fs, CpCloud } {
     let visual = false
     if now_ns > 0i64 {
         s.now_ns = now_ns
@@ -1279,8 +1311,8 @@ pub fn list_cols_flush_runtime(mut s: AppState, now_ns: i64) -> bool needs { std
         let _ = CpCloud.expand_start(s.list_cols.expand_gen, db.view_of(), if show_hidden { 1 } else { 0 })
     }
 
-    // 3. Poll ready async single-folder expand chunks
-    if s.list_cols.expand_inflight_gen != 0u64 {
+    // 3. Poll ready async single-folder expand chunks (only allocate buffer when wake fired)
+    if s.list_cols.expand_inflight_gen != 0u64 && (wake & CLOUD_WAKE_EXPAND) != 0 {
         let ebuf = std.Vec.zeroed_u8(65536u64)
         let loops: u64 = 0u64
         while loops < 16u64 {
@@ -1310,38 +1342,44 @@ pub fn list_cols_flush_runtime(mut s: AppState, now_ns: i64) -> bool needs { std
     // 4. Lazily schedule extra Finder column metadata ONLY for currently visible columns & onscreen rows
     let active_pi = s.active_pane_idx
     if s.active_tab == .Folder && s.list_cols.colmeta_inflight_gen == 0u64 {
-        let (needed_paths, needed_mask) = list_cols_collect_needed_lazy_paths(s, active_pi)
-        // The metadata cache is keyed by path, so one bounded batch also
-        // supplies dates for secondary panes without waiting for pane focus.
-        if needed_paths.len() < 96u64 && list_cols_visible_lazy_mask(s) != 0u32 {
-            for pi in 0u64..s.panes.len() {
-                if pi == active_pi || needed_paths.len() >= 96u64 { continue }
-                let (extra, mask) = list_cols_collect_needed_lazy_paths(s, pi)
-                needed_mask |= mask
-                for path in move extra {
-                    if needed_paths.len() >= 96u64 { break }
-                    if !needed_paths.contains(path) { needed_paths.push(move path) }
+        let visible_lazy = list_cols_visible_lazy_mask(s)
+        if visible_lazy != 0u32 {
+            let scan_sig = list_cols_scan_sig(s, visible_lazy)
+            if scan_sig != s.list_cols.colmeta_last_scan_sig {
+                s.list_cols.colmeta_last_scan_sig = scan_sig
+                let (needed_paths, needed_mask) = list_cols_collect_needed_lazy_paths(s, active_pi)
+                if needed_paths.len() < 96u64 {
+                    let vis_panes = active_pane_count(s)
+                    for pi in 0u64..vis_panes {
+                        if pi == active_pi || needed_paths.len() >= 96u64 { continue }
+                        let (extra, mask) = list_cols_collect_needed_lazy_paths(s, pi)
+                        needed_mask |= mask
+                        for path in move extra {
+                            if needed_paths.len() >= 96u64 { break }
+                            if !needed_paths.contains(path) { needed_paths.push(move path) }
+                        }
+                    }
+                }
+                if needed_mask != 0u32 && !needed_paths.is_empty() {
+                    s.list_cols.colmeta_gen += 1u64
+                    s.list_cols.colmeta_inflight_gen = s.list_cols.colmeta_gen
+                    s.list_cols.colmeta_inflight_mask = needed_mask
+                    s.list_cols.colmeta_inflight_paths = needed_paths.clone()
+                    s.list_cols.lazy_meta_batches_started += 1u64
+                    for np in needed_paths {
+                        let prev = s.list_cols.colmeta_requested_mask.lookup(np) ?? 0u32
+                        s.list_cols.colmeta_requested_mask.insert(np.clone(), prev | needed_mask)
+                    }
+                    let joined = std.text.join(needed_paths, "\n")
+                    let pb = std.bytes.of_str(joined)
+                    let _ = CpCloud.colmeta_start(s.list_cols.colmeta_gen, needed_mask, pb.view_of())
                 }
             }
         }
-        if needed_mask != 0u32 && !needed_paths.is_empty() {
-            s.list_cols.colmeta_gen += 1u64
-            s.list_cols.colmeta_inflight_gen = s.list_cols.colmeta_gen
-            s.list_cols.colmeta_inflight_mask = needed_mask
-            s.list_cols.colmeta_inflight_paths = needed_paths.clone()
-            s.list_cols.lazy_meta_batches_started += 1u64
-            for np in needed_paths {
-                let prev = s.list_cols.colmeta_requested_mask.lookup(np) ?? 0u32
-                s.list_cols.colmeta_requested_mask.insert(np.clone(), prev | needed_mask)
-            }
-            let joined = std.text.join(needed_paths, "\n")
-            let pb = std.bytes.of_str(joined)
-            let _ = CpCloud.colmeta_start(s.list_cols.colmeta_gen, needed_mask, pb.view_of())
-        }
     }
 
-    // 5. Poll ready lazy column metadata batches
-    if s.list_cols.colmeta_inflight_gen != 0u64 {
+    // 5. Poll ready lazy column metadata batches (only allocate buffer when wake fired)
+    if s.list_cols.colmeta_inflight_gen != 0u64 && (wake & CLOUD_WAKE_COLMETA) != 0 {
         let cbuf = std.Vec.zeroed_u8(65536u64)
         let received_any = false
         let colmeta_done = false
@@ -1715,20 +1753,20 @@ priv fn list_cols_draw_tags_cell(s: AppState, ent: cp.core.FsEntry, selected: bo
     }
 }
 
-pub fn list_cols_draw_row(
+pub fn list_cols_draw_row_with_sel(
     s: AppState,
     pane: PaneState,
     idx: u64,
     ent: cp.core.FsEntry,
     striped: bool,
+    selected: bool,
+    focused: bool,
     dir_springs: Map<str, f32>,
     row_h: f32,
     layout: ListColsLayout,
     mut v: ui.View<AppMsg>,
 ) {
     let th = s.theme
-    let selected = pane_is_selected(pane, ent.path)
-    let focused = is_active_window_focused(s)
     let sel_active = selected && focused
     let bg = appearance_list_row_bg(th, selected, striped, focused)
     let hov = appearance_list_row_hover_bg(th, selected, striped, focused)
@@ -1752,6 +1790,22 @@ pub fn list_cols_draw_row(
     } else {
         list_cols_draw_row_inner(s, pane, idx, ent, sel_active, row_st, layout, dir_springs, mut v)
     }
+}
+
+pub fn list_cols_draw_row(
+    s: AppState,
+    pane: PaneState,
+    idx: u64,
+    ent: cp.core.FsEntry,
+    striped: bool,
+    dir_springs: Map<str, f32>,
+    row_h: f32,
+    layout: ListColsLayout,
+    mut v: ui.View<AppMsg>,
+) {
+    let selected = pane_is_selected(pane, ent.path)
+    let focused = is_active_window_focused(s)
+    list_cols_draw_row_with_sel(s, pane, idx, ent, striped, selected, focused, dir_springs, row_h, layout, mut v)
 }
 
 priv fn list_cols_draw_row_inner(
@@ -1811,7 +1865,8 @@ priv fn list_cols_draw_row_inner(
                 }
                 .DateModified | .DateCreated | .DateAdded | .DateLastOpened => {
                     let ts = list_cols_date_timestamp(s, ent, col)
-                    let fit = list_date_to_width(ts, s.now_ns, s.local_tz, list_cols_text_width(layout, ci), mut v) { mut ctx, move label =>
+                    let cached_full = if col == .DateModified { ent.modified_str } else { "" }
+                    let fit = list_date_to_width_with_cached(ts, cached_full, s.now_ns, s.local_tz, list_cols_text_width(layout, ci), mut v) { mut ctx, move label =>
                         ctx.measure_text(label, ui.Font.sized(12.0, ui.FACE_REGULAR))
                     }
                     list_cols_draw_text_cell(mut v, th, ListColId.to_key(col), fit.text, pad, false, sel_active, .None)

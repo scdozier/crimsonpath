@@ -454,3 +454,27 @@ test "real created_ns, added_ns, and modified_ns are distinct and not conflated 
         assert plain[0].added_ns == 0i64
     }
 }
+
+test "list_directory_fast skips synchronous subfolder readdir item counting" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_fs_fast")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let sub = "${root}/sub"
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text("${sub}/a.txt", "a")?
+        std.sys.write_text("${root}/b.txt", "b")?
+
+        let fast = list_directory_fast(root, false, .Name, true, "")
+        assert fast.len() == 2u64
+        let saw_sub = false
+        for e in fast {
+            if e.name == "sub" {
+                saw_sub = true
+                assert e.is_dir
+                assert e.item_count.is_none()
+            }
+        }
+        assert saw_sub
+    }
+}

@@ -15,6 +15,7 @@ extern service CpGetInfo {
     fn sync_tags(json_bytes: [u8]) -> i32 = "cp_getinfo_sync_tags"
     fn open_paths(paths_bytes: [u8]) -> i32 = "cp_getinfo_open_paths"
     fn close_all() -> i32 = "cp_getinfo_close_all"
+    fn has_pending_event() -> i32 = "cp_getinfo_has_pending_event"
     fn poll_event(mut out_kind: i32, mut out_buf: [u8]) -> i32 = "cp_getinfo_poll_event"
     fn is_open_for(path_bytes: [u8]) -> i32 = "cp_getinfo_is_open_for"
     fn open_count() -> i32 = "cp_getinfo_open_count"
@@ -117,6 +118,14 @@ pub fn get_info_sync_native(mut s: AppState) needs { CpGetInfo } {
         s.get_info.last_appearance_mode = ap
     }
 
+    let has_windows_or_work = s.get_info.open_count > 0
+        || !s.get_info.pending_open_paths.is_empty()
+        || s.get_info.pending_close_all
+        || s.get_info.pending_capture.is_some()
+    if !has_windows_or_work {
+        return
+    }
+
     let tjson = get_info_build_tags_json(s)
     if tjson != s.get_info.last_tags_json {
         let tb = std.bytes.of_str(tjson)
@@ -168,7 +177,7 @@ pub fn get_info_drain_events(
     mut s: AppState,
     mut r: ui.app.Runner<WinId, AppMsg>,
 ) needs { std.sys.Fs, CpGetInfo, CpTags } {
-    if !s.get_info.native_ready { return }
+    if !s.get_info.native_ready || CpGetInfo.has_pending_event() == 0 { return }
     let buf = std.Vec.zeroed_u8(2048u64)
     let kind: i32 = 0
     let any_dirty = false

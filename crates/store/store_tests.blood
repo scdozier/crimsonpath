@@ -370,3 +370,52 @@ test "all tags returns every tagged path" {
         assert all.contains_str("/b") && !all.contains_str("/a")
     }
 }
+
+test "open_fast reuses initialized db for settings and tags without schema DDL" {
+    provide { std.sys.MemFs } {
+        let path = "/data/crimsonpath/fast/crimsonpath.db"
+        {
+            let s = CrimsonStore.open(path)?
+            defer { CrimsonStore.close(move s) }
+            s.save_settings(cp.core.AppSettings { dark_theme: false, last_folder: "/initial" })?
+            s.set_tags("/seed.txt", ["Blue"])?
+        }
+        {
+            let s = CrimsonStore.open_fast(path)?
+            defer { CrimsonStore.close(move s) }
+            let initial = s.load_settings()?
+            assert !initial.dark_theme && initial.last_folder == "/initial"
+
+            let updated = cp.core.AppSettings {
+                dark_theme: true,
+                show_hidden: true,
+                last_folder: "/fast-updated",
+                text_scale: 1.25,
+            }
+            s.save_settings(updated)?
+            assert s.load_settings()? == updated
+
+            s.set_tags("/alpha.txt", ["Red", "Work"])?
+            s.set_tags("/beta.txt", ["Green"])?
+            let tags = s.all_tags()?
+            assert tags.len() == 3u64
+            assert tags.contains_str("/seed.txt")
+            assert tags.contains_str("/alpha.txt")
+            assert tags.contains_str("/beta.txt")
+        }
+        {
+            let s = CrimsonStore.open_fast(path)?
+            defer { CrimsonStore.close(move s) }
+            let persisted = s.load_settings()?
+            assert persisted.dark_theme && persisted.show_hidden
+            assert persisted.last_folder == "/fast-updated" && persisted.text_scale == 1.25
+
+            s.set_tags("/beta.txt", [])?
+            let tags = s.all_tags()?
+            assert tags.len() == 2u64
+            assert tags.contains_str("/seed.txt") && tags.contains_str("/alpha.txt") && !tags.contains_str("/beta.txt")
+            let alpha = s.get_tags("/alpha.txt")?
+            assert alpha.len() == 2u64 && alpha[0] == "Red" && alpha[1] == "Work"
+        }
+    }
+}

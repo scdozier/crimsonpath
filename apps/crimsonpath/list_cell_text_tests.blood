@@ -144,3 +144,17 @@ test "header Name, date and right-aligned Size use the same inset and padding as
         }
     }
 }
+
+test "list_date_to_width_with_cached reuses preformatted date when wide and degrades when narrow" {
+    let tz = cp.core.LocalTimeZone.from_fixed_offset(0i64)
+    let ts: i64 = 1_767_000_000_000_000_000i64
+    let now: i64 = ts + 60_000_000_000i64
+    let dummy: u8 = 0u8
+    let wide = list_date_to_width_with_cached(ts, "Today at 9:20 AM", now, tz, 40.0, mut dummy, scalar_test_width)
+    assert wide.text == "Today at 9:20 AM"
+    assert wide.tooltip.is_empty()
+
+    let medium = list_date_to_width_with_cached(ts, "Today at 9:20 AM", now, tz, 8.0, mut dummy, scalar_test_width)
+    assert medium.text == "Today"
+    assert !medium.tooltip.is_empty()
+}

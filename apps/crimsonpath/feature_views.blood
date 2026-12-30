@@ -742,8 +742,12 @@ pub fn draw_ai_agents_view(s: AppState, mut v: ui.View<AppMsg>) {
         v.row("header", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             v.col("heading", ui.Box { gap: 3.0 }) { mut v =>
                 fv_text(mut v, "title", "AI Agents", t.text, 23.0, true)
-                let sub = if cards.is_empty() {
+                let sub = if s.ai_scanning && cards.is_empty() {
+                    "Scanning local AI coding agents off the UI thread…"
+                } else if cards.is_empty() {
                     "No local AI coding agents detected"
+                } else if s.ai_scanning {
+                    "${active_cards.len()} active in last 30d · refreshing…"
                 } else if active_cards.is_empty() {
                     "No activity in last 30d · ${older_cards.len()} older installed"
                 } else if older_cards.is_empty() {

@@ -20,6 +20,7 @@ extern service CpTags {
     fn read_nsurl_names(path: [u8], mut out_buf: [u8]) -> i32 = "cp_tags_read_nsurl_names"
     fn discover_sync(mut out_buf: [u8]) -> i32 = "cp_tags_discover_sync"
     fn discover_spotlight_start() -> i32 = "cp_tags_discover_spotlight_start"
+    fn discover_spotlight_state() -> i32 = "cp_tags_discover_spotlight_state"
     fn discover_spotlight_poll(mut out_buf: [u8]) -> i32 = "cp_tags_discover_spotlight_poll"
 }
 
@@ -549,10 +550,16 @@ pub fn tags_init_native_discovery(mut s: AppState, allow_spotlight: bool) needs 
 
 pub fn tags_drain_discovery(mut s: AppState) -> bool needs { std.sys.Fs, CpTags } {
     if !s.tag_ui.native_ready || s.tag_ui.spotlight_done { return false }
+    let st = CpTags.discover_spotlight_state()
+    if st == 0 { return false }
+    if st == 2 {
+        s.tag_ui.spotlight_done = true
+        return false
+    }
     let buf = std.Vec.zeroed_u8(16384u64)
     let rc = CpTags.discover_spotlight_poll(mut buf.view_of_mut())
+    s.tag_ui.spotlight_done = true
     if rc > 0 {
-        s.tag_ui.spotlight_done = true
         let raw = std.text.from_utf8_lossy(buf.view_of()[..rc.to_u64()])
         if tags_merge_discovered(mut s.settings, raw) {
             persist_settings(s)

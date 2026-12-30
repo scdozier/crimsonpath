@@ -11,11 +11,14 @@
 #import <stdatomic.h>
 #import <stdint.h>
 
-// Implemented in cp_macos.m / cp_drag.m
+// Implemented in cp_macos.m / cp_drag.m / cp_cloud.m / cp_views.m / cp_md.m
 extern void cp_macos_enqueue_external(int32_t kind);
 extern int32_t cp_macos_clear_bundle_size_cache(int32_t aggressive);
 extern void cp_macos_on_window_will_close(NSWindow *win);
 extern void cp_drag_on_window_will_close(NSWindow *win);
+extern void cp_cloud_on_memory_pressure(void);
+extern int32_t cp_views_trim_cache(int32_t aggressive);
+extern void cp_md_trim_caches(int32_t aggressive);
 
 // ObjC runtime autorelease pool push/pop for Blood's main event loop.
 extern void *objc_autoreleasePoolPush(void);
@@ -448,7 +451,11 @@ int32_t cp_macos_memory_init(void) {
             int prev = atomic_load(&g_mem_pressure_level);
             while (level > prev && !atomic_compare_exchange_weak(&g_mem_pressure_level, &prev, level)) {
             }
-            cp_macos_clear_bundle_size_cache(level >= 2 ? 1 : 0);
+            int32_t aggressive = (level >= 2) ? 1 : 0;
+            cp_macos_clear_bundle_size_cache(aggressive);
+            cp_views_trim_cache(aggressive);
+            cp_md_trim_caches(aggressive);
+            cp_cloud_on_memory_pressure();
             dispatch_async(dispatch_get_main_queue(), ^{
                 purge_all_idle_back_surfaces();
             });
@@ -470,11 +477,10 @@ int32_t cp_macos_malloc_trim(void) {
     return 1;
 }
 
-extern void cp_md_trim_caches(int32_t aggressive);
-
 int32_t cp_macos_trim_native_caches(int32_t aggressive) {
     @autoreleasepool {
         int32_t cleared = cp_macos_clear_bundle_size_cache(aggressive);
+        cleared += cp_views_trim_cache(aggressive);
         cp_md_trim_caches(aggressive);
         purge_all_idle_back_surfaces();
         if (aggressive) {

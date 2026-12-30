@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/attr.h>
 #include <sys/stat.h>
+#include <sys/vnode.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -66,7 +67,6 @@ enum {
 static int                 g_cloud_pipe[2] = { -1, -1 };
 static BOOL                g_cloud_inited = NO;
 static atomic_uint         g_wake_bits = 0u;
-static dispatch_source_t   g_mem_pressure_src = nil;
 
 static dispatch_queue_t    g_list_queue = nil;
 static dispatch_queue_t    g_meta_queue = nil;
@@ -494,22 +494,13 @@ int32_t cp_cloud_init(void) {
     g_thumb_sem     = dispatch_semaphore_create(2);
     g_icon_sem      = dispatch_semaphore_create(4);
 
-    g_mem_pressure_src = dispatch_source_create(
-        DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,
-        0,
-        DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
-        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)
-    );
-    if (g_mem_pressure_src != nil) {
-        dispatch_source_set_event_handler(g_mem_pressure_src, ^{
-            clear_internal_queues_on_pressure();
-            cloud_signal_wake(CLOUD_WAKE_MEMPRESSURE);
-        });
-        dispatch_resume(g_mem_pressure_src);
-    }
-
     g_cloud_inited = YES;
     return g_cloud_pipe[0];
+}
+
+void cp_cloud_on_memory_pressure(void) {
+    clear_internal_queues_on_pressure();
+    cloud_signal_wake(CLOUD_WAKE_MEMPRESSURE);
 }
 
 int32_t cp_cloud_poll_wake(void) {
@@ -532,6 +523,317 @@ int32_t cp_cloud_is_dataless(const uint8_t *path_bytes, size_t path_len) {
 
 // ---------- Phase 1: Async Directory Enumeration ----------
 
+static BOOL cloud_enumerate_dir_tsv(
+    const char      *cdir,
+    BOOL             wantHidden,
+    _Atomic uint64_t *gen_atomic,
+    uint64_t         gen,
+    NSMutableString *out,
+    BOOL            *outCanceled
+) {
+    if (outCanceled != NULL) *outCanceled = NO;
+    if (cdir == NULL || out == NULL) return NO;
+
+    BOOL fallback = NO;
+    int dirfd = open(cdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0) {
+        return NO;
+    }
+
+    const size_t bulkCap = 65536u;
+    uint8_t *bulkBuf = (uint8_t *)malloc(bulkCap);
+    if (bulkBuf == NULL) {
+        close(dirfd);
+        fallback = YES;
+    } else {
+        struct attrlist al;
+        memset(&al, 0, sizeof(al));
+        al.bitmapcount = ATTR_BIT_MAP_COUNT;
+        al.commonattr = ATTR_CMN_RETURNED_ATTRS
+                      | ATTR_CMN_NAME
+                      | ATTR_CMN_OBJTYPE
+                      | ATTR_CMN_CRTIME
+                      | ATTR_CMN_MODTIME
+                      | ATTR_CMN_FLAGS
+                      | ATTR_CMN_ADDEDTIME;
+        al.fileattr = ATTR_FILE_DATALENGTH;
+
+        char full[PATH_MAX];
+        char nm_stack[PATH_MAX];
+        int iter = 0;
+        BOOL gotAny = NO;
+        BOOL canceled = NO;
+
+        for (;;) {
+            if (atomic_load(gen_atomic) != gen) {
+                canceled = YES;
+                break;
+            }
+            int retcount = getattrlistbulk(dirfd, &al, bulkBuf, bulkCap, 0);
+            if (retcount < 0) {
+                if (errno == EINTR) continue;
+                if (!gotAny) {
+                    fallback = YES;
+                }
+                break;
+            }
+            if (retcount == 0) {
+                break;
+            }
+            gotAny = YES;
+
+            const uint8_t *entry_start = bulkBuf;
+            const uint8_t *buf_end = bulkBuf + bulkCap;
+            for (int i = 0; i < retcount; i++) {
+                if ((++iter & 127) == 0 && atomic_load(gen_atomic) != gen) {
+                    canceled = YES;
+                    break;
+                }
+                if ((size_t)(buf_end - entry_start) < sizeof(uint32_t)) {
+                    break;
+                }
+                uint32_t entry_len = 0u;
+                memcpy(&entry_len, entry_start, sizeof(uint32_t));
+                if (entry_len < sizeof(uint32_t) + sizeof(attribute_set_t)
+                    || (size_t)entry_len > (size_t)(buf_end - entry_start)) {
+                    break;
+                }
+                const uint8_t *entry_end = entry_start + entry_len;
+                const uint8_t *cursor = entry_start + sizeof(uint32_t);
+                entry_start = entry_end;
+
+                attribute_set_t returned;
+                memcpy(&returned, cursor, sizeof(attribute_set_t));
+                cursor += sizeof(attribute_set_t);
+
+                const char *nm_raw = NULL;
+                size_t nm_len = 0u;
+                size_t nm_alloc_len = 0u;
+                if ((returned.commonattr & ATTR_CMN_NAME) != 0u) {
+                    if ((size_t)(entry_end - cursor) < sizeof(attrreference_t)) continue;
+                    const uint8_t *name_ref_base = cursor;
+                    attrreference_t name_ref;
+                    memcpy(&name_ref, cursor, sizeof(attrreference_t));
+                    cursor += sizeof(attrreference_t);
+                    if (name_ref.attr_dataoffset >= 0
+                        && name_ref.attr_length > 0u
+                        && (size_t)name_ref.attr_dataoffset < (size_t)(entry_end - name_ref_base)) {
+                        const uint8_t *name_ptr = name_ref_base + name_ref.attr_dataoffset;
+                        if ((size_t)name_ref.attr_length <= (size_t)(entry_end - name_ptr)) {
+                            nm_raw = (const char *)name_ptr;
+                            nm_alloc_len = (size_t)name_ref.attr_length;
+                            nm_len = strnlen(nm_raw, nm_alloc_len);
+                        }
+                    }
+                }
+
+                fsobj_type_t objtype = VNON;
+                BOOL have_objtype = NO;
+                if ((returned.commonattr & ATTR_CMN_OBJTYPE) != 0u) {
+                    if ((size_t)(entry_end - cursor) < sizeof(fsobj_type_t)) continue;
+                    memcpy(&objtype, cursor, sizeof(fsobj_type_t));
+                    cursor += sizeof(fsobj_type_t);
+                    have_objtype = YES;
+                }
+
+                struct timespec crtime = { 0, 0 };
+                if ((returned.commonattr & ATTR_CMN_CRTIME) != 0u) {
+                    if ((size_t)(entry_end - cursor) < sizeof(struct timespec)) continue;
+                    memcpy(&crtime, cursor, sizeof(struct timespec));
+                    cursor += sizeof(struct timespec);
+                }
+
+                struct timespec modtime = { 0, 0 };
+                if ((returned.commonattr & ATTR_CMN_MODTIME) != 0u) {
+                    if ((size_t)(entry_end - cursor) < sizeof(struct timespec)) continue;
+                    memcpy(&modtime, cursor, sizeof(struct timespec));
+                    cursor += sizeof(struct timespec);
+                }
+
+                uint32_t st_flags = 0u;
+                if ((returned.commonattr & ATTR_CMN_FLAGS) != 0u) {
+                    if ((size_t)(entry_end - cursor) < sizeof(uint32_t)) continue;
+                    memcpy(&st_flags, cursor, sizeof(uint32_t));
+                    cursor += sizeof(uint32_t);
+                }
+
+                struct timespec addedtime = { 0, 0 };
+                if ((returned.commonattr & ATTR_CMN_ADDEDTIME) != 0u) {
+                    if ((size_t)(entry_end - cursor) < sizeof(struct timespec)) continue;
+                    memcpy(&addedtime, cursor, sizeof(struct timespec));
+                    cursor += sizeof(struct timespec);
+                }
+
+                off_t data_len = 0;
+                BOOL have_data_len = NO;
+                if ((returned.fileattr & ATTR_FILE_DATALENGTH) != 0u) {
+                    if ((size_t)(entry_end - cursor) < sizeof(off_t)) continue;
+                    memcpy(&data_len, cursor, sizeof(off_t));
+                    cursor += sizeof(off_t);
+                    have_data_len = YES;
+                }
+
+                if (nm_raw == NULL || nm_len == 0u) continue;
+                if ((nm_len == 1u && nm_raw[0] == '.')
+                    || (nm_len == 2u && nm_raw[0] == '.' && nm_raw[1] == '.')) {
+                    continue;
+                }
+                if (memchr(nm_raw, '\n', nm_len) != NULL || memchr(nm_raw, '\t', nm_len) != NULL) {
+                    continue;
+                }
+
+                const char *nm_cstr = nm_raw;
+                if (nm_len >= nm_alloc_len) {
+                    if (nm_len >= sizeof(nm_stack)) continue;
+                    memcpy(nm_stack, nm_raw, nm_len);
+                    nm_stack[nm_len] = '\0';
+                    nm_cstr = nm_stack;
+                }
+
+                BOOL is_hidden = (nm_cstr[0] == '.') || ((st_flags & UF_HIDDEN) != 0u);
+                if (!wantHidden && is_hidden) continue;
+
+                BOOL is_symlink = (objtype == VLNK);
+                BOOL is_raw_dir = (objtype == VDIR);
+                BOOL is_dataless = ((st_flags & SF_DATALESS) != 0u);
+                uint64_t size_bytes = is_raw_dir ? 0u : (data_len > 0 ? (uint64_t)data_len : 0u);
+                int64_t mtime_ns = cloud_timespec_to_ns(modtime);
+                int64_t birth_ns = cloud_timespec_to_ns(crtime);
+                int64_t added_ns = cloud_timespec_to_ns(addedtime);
+
+                if (!have_objtype || (objtype == VREG && !have_data_len)) {
+                    int n = snprintf(full, sizeof(full), "%s/%s", cdir, nm_cstr);
+                    if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+                    struct stat lst;
+                    if (lstat(full, &lst) != 0) continue;
+                    st_flags = lst.st_flags;
+                    is_hidden = (nm_cstr[0] == '.') || ((st_flags & UF_HIDDEN) != 0u);
+                    if (!wantHidden && is_hidden) continue;
+                    is_symlink = S_ISLNK(lst.st_mode);
+                    is_raw_dir = S_ISDIR(lst.st_mode);
+                    is_dataless = ((st_flags & SF_DATALESS) != 0u);
+                    size_bytes = is_raw_dir ? 0u : (lst.st_size > 0 ? (uint64_t)lst.st_size : 0u);
+                    mtime_ns = cloud_timespec_to_ns(lst.st_mtimespec);
+                    if (birth_ns == 0) birth_ns = cloud_timespec_to_ns(lst.st_birthtimespec);
+                }
+
+                if (is_symlink) {
+                    int n = snprintf(full, sizeof(full), "%s/%s", cdir, nm_cstr);
+                    if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+                    struct stat fst;
+                    if (stat(full, &fst) == 0) {
+                        is_raw_dir = S_ISDIR(fst.st_mode);
+                        if ((fst.st_flags & SF_DATALESS) != 0u) is_dataless = YES;
+                        size_bytes = is_raw_dir ? 0u : (fst.st_size > 0 ? (uint64_t)fst.st_size : 0u);
+                        mtime_ns = cloud_timespec_to_ns(fst.st_mtimespec);
+                        birth_ns = 0;
+                        added_ns = 0;
+                        cloud_read_crtime_addedtime(full, YES, &fst, &birth_ns, &added_ns);
+                    } else if (!have_data_len) {
+                        struct stat lst;
+                        if (lstat(full, &lst) == 0) {
+                            size_bytes = lst.st_size > 0 ? (uint64_t)lst.st_size : 0u;
+                        }
+                    }
+                }
+
+                uint32_t flags = (is_raw_dir ? 1u : 0u)
+                               | (is_symlink ? 2u : 0u)
+                               | (is_hidden ? 4u : 0u)
+                               | (is_dataless ? 8u : 0u);
+
+                NSString *nsName = [[NSString alloc] initWithBytes:nm_cstr length:nm_len encoding:NSUTF8StringEncoding];
+                if (nsName == nil) continue;
+                [out appendFormat:@"%u\t%llu\t%lld\t%lld\t%lld\t%@\n",
+                    flags,
+                    (unsigned long long)size_bytes,
+                    (long long)mtime_ns,
+                    (long long)birth_ns,
+                    (long long)added_ns,
+                    nsName];
+            }
+            if (canceled) break;
+        }
+
+        free(bulkBuf);
+        close(dirfd);
+
+        if (!fallback) {
+            if (outCanceled != NULL) *outCanceled = canceled;
+            return YES;
+        }
+    }
+
+    // Fallback for filesystems that do not support getattrlistbulk(2) (e.g., SMB/NFS).
+    DIR *d = opendir(cdir);
+    if (d == NULL) {
+        return NO;
+    }
+
+    char full[PATH_MAX];
+    struct dirent *de = NULL;
+    int iter = 0;
+    BOOL canceled = NO;
+
+    while ((de = readdir(d)) != NULL) {
+        if ((++iter & 127) == 0 && atomic_load(gen_atomic) != gen) {
+            canceled = YES;
+            break;
+        }
+        const char *nm = de->d_name;
+        if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) {
+            continue;
+        }
+        int n = snprintf(full, sizeof(full), "%s/%s", cdir, nm);
+        if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+
+        struct stat st;
+        if (lstat(full, &st) != 0) continue;
+
+        BOOL is_hidden = (nm[0] == '.') || ((st.st_flags & UF_HIDDEN) != 0u);
+        if (!wantHidden && is_hidden) continue;
+
+        BOOL is_symlink = S_ISLNK(st.st_mode);
+        BOOL is_dataless = ((st.st_flags & SF_DATALESS) != 0u);
+        BOOL is_raw_dir = S_ISDIR(st.st_mode);
+        struct stat eff = st;
+
+        if (is_symlink) {
+            struct stat fst;
+            if (stat(full, &fst) == 0) {
+                eff = fst;
+                is_raw_dir = S_ISDIR(fst.st_mode);
+                if ((fst.st_flags & SF_DATALESS) != 0u) is_dataless = YES;
+            }
+        }
+
+        uint64_t size_bytes = is_raw_dir ? 0u : (eff.st_size > 0 ? (uint64_t)eff.st_size : 0u);
+        int64_t mtime_ns = cloud_timespec_to_ns(eff.st_mtimespec);
+        int64_t birth_ns = 0;
+        int64_t added_ns = 0;
+        cloud_read_crtime_addedtime(full, is_symlink, &eff, &birth_ns, &added_ns);
+        uint32_t flags = (is_raw_dir ? 1u : 0u)
+                       | (is_symlink ? 2u : 0u)
+                       | (is_hidden ? 4u : 0u)
+                       | (is_dataless ? 8u : 0u);
+
+        NSString *nsName = [NSString stringWithUTF8String:nm];
+        if (nsName == nil) continue;
+        if ([nsName containsString:@"\n"] || [nsName containsString:@"\t"]) continue;
+        [out appendFormat:@"%u\t%llu\t%lld\t%lld\t%lld\t%@\n",
+            flags,
+            (unsigned long long)size_bytes,
+            (long long)mtime_ns,
+            (long long)birth_ns,
+            (long long)added_ns,
+            nsName];
+    }
+    closedir(d);
+
+    if (outCanceled != NULL) *outCanceled = canceled;
+    return YES;
+}
+
 int32_t cp_cloud_list_start(uint64_t gen, const uint8_t *dir_bytes, size_t dir_len, int32_t show_hidden) {
     @autoreleasepool {
         if (!g_cloud_inited) (void)cp_cloud_init();
@@ -546,8 +848,10 @@ int32_t cp_cloud_list_start(uint64_t gen, const uint8_t *dir_bytes, size_t dir_l
                 if (atomic_load(&g_list_gen) != gen) return;
                 const char *cdir = [dirCopy fileSystemRepresentation];
                 if (cdir == NULL) return;
-                DIR *d = opendir(cdir);
-                if (d == NULL) {
+
+                NSMutableString *out = [NSMutableString stringWithCapacity:8192u];
+                BOOL canceled = NO;
+                if (!cloud_enumerate_dir_tsv(cdir, wantHidden, &g_list_gen, gen, out, &canceled)) {
                     pthread_mutex_lock(&g_list_lock);
                     if (atomic_load(&g_list_gen) == gen) {
                         g_list_ready_gen = gen;
@@ -558,69 +862,6 @@ int32_t cp_cloud_list_start(uint64_t gen, const uint8_t *dir_bytes, size_t dir_l
                     cloud_signal_wake(CLOUD_WAKE_LIST);
                     return;
                 }
-
-                NSMutableData *out = [NSMutableData dataWithCapacity:8192u];
-                char full[PATH_MAX];
-                char lineBuf[PATH_MAX + 128];
-                struct dirent *de = NULL;
-                int iter = 0;
-                BOOL canceled = NO;
-
-                while ((de = readdir(d)) != NULL) {
-                    if ((++iter & 127) == 0 && atomic_load(&g_list_gen) != gen) {
-                        canceled = YES;
-                        break;
-                    }
-                    const char *nm = de->d_name;
-                    if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) {
-                        continue;
-                    }
-                    if (strchr(nm, '\n') != NULL || strchr(nm, '\t') != NULL) continue;
-                    int n = snprintf(full, sizeof(full), "%s/%s", cdir, nm);
-                    if (n <= 0 || (size_t)n >= sizeof(full)) continue;
-
-                    struct stat st;
-                    if (lstat(full, &st) != 0) continue;
-
-                    BOOL is_hidden = (nm[0] == '.') || ((st.st_flags & UF_HIDDEN) != 0u);
-                    if (!wantHidden && is_hidden) continue;
-
-                    BOOL is_symlink = S_ISLNK(st.st_mode);
-                    BOOL is_dataless = ((st.st_flags & SF_DATALESS) != 0u);
-                    BOOL is_raw_dir = S_ISDIR(st.st_mode);
-                    struct stat eff = st;
-
-                    if (is_symlink) {
-                        struct stat fst;
-                        if (stat(full, &fst) == 0) {
-                            eff = fst;
-                            is_raw_dir = S_ISDIR(fst.st_mode);
-                            if ((fst.st_flags & SF_DATALESS) != 0u) is_dataless = YES;
-                        }
-                    }
-
-                    uint64_t size_bytes = is_raw_dir ? 0u : (eff.st_size > 0 ? (uint64_t)eff.st_size : 0u);
-                    int64_t mtime_ns = cloud_timespec_to_ns(eff.st_mtimespec);
-                    int64_t birth_ns = 0;
-                    int64_t added_ns = 0;
-                    cloud_read_crtime_addedtime(full, is_symlink, &eff, &birth_ns, &added_ns);
-                    uint32_t flags = (is_raw_dir ? 1u : 0u)
-                                   | (is_symlink ? 2u : 0u)
-                                   | (is_hidden ? 4u : 0u)
-                                   | (is_dataless ? 8u : 0u);
-
-                    int ln = snprintf(lineBuf, sizeof(lineBuf), "%u\t%llu\t%lld\t%lld\t%lld\t%s\n",
-                        flags,
-                        (unsigned long long)size_bytes,
-                        (long long)mtime_ns,
-                        (long long)birth_ns,
-                        (long long)added_ns,
-                        nm);
-                    if (ln > 0 && (size_t)ln < sizeof(lineBuf)) {
-                        [out appendBytes:lineBuf length:(size_t)ln];
-                    }
-                }
-                closedir(d);
 
                 if (canceled || atomic_load(&g_list_gen) != gen) return;
                 pthread_mutex_lock(&g_list_lock);
@@ -2226,8 +2467,10 @@ int32_t cp_cloud_expand_start(uint64_t gen, const uint8_t *dir_bytes, size_t dir
                 if (atomic_load(&g_expand_gen) != gen) return;
                 const char *cdir = [dirCopy fileSystemRepresentation];
                 if (cdir == NULL) return;
-                DIR *d = opendir(cdir);
-                if (d == NULL) {
+
+                NSMutableString *out = [NSMutableString stringWithCapacity:4096u];
+                BOOL canceled = NO;
+                if (!cloud_enumerate_dir_tsv(cdir, wantHidden, &g_expand_gen, gen, out, &canceled)) {
                     pthread_mutex_lock(&g_expand_lock);
                     if (atomic_load(&g_expand_gen) == gen) {
                         g_expand_ready_gen = gen;
@@ -2238,69 +2481,6 @@ int32_t cp_cloud_expand_start(uint64_t gen, const uint8_t *dir_bytes, size_t dir
                     cloud_signal_wake(CLOUD_WAKE_EXPAND);
                     return;
                 }
-
-                NSMutableData *out = [NSMutableData dataWithCapacity:4096u];
-                char full[PATH_MAX];
-                char lineBuf[PATH_MAX + 128];
-                struct dirent *de = NULL;
-                int iter = 0;
-                BOOL canceled = NO;
-
-                while ((de = readdir(d)) != NULL) {
-                    if ((++iter & 127) == 0 && atomic_load(&g_expand_gen) != gen) {
-                        canceled = YES;
-                        break;
-                    }
-                    const char *nm = de->d_name;
-                    if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) {
-                        continue;
-                    }
-                    if (strchr(nm, '\n') != NULL || strchr(nm, '\t') != NULL) continue;
-                    int n = snprintf(full, sizeof(full), "%s/%s", cdir, nm);
-                    if (n <= 0 || (size_t)n >= sizeof(full)) continue;
-
-                    struct stat st;
-                    if (lstat(full, &st) != 0) continue;
-
-                    BOOL is_hidden = (nm[0] == '.') || ((st.st_flags & UF_HIDDEN) != 0u);
-                    if (!wantHidden && is_hidden) continue;
-
-                    BOOL is_symlink = S_ISLNK(st.st_mode);
-                    BOOL is_dataless = ((st.st_flags & SF_DATALESS) != 0u);
-                    BOOL is_raw_dir = S_ISDIR(st.st_mode);
-                    struct stat eff = st;
-
-                    if (is_symlink) {
-                        struct stat fst;
-                        if (stat(full, &fst) == 0) {
-                            eff = fst;
-                            is_raw_dir = S_ISDIR(fst.st_mode);
-                            if ((fst.st_flags & SF_DATALESS) != 0u) is_dataless = YES;
-                        }
-                    }
-
-                    uint64_t size_bytes = is_raw_dir ? 0u : (eff.st_size > 0 ? (uint64_t)eff.st_size : 0u);
-                    int64_t mtime_ns = cloud_timespec_to_ns(eff.st_mtimespec);
-                    int64_t birth_ns = 0;
-                    int64_t added_ns = 0;
-                    cloud_read_crtime_addedtime(full, is_symlink, &eff, &birth_ns, &added_ns);
-                    uint32_t flags = (is_raw_dir ? 1u : 0u)
-                                   | (is_symlink ? 2u : 0u)
-                                   | (is_hidden ? 4u : 0u)
-                                   | (is_dataless ? 8u : 0u);
-
-                    int ln = snprintf(lineBuf, sizeof(lineBuf), "%u\t%llu\t%lld\t%lld\t%lld\t%s\n",
-                        flags,
-                        (unsigned long long)size_bytes,
-                        (long long)mtime_ns,
-                        (long long)birth_ns,
-                        (long long)added_ns,
-                        nm);
-                    if (ln > 0 && (size_t)ln < sizeof(lineBuf)) {
-                        [out appendBytes:lineBuf length:(size_t)ln];
-                    }
-                }
-                closedir(d);
 
                 if (canceled || atomic_load(&g_expand_gen) != gen) return;
                 pthread_mutex_lock(&g_expand_lock);

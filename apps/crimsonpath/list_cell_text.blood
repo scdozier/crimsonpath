@@ -6,68 +6,115 @@ pub struct ListCellText {
 }
 
 /// Pick whole date strings by measured width, never an abbreviated time.
-pub fn list_date_to_width<M>(
-    ts_ns: i64, now_ns: i64, tz: cp.core.LocalTimeZone, width: f32,
+/// Uses `cached_full` first when non-empty and `ts_ns > 0`, skipping timezone lookup
+/// and date formatting completely on the common case where the full date fits.
+pub fn list_date_to_width_with_cached<M>(
+    ts_ns: i64, cached_full: str, now_ns: i64, tz: cp.core.LocalTimeZone, width: f32,
     mut ctx: M, measure: |mut M, move str| -> f32,
 ) -> ListCellText {
     if ts_ns <= 0i64 {
         return ListCellText { text: if measure(mut ctx, "--") <= width { "--" } else { "" } }
     }
-    let full = cp.core.format_finder_date_ns_in_tz(ts_ns, now_ns, tz)
-    if measure(mut ctx, full.clone()) <= width {
-        return ListCellText { text: full }
+    if !cached_full.is_empty() && measure(mut ctx, cached_full.clone()) <= width {
+        return ListCellText { text: cached_full.clone() }
     }
-    let absolute = cp.core.format_finder_date_ns_in_tz(ts_ns, 0i64, tz)
-    let day = if full.starts_with("Today ") {
+    let ts_off = tz.offset_at(ts_ns)
+    let full = if !cached_full.is_empty() {
+        cached_full.clone()
+    } else {
+        let now_off = if now_ns > 0i64 { tz.offset_at(now_ns) } else { ts_off }
+        let formatted = cp.core.format_finder_date_ns_with_offset(ts_ns, now_ns, ts_off, now_off)
+        if measure(mut ctx, formatted.clone()) <= width {
+            return ListCellText { text: formatted }
+        }
+        formatted
+    }
+    let is_today = full.starts_with("Today ")
+    let is_yesterday = !is_today && full.starts_with("Yesterday ")
+    let day = if is_today {
         "Today"
-    } else if full.starts_with("Yesterday ") {
+    } else if is_yesterday {
         "Yesterday"
     } else {
-        cp.core.format_date_ns_in_tz(ts_ns, tz)
+        cp.core.format_date_ns_with_offset(ts_ns, ts_off)
     }
     if measure(mut ctx, day.clone()) <= width {
+        let absolute = if cached_full.is_empty() && !is_today && !is_yesterday {
+            full
+        } else {
+            cp.core.format_finder_date_ns_with_offset(ts_ns, 0i64, ts_off, ts_off)
+        }
         return ListCellText { text: day, tooltip: absolute }
     }
-    let date = std.time.at_offset(std.time.Timestamp { ns: ts_ns }, tz.offset_at(ts_ns)).date
+    let date = std.time.at_offset(std.time.Timestamp { ns: ts_ns }, ts_off).date
     let year = date.year % 100i32
     let yy = if year < 10i32 { "0${year}" } else { "${year}" }
-    let month = std.time.month_short(date.month)
     let short = "${date.month.to_u64()}/${date.day.to_u64()}/${yy}"
-    let month_day = "${month} ${date.day.to_u64()}"
-    let text = if measure(mut ctx, short.clone()) <= width { short }
-        else if measure(mut ctx, month_day.clone()) <= width { month_day }
-        else if measure(mut ctx, "--") <= width { "--" }
-        else { "" }
+    let text = if measure(mut ctx, short.clone()) <= width {
+        short
+    } else {
+        let month = std.time.month_short(date.month)
+        let month_day = "${month} ${date.day.to_u64()}"
+        if measure(mut ctx, month_day.clone()) <= width {
+            month_day
+        } else if measure(mut ctx, "--") <= width {
+            "--"
+        } else {
+            ""
+        }
+    }
+    let absolute = if cached_full.is_empty() && !is_today && !is_yesterday {
+        full
+    } else {
+        cp.core.format_finder_date_ns_with_offset(ts_ns, 0i64, ts_off, ts_off)
+    }
     ListCellText { text, tooltip: absolute }
+}
+
+/// Pick whole date strings by measured width, never an abbreviated time.
+pub fn list_date_to_width<M>(
+    ts_ns: i64, now_ns: i64, tz: cp.core.LocalTimeZone, width: f32,
+    mut ctx: M, measure: |mut M, move str| -> f32,
+) -> ListCellText {
+    list_date_to_width_with_cached(ts_ns, "", now_ns, tz, width, mut ctx, measure)
 }
 
 /// Keep both ends of a filename and its complete final extension when it fits.
 /// A leading dot alone is not an extension. All slice offsets are scalar boundaries.
 pub fn middle_truncate_to_width<M>(name: str, width: f32, mut ctx: M, measure: |mut M, move str| -> f32) -> str {
+    let n = name.len()
+    if n == 0u64 {
+        return ""
+    }
     if measure(mut ctx, name.clone()) <= width {
         return name.clone()
     }
     if measure(mut ctx, "…") > width {
         return ""
     }
-    let offsets: Vec<u64> = []
-    let ext_start = name.len()
-    for i in 0u64..name.len() {
+    let offsets: Vec<u64> = Vec.with_capacity(n + 1u64)
+    let ext_start = n
+    let stem: u64 = 0u64
+    let has_ext = false
+    for i in 0u64..n {
         if name.is_char_boundary(i) {
-            if i > 0u64 && i + 1u64 < name.len() && name.byte(i) == '.' { ext_start = i }
+            if i > 0u64 && i + 1u64 < n && name.byte(i) == '.' {
+                ext_start = i
+                stem = offsets.len()
+                has_ext = true
+            }
             offsets.push(i)
         }
     }
-    offsets.push(name.len())
-    let stem = offsets.len() - 1u64
-    for i in 0u64..stem {
-        if offsets[i] == ext_start {
-            stem = i
-            break
-        }
+    if !has_ext {
+        stem = offsets.len()
     }
-    if measure(mut ctx, "…${name[ext_start..]}") > width {
-        return "…"
+    offsets.push(n)
+    if ext_start < n {
+        let ext_v: view str = name[ext_start..]
+        if measure(mut ctx, "…${ext_v}") > width {
+            return "…"
+        }
     }
     let best_prefix = 0u64
     let best_suffix = ext_start
@@ -77,7 +124,9 @@ pub fn middle_truncate_to_width<M>(name: str, width: f32, mut ctx: M, measure: |
         let kept = low + (high - low) / 2u64
         let prefix = offsets[(kept + 1u64) / 2u64]
         let suffix = offsets[stem - kept / 2u64]
-        if measure(mut ctx, "${name[..prefix]}…${name[suffix..]}") <= width {
+        let pre_v: view str = name[..prefix]
+        let suf_v: view str = name[suffix..]
+        if measure(mut ctx, "${pre_v}…${suf_v}") <= width {
             best_prefix = prefix
             best_suffix = suffix
             low = kept + 1u64
@@ -85,5 +134,12 @@ pub fn middle_truncate_to_width<M>(name: str, width: f32, mut ctx: M, measure: |
             high = kept - 1u64
         }
     }
-    "${name[..best_prefix]}…${name[best_suffix..]}"
+    if best_prefix == 0u64 {
+        let suf_v: view str = name[best_suffix..]
+        "…${suf_v}"
+    } else {
+        let pre_v: view str = name[..best_prefix]
+        let suf_v: view str = name[best_suffix..]
+        "${pre_v}…${suf_v}"
+    }
 }

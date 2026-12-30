@@ -214,6 +214,7 @@ pub struct CloudRuntime {
     pub meta_inflight_gen: u64 = 0u64
     pub meta_pane_idx: u64 = 0u64
     pub meta_paths: Vec<str> = []
+    pub meta_received_max: u64 = 0u64
     pub pending_meta_start: Option<u64> = .None
 
     pub thumb_gen: u64 = 0u64
@@ -224,6 +225,7 @@ pub struct CloudRuntime {
     pub icon_gen: u64 = 0u64
     pub icon_gen_synced: u64 = 0u64
     pub icons_requested: Map<str, u32> = Map.new()
+    pub last_art_scan_sig: str = ""
 
     pub inspector_gen: u64 = 0u64
     pub inspector_loading: bool = false
@@ -887,15 +889,18 @@ priv fn finalize_async_dir_list(mut s: AppState, pane_idx: u64, dir: str, move e
         final_entries = expand_rows(final_entries, s.panes[pane_idx].expanded_dirs, s.settings.show_hidden, s.panes[pane_idx].sort_key, s.panes[pane_idx].sort_asc, 0u64, mut visited)
     }
 
-    // Preserve still-valid selections
+    // Preserve still-valid selections in O(N + S) using a Set
+    let sel_set: Set<str> = Set.new()
+    for old_sel in s.panes[pane_idx].selected_paths {
+        sel_set.insert(old_sel.clone())
+    }
     let next_sel: Vec<str> = []
     let next_anchor: Option<u64> = .None
-    for old_sel in s.panes[pane_idx].selected_paths {
+    if !sel_set.is_empty() {
         for ei in 0u64..final_entries.len() {
-            if final_entries[ei].path == old_sel {
-                next_sel.push(old_sel.clone())
+            if sel_set.contains(final_entries[ei].path) {
+                next_sel.push(final_entries[ei].path.clone())
                 next_anchor = .Some(ei)
-                break
             }
         }
     }
@@ -1273,8 +1278,8 @@ pub fn flush_cloud_runtime(
         let _ = CpCloud.list_start(s.cloud.list_gen, db.view_of(), if show_hidden { 1 } else { 0 })
     }
 
-    // 3. Poll ready async directory listing chunks
-    if s.cloud.list_inflight_gen != 0u64 {
+    // 3. Poll ready async directory listing chunks (only allocate buffer when wake fired)
+    if s.cloud.list_inflight_gen != 0u64 && (wake & CLOUD_WAKE_LIST) != 0 {
         let lbuf = std.Vec.zeroed_u8(65536u64)
         let loops: u64 = 0u64
         while loops < 16u64 {
@@ -1304,17 +1309,31 @@ pub fn flush_cloud_runtime(
         }
     }
 
-    // 4. Start pending Phase 2 async metadata + iCloud status enrichment
+    // 4. Start pending Phase 2 async metadata + iCloud status enrichment (visible rows prioritized first!)
     if std.mem.take(mut s.cloud.pending_meta_start) is .Some(pane_idx) {
         if pane_idx < s.panes.len() && !s.panes[pane_idx].entries.is_empty() {
-            let cap = std.num.min(s.panes[pane_idx].entries.len(), 512u64)
+            let total = s.panes[pane_idx].entries.len()
+            let cap = std.num.min(total, 512u64)
             let paths: Vec<str> = Vec.with_capacity(cap)
-            for i in 0u64..cap {
-                paths.push(s.panes[pane_idx].entries[i].path.clone())
+            let added: Set<u64> = Set.new()
+            let vis = browser_pane_visible_indices(s, pane_idx)
+            for ei in vis {
+                if paths.len() >= cap { break }
+                if ei < total && !added.contains(ei) {
+                    added.insert(ei)
+                    paths.push(s.panes[pane_idx].entries[ei].path.clone())
+                }
+            }
+            for i in 0u64..total {
+                if paths.len() >= cap { break }
+                if !added.contains(i) {
+                    paths.push(s.panes[pane_idx].entries[i].path.clone())
+                }
             }
             s.cloud.meta_inflight_gen = s.cloud.meta_gen
             s.cloud.meta_pane_idx = pane_idx
             s.cloud.meta_paths = paths.clone()
+            s.cloud.meta_received_max = 0u64
             let joined = std.text.join(paths, "\n")
             let pb = std.bytes.of_str(joined)
             let is_cd = if is_cloud_location(s.panes[pane_idx].path) { 1 } else { 0 }
@@ -1322,8 +1341,8 @@ pub fn flush_cloud_runtime(
         }
     }
 
-    // 5. Poll Phase 2 async metadata + iCloud status batches (up to 4 batches per frame)
-    if s.cloud.meta_inflight_gen != 0u64 {
+    // 5. Poll Phase 2 async metadata + iCloud status batches (up to 4 batches per frame; only allocate on wake)
+    if s.cloud.meta_inflight_gen != 0u64 && (wake & CLOUD_WAKE_META) != 0 {
         let mbuf = std.Vec.zeroed_u8(65536u64)
         let meta_done = false
         let meta_pidx = s.cloud.meta_pane_idx
@@ -1349,6 +1368,9 @@ pub fn flush_cloud_runtime(
                 let ei_opt: Option<u64> = try std.num.parse_u64(cols[0])
                 let .Some(ei) = ei_opt else { continue }
                 if ei >= s.cloud.meta_paths.len() { continue }
+                if ei + 1u64 > s.cloud.meta_received_max {
+                    s.cloud.meta_received_max = ei + 1u64
+                }
                 let target_path = s.cloud.meta_paths[ei]
                 // Find entry (usually at index ei, fallback scan if sorted/changed)
                 let match_ix: Option<u64> = if ei < s.panes[pidx].entries.len() && s.panes[pidx].entries[ei].path == target_path {
@@ -1440,8 +1462,8 @@ pub fn flush_cloud_runtime(
         }
     }
 
-    // 6. Poll live NSMetadataQuery incremental per-item cloud status updates (no full reload!)
-    if !s.cloud.watched_cloud_dir.is_empty() || (wake & CLOUD_WAKE_LIVE_STATUS) != 0 {
+    // 6. Poll live NSMetadataQuery incremental per-item cloud status updates (only allocate on wake)
+    if (wake & CLOUD_WAKE_LIVE_STATUS) != 0 {
         let live_buf = std.Vec.zeroed_u8(16384u64)
         let lrc = CpCloud.poll_live_status(mut live_buf.view_of_mut())
         if lrc > 0 {
@@ -1492,10 +1514,12 @@ pub fn flush_cloud_runtime(
     // 7. Sync native cancellation generations before polling/queuing so stale-gen ring items are purged immediately.
     if s.cloud.thumb_gen != s.cloud.thumb_gen_synced {
         s.cloud.thumb_gen_synced = s.cloud.thumb_gen
+        s.cloud.last_art_scan_sig = ""
         let _ = CpCloud.thumb_cancel(s.cloud.thumb_gen)
     }
     if s.cloud.icon_gen != s.cloud.icon_gen_synced {
         s.cloud.icon_gen_synced = s.cloud.icon_gen
+        s.cloud.last_art_scan_sig = ""
         let _ = CpCloud.icon_cancel(s.cloud.icon_gen)
     }
 
@@ -1523,6 +1547,7 @@ pub fn flush_cloud_runtime(
                 if cloud_apply_thumb_result(mut s, mut sh, out_gen, out_id, key, img_buf.view_of()[..rgba_len], tw, th) {
                     visual = true
                 }
+                s.cloud.last_art_scan_sig = ""
             }
         }
 
@@ -1556,6 +1581,7 @@ pub fn flush_cloud_runtime(
                 } else {
                     s.image_failed.insert(key, true)
                 }
+                s.cloud.last_art_scan_sig = ""
             }
         }
     }
@@ -1581,7 +1607,7 @@ pub fn flush_cloud_runtime(
         }
     }
 
-    // 10. Start & poll async cloud-safe Inspector preview
+    // 10. Start & poll async cloud-safe Inspector preview (only allocate 579 KiB when wake fired!)
     if std.mem.take(mut s.cloud.pending_inspector_req) is .Some((igen, ipath)) {
         if igen == s.cloud.inspector_gen && ipath == s.inspector_path {
             let pb = std.bytes.of_str(ipath)
@@ -1590,7 +1616,7 @@ pub fn flush_cloud_runtime(
             let _ = CpCloud.inspector_request(igen, pb.view_of(), insp_max, scale)
         }
     }
-    if s.cloud.inspector_loading {
+    if s.cloud.inspector_loading && (wake & CLOUD_WAKE_INSPECTOR) != 0 {
         let pbuf = std.Vec.zeroed_u8(384u64 * 384u64 * 4u64 + 1024u64)
         let txt_buf = std.Vec.zeroed_u8(2048u64)
         let out_gen: u64 = 0u64
@@ -1678,12 +1704,12 @@ pub fn flush_cloud_runtime(
         let _ = CpCloud.share_item(pb.view_of(), sx, sy)
     }
 
-    if list_cols_flush_runtime(mut s, std.time.wall_ns()) {
+    if list_cols_flush_runtime_with_wake(mut s, std.time.wall_ns(), wake) {
         visual = true
     }
 
     // Ensure progress rings exist for any active mock transfers in QA/stand-in mode
-    if s.active_pane_idx < s.panes.len() {
+    if s.cloud.mock_mode && s.active_pane_idx < s.panes.len() {
         for ent in s.panes[s.active_pane_idx].entries {
             let cs = cloud_state_for(s, ent.path)
             if cs.status == .Downloading || cs.status == .Uploading {

@@ -704,11 +704,16 @@ pub fn copy_jobs_flush_and_drain(mut s: AppState) -> bool needs { std.sys.Fs, st
         return true
     }
 
+    let had_reqs = !s.copy_jobs.pending_requests.is_empty()
     let reqs = std.mem.take(mut s.copy_jobs.pending_requests)
     for req in reqs {
         let is_move = req.kind == COPY_JOB_MOVE
         let is_dup = req.kind == COPY_JOB_DUPLICATE
         copy_jobs_enqueue_with_conflicts(mut s, req.srcs, req.dest_dir, is_move, is_dup, req.force_cross_vol)
+    }
+
+    if !had_reqs && !s.copy_jobs.active && !s.copy_jobs.panel_visible && s.copy_jobs.in_flight_dsts.is_empty() && !s.copy_jobs.close_warn_open {
+        return visual_changed
     }
 
     let prog = CopyProgressC {}

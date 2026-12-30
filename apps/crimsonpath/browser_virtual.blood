@@ -653,6 +653,11 @@ pub fn browser_draw_virtual_items(
     let is_list = pane.view_mode == .List
     let (_, viewport_h) = browser_pane_viewport(s, idx)
     let layout = list_cols_layout(s, width, if is_list { LIST_COL_INSET } else { LIST_GROUP_INSET })
+    let sel_set: Set<str> = Set.new()
+    for sp in pane.selected_paths {
+        sel_set.insert(sp.clone())
+    }
+    let win_focused = is_active_window_focused(s)
     if is_list {
         let dir_springs = list_cols_sample_dir_springs(s, pane, idx, entries, viewport_h, mut v)
         let any_dir_animating = !s.list_cols.closing_dirs.is_empty()
@@ -679,7 +684,8 @@ pub fn browser_draw_virtual_items(
             v.list("items", list_box, at) { mut v =>
                 for ri in first..end {
                     let ei = entries[ri]
-                    browser_list_row_animated(s, pane, idx, pane.entries[ei], ri % 2u64 == 1u64, dir_springs, VLIST_ROW_H, layout, mut v)
+                    let ent = pane.entries[ei]
+                    browser_list_row_animated_fast(s, pane, idx, ent, ri % 2u64 == 1u64, sel_set.contains(ent.path), win_focused, dir_springs, VLIST_ROW_H, layout, mut v)
                 }
             }
             v.on_input { move ev =>
@@ -700,7 +706,8 @@ pub fn browser_draw_virtual_items(
                 let item = rows[ri]
                 match item.row {
                     .ListEntry { entry_idx, striped } => {
-                        browser_list_row_animated(s, pane, idx, pane.entries[entry_idx], striped, dir_springs, item.height, layout, mut v)
+                        let ent = pane.entries[entry_idx]
+                        browser_list_row_animated_fast(s, pane, idx, ent, striped, sel_set.contains(ent.path), win_focused, dir_springs, item.height, layout, mut v)
                     }
                     _ => ()
                 }

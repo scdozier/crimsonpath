@@ -52,6 +52,7 @@ pub struct SpringOrigin {
 pub struct DragState {
     pub spring_origin: Option<SpringOrigin> = .None
     pub last_synced_sig: Map<i32, str> = Map.new()
+    pub last_state_sig: Map<i32, str> = Map.new()
     pub conflict_override: Option<ConflictResolution> = .None
     pub last_drop_summary: str = ""
 }
@@ -72,6 +73,7 @@ pub enum DragMsg {
 
 extern service CpDrag {
     fn has_pending_start() -> i32 = "cp_drag_has_pending_start"
+    fn has_pending_action() -> i32 = "cp_drag_has_pending_action"
     fn run_session(box_id: u64, dark_theme: i32) -> i32 = "cp_drag_run_session"
     fn set_targets(cg_wid: i32, data: [u8]) -> i32 = "cp_drag_set_targets"
     fn take_action(
@@ -942,6 +944,64 @@ pub fn drag_collect_window_targets(s: AppState, scene: ui.Scene<AppMsg>) -> str 
 
 // ---- Syncing targets, draining drag actions, and live modal drag session pump ----
 
+pub fn drag_prune_closed_window(mut s: AppState, cg_wid: i32) {
+    if cg_wid > 0 {
+        let _ = s.drag.last_synced_sig.remove(cg_wid)
+        let _ = s.drag.last_state_sig.remove(cg_wid)
+    }
+}
+
+priv fn drag_window_state_sig(s: AppState, wi: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_i64(s.win_w.to_i64())
+    out.push_byte('x')
+    out.push_i64(s.win_h.to_i64())
+    out.push_byte('|')
+    out.push_i64(s.sidebar_w.to_i64())
+    out.push_str(if s.settings.sidebar_hidden { "H" } else { "V" })
+    out.push_u64(s.settings.favorites.len())
+    out.push_byte(':')
+    out.push_u64(s.settings.collapsed_sections.len())
+    out.push_byte(':')
+    out.push_u64(s.places.volumes.len())
+    out.push_byte(':')
+    out.push_u64(s.places.cloud_drives.len())
+    out.push_byte('|')
+    out.push_u64(active_tab_uid(s))
+    out.push_byte(':')
+    out.push_u64(s.win_mgr.windows[wi].tabs.len())
+    out.push_byte(':')
+    out.push_u64(s.win_mgr.windows[wi].tab_scroll_offset)
+    out.push_byte(':')
+    out.push_str(if s.win_mgr.always_show_tab_bar { "1" } else { "0" })
+    out.push_byte('|')
+    out.push_str(if s.active_tab == .Folder { "F" } else if s.active_tab == .MarkdownDoc { "M" } else { "O" })
+    out.push_str(cp.core.LayoutKind.label(s.layout_kind))
+    out.push_i64((s.splitter_ratio * 100.0).to_i64())
+    out.push_str(if s.inspector_open { "I" } else { "i" })
+    out.push_str(if s.dl_space_panel_open { "D" } else { "d" })
+    let np = active_pane_count(s)
+    for pi in 0u64..np {
+        let p = s.panes[pi]
+        out.push_byte('|')
+        out.push_str(p.path)
+        out.push_byte(':')
+        out.push_str(cp.core.ViewMode.label(p.view_mode))
+        out.push_byte(':')
+        out.push_u64(p.entries.len())
+        out.push_byte(':')
+        out.push_i64(p.scroll_y.to_i64())
+        out.push_byte(':')
+        out.push_str(p.filter_text)
+        out.push_byte(':')
+        out.push_str(if p.path_bar_editing { "E" } else { "e" })
+        out.push_u64(p.expanded_dirs.len())
+        out.push_byte(':')
+        out.push_u64(p.collapsed_groups.len())
+    }
+    out.to_str() ?? ""
+}
+
 pub fn drag_sync_all_windows(mut state: AppState, mut r: ui.app.Runner<WinId, AppMsg>) needs { CpDrag } {
     ensure_win_mgr_init(mut state)
     let saved_active = state.win_mgr.active_win
@@ -956,10 +1016,16 @@ pub fn drag_sync_all_windows(mut state: AppState, mut r: ui.app.Runner<WinId, Ap
         }
         if cg_wid <= 0 { continue }
         activate_window_into_state(mut state, wid)
+        let state_sig = drag_window_state_sig(state, wi)
+        let prev_state = state.drag.last_state_sig.lookup(cg_wid) ?? ""
+        if prev_state == state_sig {
+            continue
+        }
         let leased = r.take_slot(slot)
         if move leased is .Some(lw) {
             let payload = drag_collect_window_targets(state, lw.session.scene)
             r.restore_slot(slot, move lw)
+            state.drag.last_state_sig.insert(cg_wid, state_sig)
             let prev = state.drag.last_synced_sig.lookup(cg_wid) ?? ""
             if prev != payload {
                 let bytes = std.bytes.of_str(payload)
@@ -1068,6 +1134,9 @@ pub fn drag_drain_actions(
     macos_fd: Option<i32>,
     render_immediately: bool,
 ) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, CpDrag } {
+    if CpDrag.has_pending_action() == 0 {
+        return false
+    }
     ensure_win_mgr_init(mut state)
     let any = false
     let need_all = false

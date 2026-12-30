@@ -7,12 +7,23 @@ priv const ARCHIVE_LIST_LIMIT: u64 = 120u64
 
 // ---------- Store Helpers ----------
 
+priv fn open_store_fast_or_init(db_path: str) -> cp.store.CrimsonStore needs { std.sys.Fs } fails { cp.store.StoreError } {
+    if (try cp.store.CrimsonStore.open_fast(db_path)) is .Ok(st) {
+        return move st
+    }
+    cp.store.CrimsonStore.open(db_path)?
+}
+
 priv fn persist_settings(s: AppState) needs { std.sys.Fs } {
     if s.db_path.trim().is_empty() {
         return
     }
     try {
-        let st = cp.store.CrimsonStore.open(s.db_path)?
+        let st = if s.db_schema_initialized {
+            open_store_fast_or_init(s.db_path)?
+        } else {
+            cp.store.CrimsonStore.open(s.db_path)?
+        }
         defer { st.close() }
         st.save_settings(s.settings.clone())?
     } catch {
@@ -20,44 +31,53 @@ priv fn persist_settings(s: AppState) needs { std.sys.Fs } {
     }
 }
 
+priv fn persist_settings_debounced(mut s: AppState) needs { std.sys.Fs } {
+    if s.cloud.native_ready && !s.quit_requested {
+        s.settings_dirty_due_ns = s.now_ns + 1_000_000_000i64
+    } else {
+        s.settings_dirty_due_ns = 0i64
+        persist_settings(s)
+    }
+}
+
 priv fn store_upsert_workspace(db_path: str, move ws: cp.core.WorkspaceDef) -> cp.core.WorkspaceDef needs { std.sys.Fs } fails { cp.store.StoreError } {
     if db_path.trim().is_empty() { return move ws }
-    let st = cp.store.CrimsonStore.open(db_path)?
+    let st = open_store_fast_or_init(db_path)?
     defer { st.close() }
     st.upsert_workspace(move ws)?
 }
 
 priv fn store_delete_workspace(db_path: str, id: u64) needs { std.sys.Fs } fails { cp.store.StoreError } {
     if db_path.trim().is_empty() { return }
-    let st = cp.store.CrimsonStore.open(db_path)?
+    let st = open_store_fast_or_init(db_path)?
     defer { st.close() }
     st.delete_workspace(id)?
 }
 
 priv fn store_upsert_bookmark(db_path: str, move b: cp.core.BookmarkEntry) -> cp.core.BookmarkEntry needs { std.sys.Fs } fails { cp.store.StoreError } {
     if db_path.trim().is_empty() { return move b }
-    let st = cp.store.CrimsonStore.open(db_path)?
+    let st = open_store_fast_or_init(db_path)?
     defer { st.close() }
     st.upsert_bookmark(move b)?
 }
 
 priv fn store_delete_bookmark(db_path: str, id: u64) needs { std.sys.Fs } fails { cp.store.StoreError } {
     if db_path.trim().is_empty() { return }
-    let st = cp.store.CrimsonStore.open(db_path)?
+    let st = open_store_fast_or_init(db_path)?
     defer { st.close() }
     st.delete_bookmark(id)?
 }
 
 priv fn store_upsert_layout(db_path: str, move lay: cp.core.SavedLayout) -> cp.core.SavedLayout needs { std.sys.Fs } fails { cp.store.StoreError } {
     if db_path.trim().is_empty() { return move lay }
-    let st = cp.store.CrimsonStore.open(db_path)?
+    let st = open_store_fast_or_init(db_path)?
     defer { st.close() }
     st.upsert_layout(move lay)?
 }
 
 priv fn store_delete_layout(db_path: str, id: u64) needs { std.sys.Fs } fails { cp.store.StoreError } {
     if db_path.trim().is_empty() { return }
-    let st = cp.store.CrimsonStore.open(db_path)?
+    let st = open_store_fast_or_init(db_path)?
     defer { st.close() }
     st.delete_layout(id)?
 }
@@ -78,7 +98,7 @@ priv fn store_get_tags(db_path: str, path: str) -> Vec<str> needs { std.sys.Fs }
         return []
     }
     try {
-        let st = cp.store.CrimsonStore.open(db_path)?
+        let st = open_store_fast_or_init(db_path)?
         defer { st.close() }
         st.get_tags(path)?
     } catch {
@@ -91,7 +111,7 @@ priv fn store_all_tags(db_path: str) -> Map<str, Vec<str>> needs { std.sys.Fs } 
         return Map.new()
     }
     try {
-        let st = cp.store.CrimsonStore.open(db_path)?
+        let st = open_store_fast_or_init(db_path)?
         defer { st.close() }
         st.all_tags()?
     } catch {
@@ -99,12 +119,21 @@ priv fn store_all_tags(db_path: str) -> Map<str, Vec<str>> needs { std.sys.Fs } 
     }
 }
 
+pub fn store_all_tags_cached(mut s: AppState) -> Map<str, Vec<str>> needs { std.sys.Fs } {
+    if s.db_tags_cache is .Some(cached) {
+        return cached.clone()
+    }
+    let loaded = store_all_tags(s.db_path)
+    s.db_tags_cache = .Some(loaded.clone())
+    loaded
+}
+
 priv fn store_set_tags(db_path: str, path: str, tags: Vec<str>) needs { std.sys.Fs } {
     if db_path.trim().is_empty() {
         return
     }
     try {
-        let st = cp.store.CrimsonStore.open(db_path)?
+        let st = open_store_fast_or_init(db_path)?
         defer { st.close() }
         st.set_tags(path, tags)?
     } catch {
@@ -151,6 +180,7 @@ pub fn open_app_state_with_root(
     let bookmarks: Vec<cp.core.BookmarkEntry> = []
     let layouts: Vec<cp.core.SavedLayout> = []
 
+    let db_ready = false
     if !db_path.trim().is_empty() {
         try {
             let store = cp.store.CrimsonStore.open(db_path)?
@@ -160,6 +190,7 @@ pub fn open_app_state_with_root(
             workspaces = store.list_workspaces()?
             bookmarks = store.list_bookmarks()?
             layouts = store.list_layouts()?
+            db_ready = true
         } catch {
             cp.store.StoreError { .. } => ()
         }
@@ -207,7 +238,9 @@ pub fn open_app_state_with_root(
         }
     }
 
-    let mac_info = cp.tools.collect_mac_system_info(home)
+    // Avoid spawning 7 synchronous subprocesses on launch; populated in-process in `sync_mac_disk_and_model`
+    // (or lazily on `OpenAboutMac` in non-native/headless mode).
+    let mac_info = cp.core.MacSystemInfo {}
     let local_tz = cp.core.LocalTimeZone.load_system()
     let sb_w = clamp_sidebar_w(cfg.sidebar_width)
     let dark = match cfg.appearance_mode {
@@ -235,12 +268,14 @@ pub fn open_app_state_with_root(
         mac_info,
         qa_audit_mode,
         local_tz,
+        db_schema_initialized: db_ready,
     }
     recompute_bookmark_collections(mut state)
     places_init_state(mut state)
-    refresh_all_panes(mut state)
     ensure_win_mgr_init(mut state)
-    let _ = session_restore_into_state(mut state, root_override)
+    if !session_restore_into_state(mut state, root_override) {
+        refresh_all_panes(mut state)
+    }
     state
 }
 
@@ -359,7 +394,7 @@ pub fn sync_pane(mut s: AppState, idx: u64) needs { std.sys.Fs } {
                 cloud_schedule_async_list(mut s, idx, path)
                 return
             } else {
-                entries = cp.fs.list_directory(
+                entries = cp.fs.list_directory_fast(
                     path,
                     s.settings.show_hidden,
                     s.panes[idx].sort_key,
@@ -369,7 +404,7 @@ pub fn sync_pane(mut s: AppState, idx: u64) needs { std.sys.Fs } {
                 cloud_dir_cache_store(mut s, path, s.settings.show_hidden, entries)
             }
         } else {
-            entries = cp.fs.list_directory(
+            entries = cp.fs.list_directory_fast(
                 path,
                 s.settings.show_hidden,
                 s.panes[idx].sort_key,
@@ -408,15 +443,18 @@ pub fn sync_pane(mut s: AppState, idx: u64) needs { std.sys.Fs } {
 
     fill_entry_local_dates(mut entries, s.now_ns, s.local_tz)
 
-    // Preserve still-valid selections (automatically clears hidden selections after collapsing a folder).
+    // Preserve still-valid selections in O(N + S) using a Set
+    let sel_set: Set<str> = Set.new()
+    for old_sel in s.panes[idx].selected_paths {
+        sel_set.insert(old_sel.clone())
+    }
     let next_sel: Vec<str> = []
     let next_anchor: Option<u64> = .None
-    for old_sel in s.panes[idx].selected_paths {
+    if !sel_set.is_empty() {
         for ei in 0u64..entries.len() {
-            if entries[ei].path == old_sel {
-                next_sel.push(old_sel.clone())
+            if sel_set.contains(entries[ei].path) {
+                next_sel.push(entries[ei].path.clone())
                 next_anchor = .Some(ei)
-                break
             }
         }
     }
@@ -572,8 +610,9 @@ pub fn queue_image_file_decode(
     if s.image_ids.contains_str(cache_key) || s.image_failed.contains_str(cache_key) || has_pending_image(s, cache_key) {
         return
     }
+    // Cap synchronous pure-Blood decode reads to 8 MiB to prevent ~190 MB full-res bitmap spikes on the UI thread.
     let bytes = try {
-        std.sys.Fs.read(path)?
+        std.sys.Fs.read_regular_bounded(path, 8u64 * 1024u64 * 1024u64)?
     } catch {
         std.sys.IoError { .. } => {
             s.image_failed.insert(cache_key.clone(), true)
@@ -581,7 +620,7 @@ pub fn queue_image_file_decode(
         }
     }
     let ext = cp.core.file_extension(path)
-    if ext == "svg" || (bytes.len() >= 4u64 && bytes[0u64] == '<') {
+    if ext == "svg" || (bytes.len() >= 4u64 && bytes.byte(0u64) == '<') {
         let target = if max_dim > 0u32 { max_dim.to_u64() } else { 0u64 }
         match try svg.render(bytes.view_of(), target, 0u64) {
             .Ok(surf) => {
@@ -643,9 +682,12 @@ pub fn queue_markdown_svgs(mut s: AppState) {
     if s.md_open_path.is_none() && s.md_text.is_empty() {
         return
     }
-    let doc = parse_markdown_doc(s.md_text)
+    let doc = if s.editor.parsed_md_valid && s.editor.parsed_md_rev == s.md_doc_rev && s.editor.parsed_md_len == s.md_text.len() {
+        s.editor.parsed_md_doc
+    } else {
+        parse_markdown_doc(s.md_text)
+    }
     let dark = s.theme.dark
-    let rev = s.md_doc_rev
     for bi in 0u64..doc.blocks.len() {
         let svg_opt: Option<str> = match doc.blocks[bi] {
             .Diagram { svg, .. } => .Some(svg.clone())
@@ -653,7 +695,7 @@ pub fn queue_markdown_svgs(mut s: AppState) {
             _ => .None
         }
         if svg_opt is .Some(raw_svg) {
-            let key = md_svg_cache_key(dark, rev, bi)
+            let key = md_svg_content_key(dark, raw_svg)
             if !s.image_ids.contains_str(key) && !s.image_failed.contains_str(key) && !has_pending_image(s, key) {
                 let themed = theme_tint_svg(raw_svg, dark)
                 let svg_bytes = std.bytes.of_str(themed)
@@ -861,7 +903,7 @@ priv fn navigate_pane_to_internal(mut s: AppState, pane_idx: u64, raw_path: str,
     sync_pane(mut s, pane_idx)
     if pane_idx == s.active_pane_idx && !is_virt {
         s.settings.last_folder = target
-        persist_settings(s)
+        persist_settings_debounced(mut s)
     }
 }
 
@@ -883,16 +925,35 @@ priv fn other_pane_idx(s: AppState) -> Option<u64> {
 }
 
 // An expanded folder and its own child can both be selected; act on the folder only.
+// Fast-paths O(N) when no folders are expanded (avoiding O(N^2) prefix scans on Cmd+A).
 priv fn active_pane_selected(s: AppState) -> Vec<str> {
-    let out: Vec<str> = []
-    if s.active_pane_idx < s.panes.len() {
-        for p in s.panes[s.active_pane_idx].selected_paths {
-            let inside = false
-            for other in s.panes[s.active_pane_idx].selected_paths {
-                if p.starts_with("${other}/") { inside = true }
+    if s.active_pane_idx >= s.panes.len() {
+        return []
+    }
+    let pane = s.panes[s.active_pane_idx]
+    if pane.expanded_dirs.is_empty() || pane.selected_paths.len() <= 1u64 {
+        return pane.selected_paths.clone()
+    }
+    let sel_set: Set<str> = Set.new()
+    for p in pane.selected_paths {
+        sel_set.insert(p.clone())
+    }
+    let out: Vec<str> = Vec.with_capacity(pane.selected_paths.len())
+    for p in pane.selected_paths {
+        let inside = false
+        let cur = cp.core.path_parent(p)
+        let guard: u64 = 0u64
+        while !cur.is_empty() && cur != "/" && guard < 32u64 {
+            if sel_set.contains(cur) {
+                inside = true
+                break
             }
-            if !inside { out.push(p.clone()) }
+            let next_p = cp.core.path_parent(cur)
+            if next_p == cur { break }
+            cur = next_p
+            guard += 1u64
         }
+        if !inside { out.push(p.clone()) }
     }
     out
 }
@@ -943,7 +1004,7 @@ priv fn expand_rows(
         out.push(move row)
         if depth < 16u64 && cp.core.FsEntry.is_expandable_dir(ent) && open.contains(ent.path) && !visited.contains(ent.path) {
             visited.insert(ent.path.clone())
-            let kids = cp.fs.list_directory(ent.path, hidden, key, asc, "")
+            let kids = cp.fs.list_directory_fast(ent.path, hidden, key, asc, "")
             for kid in expand_rows(kids, open, hidden, key, asc, depth + 1u64, mut visited) {
                 out.push(kid.clone())
             }
@@ -1206,7 +1267,81 @@ pub fn ensure_packages_scanned(mut s: AppState) needs { std.sys.Fs, std.sys.Proc
     s.pkg_selected_idx = if s.pkg_list.is_empty() { .None } else { .Some(0u64) }
 }
 
+pub struct AiBgReq {
+    pub gen: u64 = 0u64
+    pub home: str = ""
+    pub workspaces: Vec<cp.core.WorkspaceDef> = []
+    pub favorites: Vec<str> = []
+    pub period: cp.core.UsagePeriod = .Week
+    pub now_ns: i64 = 0i64
+}
+
+pub struct AiBgRes {
+    pub gen: u64 = 0u64
+    pub dashboard: cp.tools.AiDashboard = cp.tools.AiDashboard {}
+}
+
+pub fn ai_bg_worker(
+    req_ch: std.sync.Channel<AiBgReq>,
+    res_sink: std.sync.Sink<AiBgRes>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, CpDevtoolsWake } {
+    loop {
+        let req = req_ch.recv() catch { std.sync.ChannelClosed => break }
+        let dash = cp.tools.scan_ai_dashboard(
+            req.home,
+            req.workspaces,
+            req.favorites,
+            req.period,
+            req.now_ns,
+        )
+        let _ = res_sink.send(AiBgRes { gen: req.gen, dashboard: move dash })
+        let _ = CpDevtoolsWake.wake()
+    }
+}
+
+pub fn ai_drain_worker(
+    mut s: AppState,
+    req_sink: std.sync.Sink<AiBgReq>,
+    res_ch: std.sync.Channel<AiBgRes>,
+) -> bool {
+    let changed = false
+    if s.ai_scan_pending {
+        s.ai_scan_pending = false
+        let _ = req_sink.try_send(AiBgReq {
+            gen: s.ai_scan_gen,
+            home: s.home_dir.clone(),
+            workspaces: s.workspaces.clone(),
+            favorites: s.settings.favorites.clone(),
+            period: s.ai_snapshot.period,
+            now_ns: s.now_ns,
+        })
+        changed = true
+    }
+    loop {
+        match res_ch.try_recv() {
+            .Ok(res) => {
+                if res.gen >= s.ai_scan_gen {
+                    s.ai_snapshot = res.dashboard.snapshot.clone()
+                    s.ai_dashboard = move res.dashboard
+                    s.ai_scanned = true
+                    s.ai_scanning = false
+                    s.mem_cache.needs_malloc_trim = true
+                    changed = true
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    changed
+}
+
 pub fn ensure_ai_scanned(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.ai_worker_active {
+        s.ai_scan_gen += 1u64
+        s.ai_scan_pending = true
+        s.ai_scanning = true
+        return
+    }
     let dash = cp.tools.scan_ai_dashboard(
         s.home_dir,
         s.workspaces,
@@ -1217,6 +1352,7 @@ pub fn ensure_ai_scanned(mut s: AppState) needs { std.sys.Fs, std.sys.Process, s
     s.ai_snapshot = dash.snapshot.clone()
     s.ai_dashboard = dash
     s.ai_scanned = true
+    s.ai_scanning = false
     s.mem_cache.needs_malloc_trim = true
 }
 
@@ -1397,10 +1533,12 @@ pub fn update(
             s.active_tab = tab
             match tab {
                 .Workspace(wid) => {
-                    if workspace_by_id(s, wid) is .Some(ws) {
-                        for item in ws.items {
-                            if !item.is_dir && item.category == .Image {
-                                queue_image_file_decode(mut s, "thumb:${item.path}", item.path, 240u32)
+                    if !s.cloud.native_ready {
+                        if workspace_by_id(s, wid) is .Some(ws) {
+                            for item in ws.items {
+                                if !item.is_dir && item.category == .Image {
+                                    queue_image_file_decode(mut s, "thumb:${item.path}", item.path, 240u32)
+                                }
                             }
                         }
                     }
@@ -1536,7 +1674,7 @@ pub fn update(
                         sync_pane(mut s, idx)
                         if !is_virtual_finder_path(prev) {
                             s.settings.last_folder = prev
-                            persist_settings(s)
+                            persist_settings_debounced(mut s)
                         }
                     }
                 }
@@ -1572,7 +1710,7 @@ pub fn update(
                     sync_pane(mut s, idx)
                     if !is_virtual_finder_path(next_p) {
                         s.settings.last_folder = next_p
-                        persist_settings(s)
+                        persist_settings_debounced(mut s)
                     }
                 }
             }
@@ -2630,9 +2768,9 @@ pub fn update(
                 push_toast(mut s, "Refreshed ${s.pkg_list.len()} packages", false)
             }
         }
-        .SetPkgFilter(f) => { s.pkg_filter = f }
-        .SetPkgToolFilter(tf) => { s.pkg_tool_filter = tf }
-        .SetPkgQuery(q) => { s.pkg_query = q }
+        .SetPkgFilter(f) => { s.pkg_filter = f; pages_rebuild_pkg_cache(mut s) }
+        .SetPkgToolFilter(tf) => { s.pkg_tool_filter = tf; pages_rebuild_pkg_cache(mut s) }
+        .SetPkgQuery(q) => { s.pkg_query = q; pages_rebuild_pkg_cache(mut s) }
         .SelectPkg(idx) => { s.pkg_selected_idx = .Some(idx) }
         .CopyPkgUninstall(idx) => {
             let filtered = pages_sorted_filtered_packages(s)
@@ -2783,6 +2921,9 @@ pub fn update(
             close_transient_menus(mut s)
             s.status_toast = ""
             s.toast_can_undo = false
+            if s.mac_info.chip.is_empty() {
+                s.mac_info = cp.tools.collect_mac_system_info(s.home_dir)
+            }
             s.about_mac_open = true
         }
         .CloseAboutMac => { s.about_mac_open = false }
@@ -2825,11 +2966,18 @@ pub fn sync_mac_disk_and_model(mut s: AppState) needs { CpMacOs, CpGlass } {
     let free_b: u64 = 0u64
     let root_bytes = std.bytes.of_str("/")
     if CpMacOs.disk_stats(root_bytes.view_of(), mut total_b, mut free_b) > 0 && total_b > 0u64 {
-        s.mac_info.disk_total_bytes = total_b
-        s.mac_info.disk_free_bytes = free_b
         s.disk_breakdown.total_bytes = total_b
         s.disk_breakdown.free_bytes = free_b
         s.disk_breakdown.used_bytes = if total_b >= free_b { total_b - free_b } else { 0u64 }
+    }
+    let sbuf = std.Vec.zeroed_u8(1024u64)
+    let slen = CpMacOs.sys_info(mut sbuf.view_of_mut())
+    if slen > 0 {
+        let raw = std.text.from_utf8_lossy(sbuf.view_of()[..slen.to_u64()])
+        s.mac_info = cp.tools.parse_native_mac_sysinfo(raw, total_b, free_b)
+    } else if total_b > 0u64 {
+        s.mac_info.disk_total_bytes = total_b
+        s.mac_info.disk_free_bytes = free_b
     }
     let mbuf = std.Vec.zeroed_u8(256u64)
     let mlen = CpMacOs.sys_model(mut mbuf.view_of_mut())
@@ -3065,13 +3213,29 @@ pub fn apply_ready_bundle_sizes(mut s: AppState) -> bool needs { CpMacOs } {
 pub fn flush_pending_macos_ops(
     mut s: AppState,
     mut sh: ui.Window,
-) -> bool needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, CpMacOs, CpGlass, CpSettings, CpTags, CpSafeSave } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, CpMacOs, CpGlass, CpSettings, CpTags, CpSafeSave, CpViews } {
     let any_visual_update = false
     if s.pending_theme_sync is .Some(_) {
         s.pending_theme_sync = .None
         settings_sync_system_appearance_live(mut s)
         any_visual_update = true
     }
+
+    let now_ns = std.time.wall_ns()
+    if s.settings_dirty_due_ns > 0i64 && now_ns >= s.settings_dirty_due_ns {
+        s.settings_dirty_due_ns = 0i64
+        persist_settings(s)
+    }
+    if s.session_dirty_due_ns > 0i64 && now_ns >= s.session_dirty_due_ns {
+        s.session_dirty_due_ns = 0i64
+        session_save(mut s)
+    }
+
+    let md_now = s.active_tab == .MarkdownDoc
+    if s.last_md_active && !md_now {
+        let _ = CpMacOs.md_trim_caches(0)
+    }
+    s.last_md_active = md_now
 
     if tags_flush_disk_ops(mut s) {
         any_visual_update = true

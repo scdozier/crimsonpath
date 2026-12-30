@@ -122,11 +122,18 @@ pub struct PagesPkgRes {
 }
 
 pub struct PagesState {
-    // Installed packages off-UI-thread scan state
+    // Installed packages off-UI-thread scan state & cached filtered/sorted list
     pub pkg_worker_active: bool = false
     pub pkg_scan_pending: bool = false
     pub pkg_scanning: bool = false
     pub pkg_scan_gen: u64 = 0u64
+    pub pkg_cache_valid: bool = false
+    pub pkg_cache_filter: cp.core.PackageFilter = .All
+    pub pkg_cache_tool_filter: Option<cp.core.PackageTool> = .None
+    pub pkg_cache_query: str = ""
+    pub pkg_cache_count: u64 = 0u64
+    pub pkg_cached_sorted: Vec<cp.core.InstalledPkg> = []
+    pub pkg_scroll_y: f32 = 0.0
 
     // Free Up Space off-UI-thread scan & honest disk measurement state
     pub cleanup_worker_active: bool = false
@@ -159,6 +166,8 @@ pub enum PagesMsg {
     RequestDockerCleanConfirm
     CancelDockerCleanConfirm
     ConfirmDockerCleanRun
+    // Installed packages virtual scroll
+    ScrollPackages(f32)
 }
 
 // ---------- Path helpers ----------
@@ -520,6 +529,7 @@ pub fn pages_apply_packages_result(mut s: AppState, gen: u64, move tools: Vec<cp
     s.pkg_list = move sorted
     s.pkg_scanned = true
     s.pages.pkg_scanning = !done
+    pages_rebuild_pkg_cache(mut s)
     if s.pkg_list.is_empty() {
         s.pkg_selected_idx = .None
     } else if s.pkg_selected_idx is .Some(i) && i < s.pkg_list.len() {
@@ -527,6 +537,22 @@ pub fn pages_apply_packages_result(mut s: AppState, gen: u64, move tools: Vec<cp
     } else {
         s.pkg_selected_idx = .Some(0u64)
     }
+}
+
+pub fn pages_rebuild_pkg_cache(mut s: AppState) {
+    s.pages.pkg_cached_sorted = pages_sorted_filtered_packages(s)
+    s.pages.pkg_cache_filter = s.pkg_filter
+    s.pages.pkg_cache_tool_filter = s.pkg_tool_filter
+    s.pages.pkg_cache_query = s.pkg_query.clone()
+    s.pages.pkg_cache_count = s.pkg_list.len()
+    s.pages.pkg_cache_valid = true
+    s.pages.pkg_scroll_y = 0.0
+}
+
+pub fn pages_invalidate_pkg_cache(mut s: AppState) {
+    s.pages.pkg_cache_valid = false
+    s.pages.pkg_cached_sorted.clear()
+    s.pages.pkg_scroll_y = 0.0
 }
 
 pub fn pages_pkg_bg_worker(
@@ -638,6 +664,15 @@ pub fn handle_pages_msg(mut s: AppState, move pm: PagesMsg) needs { std.sys.Fs }
         }
         .ConfirmDockerCleanRun => {
             cleanup_confirm_docker_run(mut s)
+        }
+        .ScrollPackages(dy) => {
+            if std.f32.is_finite(dy) {
+                let count = if pages_pkg_cache_matches(s) { s.pages.pkg_cached_sorted.len() } else { s.pkg_list.len() }
+                let row_h: f32 = 46.0
+                let vh = std.num.max(220.0, s.win_h - 320.0)
+                let max_scroll = std.num.max(0.0, count.to_f32() * row_h - vh)
+                s.pages.pkg_scroll_y = std.num.clamp(s.pages.pkg_scroll_y + dy, 0.0, max_scroll)
+            }
         }
     }
 }
@@ -920,6 +955,14 @@ priv fn pg_pkg_tool_pill(mut v: ui.View<AppMsg>, t: Theme, tool: cp.core.Package
     pg_pill(mut v, "tool", "${tool.short_code()}  ${tool.label()}", parse_hex_color(tool.badge_hex(), t.accent), t.card_alt_bg)
 }
 
+pub fn pages_pkg_cache_matches(s: AppState) -> bool {
+    s.pages.pkg_cache_valid
+        && s.pages.pkg_cache_filter == s.pkg_filter
+        && s.pages.pkg_cache_tool_filter == s.pkg_tool_filter
+        && s.pages.pkg_cache_query == s.pkg_query
+        && s.pages.pkg_cache_count == s.pkg_list.len()
+}
+
 pub fn pages_sorted_filtered_packages(s: AppState) -> Vec<cp.core.InstalledPkg> {
     let pkgs = cp.tools.filter_packages(s.pkg_list, s.pkg_filter, s.pkg_tool_filter, s.pkg_query)
     pkgs.sort_by(|a: cp.core.InstalledPkg, b: cp.core.InstalledPkg| -> std.Ordering {
@@ -936,7 +979,9 @@ pub fn pages_draw_installed_view(s: AppState, mut v: ui.View<AppMsg>) {
         bytes += tool.total_bytes
         if tool.count > 0u64 { tool_count += 1u64 }
     }
-    let pkgs = pages_sorted_filtered_packages(s)
+    let use_cached = pages_pkg_cache_matches(s)
+    let fallback_pkgs: Vec<cp.core.InstalledPkg> = if use_cached { [] } else { pages_sorted_filtered_packages(s) }
+    let pkgs: view Vec<cp.core.InstalledPkg> = if use_cached { s.pages.pkg_cached_sorted } else { fallback_pkgs }
 
     let page_st = v.style(ui.Style { bg: .Some(t.canvas_bg) })
     let page = ui.Box { style: page_st, h: ui.Sizing.fill(), gap: 14.0, pad: ui.Insets.all(22.0) }
@@ -1043,27 +1088,53 @@ pub fn pages_draw_installed_view(s: AppState, mut v: ui.View<AppMsg>) {
                     pg_text(mut v, "empty", empty_msg, t.text_muted, 13.0, ui.FACE_REGULAR)
                 }
                 let size_st = v.style(ui.Style { color: .Some(t.text_secondary), text_align: .Some(.Right), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-                for i in 0u64..pkgs.len() {
-                    let pkg = pkgs[i]
-                    let selected = s.pkg_selected_idx == .Some(i)
-                    let row_st = v.style(ui.Style {
-                        bg: .Some(if selected { t.card_selected } else { ui.Color.clear() }),
-                        hover_bg: .Some(t.card_hover),
-                        radius: 6.0,
-                    })
-                    v.grid("row_${i}", ui.Box { style: row_st, gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 6.0) }, columns) { mut v =>
-                        v.on_click(.SelectPkg(i))
-                        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "${pkg.name}, ${pkg.tool.label()}, ${pkg.why_here}: ${pkg.description}")
-                        v.col("name_desc", ui.Box { gap: 2.0 }) { mut v =>
-                            pg_text_cap(mut v, "name", pkg.name, ui.Sizing.fill(), t.text, 13.0, ui.FACE_MEDIUM)
-                            if !pkg.description.is_empty() {
-                                pg_text_cap(mut v, "desc", pkg.description, ui.Sizing.fill(), t.text_muted, 11.5, ui.FACE_REGULAR)
+                let pkg_n = pkgs.len()
+                if pkg_n > 0u64 {
+                    let row_h: f32 = 46.0
+                    let vh = std.num.max(220.0, s.win_h - 320.0)
+                    let list_h = std.num.min(vh, pkg_n.to_f32() * row_h + 8.0)
+                    let max_scroll = std.num.max(0.0, pkg_n.to_f32() * row_h - list_h)
+                    let sy = std.num.clamp(if std.f32.is_finite(s.pages.pkg_scroll_y) { s.pages.pkg_scroll_y } else { 0.0 }, 0.0, max_scroll)
+                    let overscan: f32 = row_h * 3.0
+                    let first_y = std.num.max(0.0, sy - overscan)
+                    let end_y = sy + list_h + overscan
+                    let first = std.num.min(pkg_n - 1u64, (first_y / row_h).to_u64())
+                    let anchor = std.num.min(pkg_n - 1u64, (sy / row_h).to_u64())
+                    let anchor_top = anchor.to_f32() * row_h - sy
+                    let end = std.num.clamp((end_y / row_h).to_u64() + 1u64, first + 1u64, pkg_n)
+                    if anchor < first { anchor = first }
+                    if anchor >= end { anchor = end - 1u64 }
+                    let at = ui.ListAt { first, end, anchor, top: anchor_top, sticky: .None, count: pkg_n }
+                    v.list("pkg_rows", ui.Box { h: ui.Sizing.fixed(list_h), gap: 0.0 }, at) { mut v =>
+                        for i in first..end {
+                            let pkg = pkgs[i]
+                            let selected = s.pkg_selected_idx == .Some(i)
+                            let row_st = v.style(ui.Style {
+                                bg: .Some(if selected { t.card_selected } else { ui.Color.clear() }),
+                                hover_bg: .Some(t.card_hover),
+                                radius: 6.0,
+                            })
+                            v.grid("row_${i}", ui.Box { style: row_st, h: ui.Sizing.fixed(row_h), gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 4.0) }, columns) { mut v =>
+                                v.on_click(.SelectPkg(i))
+                                v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "${pkg.name}, ${pkg.tool.label()}, ${pkg.why_here}: ${pkg.description}")
+                                v.col("name_desc", ui.Box { gap: 2.0 }) { mut v =>
+                                    pg_text_cap(mut v, "name", pkg.name, ui.Sizing.fill(), t.text, 13.0, ui.FACE_MEDIUM)
+                                    if !pkg.description.is_empty() {
+                                        pg_text_cap(mut v, "desc", pkg.description, ui.Sizing.fill(), t.text_muted, 11.5, ui.FACE_REGULAR)
+                                    }
+                                }
+                                pg_text_cap(mut v, "tool", pkg.tool.label(), ui.Sizing.fill(), t.text_secondary, 12.0, ui.FACE_REGULAR)
+                                let why_col = if pkg.you_installed { t.text_secondary } else { t.text_muted }
+                                pg_text_cap(mut v, "why", pkg.why_here, ui.Sizing.fill(), why_col, 12.0, ui.FACE_REGULAR)
+                                v.text_box("size", cp.core.format_bytes(pkg.size_bytes), ui.Sizing.fill(), ui.Sizing.hug(), size_st)
                             }
                         }
-                        pg_text_cap(mut v, "tool", pkg.tool.label(), ui.Sizing.fill(), t.text_secondary, 12.0, ui.FACE_REGULAR)
-                        let why_col = if pkg.you_installed { t.text_secondary } else { t.text_muted }
-                        pg_text_cap(mut v, "why", pkg.why_here, ui.Sizing.fill(), why_col, 12.0, ui.FACE_REGULAR)
-                        v.text_box("size", cp.core.format_bytes(pkg.size_bytes), ui.Sizing.fill(), ui.Sizing.hug(), size_st)
+                    }
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Wheel { dy, .. } => .Send(.Pages(.ScrollPackages(dy)))
+                            _ => .Pass
+                        }
                     }
                 }
             }

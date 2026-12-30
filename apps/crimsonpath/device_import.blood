@@ -37,6 +37,7 @@ extern service CpImport {
     fn sync(cg_wid: i32, dir: [u8], writable: i32) -> i32 = "cp_import_sync"
     fn dir_writable(dir: [u8]) -> i32 = "cp_import_dir_writable"
     fn popup_menu(cg_wid: i32, x: f32, y: f32) -> i32 = "cp_import_popup_menu"
+    fn has_pending() -> i32 = "cp_import_has_pending"
     fn take_imported(mut out_buf: [u8], mut out_cg_wid: i32) -> i32 = "cp_import_take_imported"
     fn menu_info(cg_wid: i32, mut out_buf: [u8]) -> i32 = "cp_import_menu_info"
     fn test_pasteboard(cg_wid: i32, kind: [u8]) -> i32 = "cp_import_test_pasteboard"
@@ -302,6 +303,9 @@ pub fn drain_device_import_events(
     mut state: AppState,
     mut r: ui.app.Runner<WinId, AppMsg>,
 ) needs { std.sys.Fs, CpImport } {
+    if CpImport.has_pending() == 0 {
+        return
+    }
     ensure_win_mgr_init(mut state)
     let buf = std.Vec.zeroed_u8(16384u64)
     let cg_wid: i32 = 0

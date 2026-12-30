@@ -11,6 +11,7 @@ Package {
         symbols: ["cp_fs_*"]
         macos: Link {
             c_sources: ["csrc/cp_fs_dates.c"]
+            c_flags: ["-O2"]
         }
     }
 }

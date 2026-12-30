@@ -119,6 +119,7 @@ pub struct FolderViewsState {
     pub native_ready: bool = false
     pub active_gen: u64 = 1u64
     pub last_pane_key: str = ""
+    pub last_scan_sig: str = ""
     pub cache: Map<str, FolderStats> = Map.new()
     pub cache_order: Vec<str> = []
     pub queued_paths: Set<str> = Set.new()
@@ -181,6 +182,7 @@ pub fn folder_views_on_fs_changed_dirs(mut s: AppState, changed_dirs: Vec<str>) 
     if any_hit {
         s.folder_views.active_gen += 1u64
         s.folder_views.queued_paths = Set.new()
+        s.folder_views.last_scan_sig = ""
         let _ = CpViews.set_gen(s.folder_views.active_gen)
     }
 }
@@ -191,6 +193,7 @@ pub fn folder_views_on_fs_changed(mut s: AppState) needs { CpViews } {
 
 pub fn folder_views_on_memory_pressure(mut s: AppState, aggressive: bool) needs { CpViews } {
     let _ = CpViews.trim_cache(if aggressive { 1 } else { 0 })
+    s.folder_views.last_scan_sig = ""
     if aggressive {
         s.folder_views.cache = Map.new()
         s.folder_views.cache_order.clear()
@@ -248,6 +251,36 @@ priv fn folder_views_apply_to_panes(mut s: AppState, path: str, stats: FolderSta
     touched
 }
 
+priv fn folder_views_pane_needs_stats(s: AppState, pane: PaneState, size_col_visible: bool) -> bool {
+    match pane.view_mode {
+        .Grid | .GroupByKind => true
+        .List | .GroupByDate => size_col_visible
+    }
+}
+
+priv fn folder_views_scan_sig(s: AppState, size_col_visible: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str(if s.active_tab == .Folder { "F" } else { "O" })
+    out.push_str(if s.settings.show_hidden { "1" } else { "0" })
+    out.push_str(if size_col_visible { "1" } else { "0" })
+    let vis_panes = active_pane_count(s)
+    out.push_u64(vis_panes)
+    for pi in 0u64..vis_panes {
+        let p = s.panes[pi]
+        out.push_byte('|')
+        out.push_str(p.path)
+        out.push_byte(':')
+        out.push_str(cp.core.ViewMode.label(p.view_mode))
+        out.push_byte(':')
+        out.push_u64(p.entries.len())
+        out.push_byte(':')
+        out.push_i64(p.scroll_y.to_i64())
+        out.push_byte(':')
+        out.push_str(p.filter_text)
+    }
+    out.to_str() ?? ""
+}
+
 pub fn flush_folder_views_runtime(mut s: AppState) -> bool needs { CpViews } {
     if !s.folder_views.native_ready {
         return false
@@ -258,46 +291,56 @@ pub fn flush_folder_views_runtime(mut s: AppState) -> bool needs { CpViews } {
     let key = folder_views_pane_key(s)
     if key != s.folder_views.last_pane_key {
         s.folder_views.last_pane_key = key
+        s.folder_views.last_scan_sig = ""
         s.folder_views.active_gen += 1u64
         s.folder_views.queued_paths = Set.new()
         let _ = CpViews.set_gen(s.folder_views.active_gen)
     }
 
     if s.active_tab == .Folder {
-        let to_queue: Vec<str> = []
-        for pi in 0u64..active_pane_count(s) {
-            let vis = browser_pane_visible_indices(s, pi)
-            let n = s.panes[pi].entries.len()
-            for ei in vis {
-                if ei >= n { continue }
-                let ent = s.panes[pi].entries[ei]
-                if !cp.core.FsEntry.is_expandable_dir(ent) || ent.is_symlink || is_virtual_finder_path(ent.path) {
+        let size_col_visible = list_cols_visible(s).contains(.Size)
+        let scan_sig = folder_views_scan_sig(s, size_col_visible)
+        if scan_sig != s.folder_views.last_scan_sig {
+            s.folder_views.last_scan_sig = scan_sig
+            let to_queue: Vec<str> = []
+            let vis_panes = active_pane_count(s)
+            for pi in 0u64..vis_panes {
+                if !folder_views_pane_needs_stats(s, s.panes[pi], size_col_visible) {
                     continue
                 }
-                if s.folder_views.cache.lookup(ent.path) is .Some(cached) {
-                    if cached.show_hidden == s.settings.show_hidden {
-                        if cached.valid && folder_views_apply_to_panes(mut s, ent.path.clone(), cached) {
-                            changed = true
-                        }
+                let vis = browser_pane_visible_indices(s, pi)
+                let n = s.panes[pi].entries.len()
+                for ei in vis {
+                    if ei >= n { continue }
+                    let ent = s.panes[pi].entries[ei]
+                    if !cp.core.FsEntry.is_expandable_dir(ent) || ent.is_symlink || is_virtual_finder_path(ent.path) {
                         continue
                     }
-                }
-                if !s.folder_views.queued_paths.contains(ent.path) && to_queue.len() < 64u64 {
-                    s.folder_views.queued_paths.insert(ent.path.clone())
-                    to_queue.push(ent.path.clone())
+                    if s.folder_views.cache.lookup(ent.path) is .Some(cached) {
+                        if cached.show_hidden == s.settings.show_hidden {
+                            if cached.valid && folder_views_apply_to_panes(mut s, ent.path.clone(), cached) {
+                                changed = true
+                            }
+                            continue
+                        }
+                    }
+                    if !s.folder_views.queued_paths.contains(ent.path) && to_queue.len() < 64u64 {
+                        s.folder_views.queued_paths.insert(ent.path.clone())
+                        to_queue.push(ent.path.clone())
+                    }
                 }
             }
-        }
-        if !to_queue.is_empty() {
-            let joined = std.text.join(to_queue, "\n")
-            let pb = std.bytes.of_str(joined)
-            let hb = std.bytes.of_str(s.home_dir)
-            let _ = CpViews.queue_batch(
-                s.folder_views.active_gen,
-                pb.view_of(),
-                hb.view_of(),
-                if s.settings.show_hidden { 1 } else { 0 },
-            )
+            if !to_queue.is_empty() {
+                let joined = std.text.join(to_queue, "\n")
+                let pb = std.bytes.of_str(joined)
+                let hb = std.bytes.of_str(s.home_dir)
+                let _ = CpViews.queue_batch(
+                    s.folder_views.active_gen,
+                    pb.view_of(),
+                    hb.view_of(),
+                    if s.settings.show_hidden { 1 } else { 0 },
+                )
+            }
         }
     }
 

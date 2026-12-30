@@ -51,6 +51,7 @@ extern service CpMacOs {
     fn init() -> i32 = "cp_macos_init"
     fn ensure_menus() -> i32 = "cp_macos_ensure_menus"
     fn watch_dirs(paths: [u8]) -> i32 = "cp_macos_watch_dirs"
+    fn poll_fs_changed_dirs(mut out_buf: [u8]) -> i32 = "cp_macos_poll_fs_changed_dirs"
     fn install_drop_targets() -> i32 = "cp_macos_install_drop_targets"
     fn arm_drag(paths: [u8]) -> i32 = "cp_macos_arm_drag"
     fn take_drop(mut out_buf: [u8], mut out_copy: i32) -> i32 = "cp_macos_take_drop"

@@ -1267,34 +1267,69 @@ pub fn tabs_collect_live_thumbs(s: AppState, mut live: Map<str, bool>) {
     }
 }
 
-/// Refreshes the active tab of every open window (called on filesystem change events).
-pub fn refresh_all_windows_active_tabs(mut s: AppState) needs { std.sys.Fs } {
+pub fn pane_matches_changed_dirs(pane: PaneState, changed_dirs: Vec<str>) -> bool {
+    if changed_dirs.is_empty() {
+        return true
+    }
+    if changed_dirs.contains(pane.path) {
+        return true
+    }
+    for md in cp.fs.merged_app_dirs(pane.path) {
+        if changed_dirs.contains(md) {
+            return true
+        }
+    }
+    for ed in pane.expanded_dirs {
+        if changed_dirs.contains(ed) {
+            return true
+        }
+    }
+    false
+}
+
+/// Refreshes active tabs whose watched directory matched `changed_dirs` (empty = refresh all).
+pub fn refresh_windows_for_changed_dirs(mut s: AppState, changed_dirs: Vec<str>) needs { std.sys.Fs } {
     ensure_win_mgr_init(mut s)
     let saved = s.win_mgr.active_win
     let ids: Vec<WinId> = []
     for w in s.win_mgr.windows {
         if w.id != saved { ids.push(w.id) }
     }
-    // Anything cached may predate the change on disk.
-    cloud_dir_cache_clear(mut s)
-    // There is one async listing slot, so background windows list inline and the front one goes last.
-    // shortcut: an inline list of a slow network folder in a background window blocks the UI; queue them if that bites.
+    if changed_dirs.is_empty() {
+        cloud_dir_cache_clear(mut s)
+    } else {
+        for d in changed_dirs {
+            cloud_dir_cache_invalidate(mut s, d)
+        }
+    }
+    // Background windows only refresh matching panes; non-matching windows keep their caches warm.
     let native = s.cloud.native_ready
     s.cloud.native_ready = false
     for wid in ids {
         activate_window_into_state(mut s, wid)
         if s.active_tab == .Folder {
-            refresh_all_panes(mut s)
             for pi in 0u64..s.panes.len() {
-                s.panes[pi].macos_meta_done = false
+                if pane_matches_changed_dirs(s.panes[pi], changed_dirs) {
+                    sync_pane(mut s, pi)
+                    s.panes[pi].macos_meta_done = false
+                }
             }
         }
     }
     s.cloud.native_ready = native
     activate_window_into_state(mut s, saved)
     if s.active_tab == .Folder {
-        refresh_all_panes(mut s)
+        for pi in 0u64..s.panes.len() {
+            if pane_matches_changed_dirs(s.panes[pi], changed_dirs) {
+                sync_pane(mut s, pi)
+            }
+        }
     }
+}
+
+/// Refreshes the active tab of every open window (called on explicit file operations or unscoped FS events).
+pub fn refresh_all_windows_active_tabs(mut s: AppState) needs { std.sys.Fs } {
+    refresh_windows_for_changed_dirs(mut s, [])
 }
 
 // ---------- Keyboard Bindings ----------

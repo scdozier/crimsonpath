@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <malloc/malloc.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -370,6 +371,7 @@ static size_t          g_expand_ready_offset = 0u;
 typedef struct {
     uint64_t gen;
     NSData  *data;
+    BOOL     is_done;
 } CloudColMetaBatch;
 
 static pthread_mutex_t    g_colmeta_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -384,6 +386,7 @@ static int                g_colmeta_tail = 0;
 typedef struct {
     uint64_t gen;
     NSData  *data;
+    BOOL     is_done;
 } CloudMetaBatch;
 
 static pthread_mutex_t g_meta_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -459,6 +462,7 @@ static void clear_internal_queues_on_pressure(void) {
     pthread_mutex_lock(&g_colmeta_lock);
     for (int i = 0; i < CLOUD_COLMETA_RING_CAP; i++) {
         g_colmeta_ring[i].data = nil;
+        g_colmeta_ring[i].is_done = NO;
     }
     g_colmeta_head = g_colmeta_tail = 0;
     pthread_mutex_unlock(&g_colmeta_lock);
@@ -554,8 +558,9 @@ int32_t cp_cloud_list_start(uint64_t gen, const uint8_t *dir_bytes, size_t dir_l
                     return;
                 }
 
-                NSMutableString *out = [NSMutableString stringWithCapacity:8192u];
+                NSMutableData *out = [NSMutableData dataWithCapacity:8192u];
                 char full[PATH_MAX];
+                char lineBuf[PATH_MAX + 128];
                 struct dirent *de = NULL;
                 int iter = 0;
                 BOOL canceled = NO;
@@ -569,6 +574,7 @@ int32_t cp_cloud_list_start(uint64_t gen, const uint8_t *dir_bytes, size_t dir_l
                     if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) {
                         continue;
                     }
+                    if (strchr(nm, '\n') != NULL || strchr(nm, '\t') != NULL) continue;
                     int n = snprintf(full, sizeof(full), "%s/%s", cdir, nm);
                     if (n <= 0 || (size_t)n >= sizeof(full)) continue;
 
@@ -602,26 +608,24 @@ int32_t cp_cloud_list_start(uint64_t gen, const uint8_t *dir_bytes, size_t dir_l
                                    | (is_hidden ? 4u : 0u)
                                    | (is_dataless ? 8u : 0u);
 
-                    NSString *nsName = [NSString stringWithUTF8String:nm];
-                    if (nsName == nil) continue;
-                    // Guard against newlines/tabs in filenames
-                    if ([nsName containsString:@"\n"] || [nsName containsString:@"\t"]) continue;
-                    [out appendFormat:@"%u\t%llu\t%lld\t%lld\t%lld\t%@\n",
+                    int ln = snprintf(lineBuf, sizeof(lineBuf), "%u\t%llu\t%lld\t%lld\t%lld\t%s\n",
                         flags,
                         (unsigned long long)size_bytes,
                         (long long)mtime_ns,
                         (long long)birth_ns,
                         (long long)added_ns,
-                        nsName];
+                        nm);
+                    if (ln > 0 && (size_t)ln < sizeof(lineBuf)) {
+                        [out appendBytes:lineBuf length:(size_t)ln];
+                    }
                 }
                 closedir(d);
 
                 if (canceled || atomic_load(&g_list_gen) != gen) return;
-                NSData *utf8 = [out dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
                 pthread_mutex_lock(&g_list_lock);
                 if (atomic_load(&g_list_gen) == gen) {
                     g_list_ready_gen = gen;
-                    g_list_ready_data = utf8;
+                    g_list_ready_data = out;
                     g_list_ready_offset = 0u;
                 }
                 pthread_mutex_unlock(&g_list_lock);
@@ -698,20 +702,30 @@ int32_t cp_cloud_list_poll(
 
 // ---------- Phase 2: Async Batched Metadata + iCloud Status ----------
 
-static void push_meta_batch(uint64_t gen, NSData *data) {
-    if (data == nil || data.length == 0) return;
+static void push_meta_entry(uint64_t gen, NSData *data, BOOL is_done) {
+    if (!is_done && (data == nil || data.length == 0)) return;
     pthread_mutex_lock(&g_meta_lock);
     int next_tail = (g_meta_tail + 1) % CLOUD_META_RING_CAP;
     if (next_tail == g_meta_head) {
         // Drop oldest stale batch to stay bounded
         g_meta_ring[g_meta_head].data = nil;
+        g_meta_ring[g_meta_head].is_done = NO;
         g_meta_head = (g_meta_head + 1) % CLOUD_META_RING_CAP;
     }
     g_meta_ring[g_meta_tail].gen = gen;
     g_meta_ring[g_meta_tail].data = data;
+    g_meta_ring[g_meta_tail].is_done = is_done;
     g_meta_tail = next_tail;
     pthread_mutex_unlock(&g_meta_lock);
     cloud_signal_wake(CLOUD_WAKE_META);
+}
+
+static void push_meta_batch(uint64_t gen, NSData *data) {
+    push_meta_entry(gen, data, NO);
+}
+
+static void push_meta_done(uint64_t gen) {
+    push_meta_entry(gen, nil, YES);
 }
 
 int32_t cp_cloud_meta_start(uint64_t gen, const uint8_t *paths_bytes, size_t paths_len, int32_t is_cloud_dir) {
@@ -769,139 +783,145 @@ int32_t cp_cloud_meta_start(uint64_t gen, const uint8_t *paths_bytes, size_t pat
                 NSUInteger total = paths.count;
                 for (NSUInteger start = 0; start < total; start += batchSize) {
                     if (atomic_load(&g_meta_gen) != gen) return;
-                    NSUInteger end = MIN(start + batchSize, total);
-                    NSMutableString *out = [NSMutableString stringWithCapacity:(end - start) * 128u];
+                    @autoreleasepool {
+                        NSUInteger end = MIN(start + batchSize, total);
+                        NSMutableString *out = [NSMutableString stringWithCapacity:(end - start) * 128u];
 
-                    for (NSUInteger i = start; i < end; i++) {
-                        if ((i & 7u) == 0u && atomic_load(&g_meta_gen) != gen) return;
-                        NSString *p = paths[i];
-                        if (p.length == 0) continue;
-                        const char *cpath = [p fileSystemRepresentation];
-                        if (cpath == NULL) continue;
+                        for (NSUInteger i = start; i < end; i++) {
+                            if ((i & 7u) == 0u && atomic_load(&g_meta_gen) != gen) return;
+                            NSString *p = paths[i];
+                            if (p.length == 0) continue;
+                            const char *cpath = [p fileSystemRepresentation];
+                            if (cpath == NULL) continue;
 
-                        struct stat st;
-                        BOOL haveStat = (lstat(cpath, &st) == 0);
-                        BOOL is_dataless = haveStat && ((st.st_flags & SF_DATALESS) != 0u);
-                        BOOL is_symlink = haveStat && S_ISLNK(st.st_mode);
+                            struct stat st;
+                            BOOL haveStat = (lstat(cpath, &st) == 0);
+                            BOOL is_dataless = haveStat && ((st.st_flags & SF_DATALESS) != 0u);
+                            BOOL is_symlink = haveStat && S_ISLNK(st.st_mode);
 
-                        NSURL *url = [NSURL fileURLWithPath:p];
-                        NSURL *queryUrl = is_symlink ? ([url URLByResolvingSymlinksInPath] ?: url) : url;
-                        BOOL wantCloud = checkCloud || is_cloud_path_hint(p);
-                        NSDictionary<NSURLResourceKey, id> *vals = [queryUrl resourceValuesForKeys:(wantCloud ? cloudKeys : basicKeys) error:nil];
+                            NSURL *url = [NSURL fileURLWithPath:p];
+                            NSURL *queryUrl = is_symlink ? ([url URLByResolvingSymlinksInPath] ?: url) : url;
+                            BOOL wantCloud = checkCloud || is_cloud_path_hint(p);
+                            NSDictionary<NSURLResourceKey, id> *vals = [queryUrl resourceValuesForKeys:(wantCloud ? cloudKeys : basicKeys) error:nil];
 
-                        BOOL is_app = [vals[NSURLIsApplicationKey] boolValue];
-                        BOOL is_pkg = is_app || [vals[NSURLIsPackageKey] boolValue];
-                        BOOL is_raw_dir = [vals[NSURLIsDirectoryKey] boolValue];
-                        BOOL is_dir = is_raw_dir && !is_pkg;
+                            BOOL is_app = [vals[NSURLIsApplicationKey] boolValue];
+                            BOOL is_pkg = is_app || [vals[NSURLIsPackageKey] boolValue];
+                            BOOL is_raw_dir = [vals[NSURLIsDirectoryKey] boolValue];
+                            BOOL is_dir = is_raw_dir && !is_pkg;
 
-                        NSString *disp = [fm displayNameAtPath:p];
-                        if (disp == nil || disp.length == 0) disp = [p lastPathComponent] ?: @"";
-                        if (is_app && [[disp lowercaseString] hasSuffix:@".app"] && disp.length > 4u) {
-                            disp = [disp substringToIndex:disp.length - 4u];
-                        }
-                        NSString *kind = vals[NSURLLocalizedTypeDescriptionKey];
-                        if (kind == nil || kind.length == 0) {
-                            kind = is_app ? @"Application" : (is_dir ? @"Folder" : @"");
-                        }
-                        NSDate *modDate = vals[NSURLContentModificationDateKey];
-                        NSString *modStr = (modDate != nil) ? [df stringFromDate:modDate] : @"--";
-                        int64_t created_ns = cloud_nsdate_to_ns(vals[NSURLCreationDateKey]);
-                        int64_t added_ns = cloud_nsdate_to_ns(vals[NSURLAddedToDirectoryDateKey]);
-                        if (created_ns == 0 || added_ns == 0) {
-                            int64_t gb = 0, ga = 0;
-                            cloud_read_crtime_addedtime(cpath, is_symlink, haveStat ? &st : NULL, &gb, &ga);
-                            if (created_ns == 0) created_ns = gb;
-                            if (added_ns == 0) added_ns = ga;
-                        }
-                        NSNumber *fsize = vals[NSURLFileSizeKey];
-                        NSString *sizeStr = @"";
-                        if (!is_raw_dir && fsize != nil) {
-                            sizeStr = [bcf stringFromByteCount:[fsize longLongValue]];
-                        }
-                        NSArray *tagArr = vals[NSURLTagNamesKey];
-                        NSString *tagsCsv = ([tagArr isKindOfClass:[NSArray class]] && tagArr.count > 0)
-                            ? [tagArr componentsJoinedByString:@","]
-                            : @"";
+                            NSString *disp = [fm displayNameAtPath:p];
+                            if (disp == nil || disp.length == 0) disp = [p lastPathComponent] ?: @"";
+                            if (is_app && [[disp lowercaseString] hasSuffix:@".app"] && disp.length > 4u) {
+                                disp = [disp substringToIndex:disp.length - 4u];
+                            }
+                            NSString *kind = vals[NSURLLocalizedTypeDescriptionKey];
+                            if (kind == nil || kind.length == 0) {
+                                kind = is_app ? @"Application" : (is_dir ? @"Folder" : @"");
+                            }
+                            NSDate *modDate = vals[NSURLContentModificationDateKey];
+                            NSString *modStr = (modDate != nil) ? [df stringFromDate:modDate] : @"--";
+                            int64_t created_ns = cloud_nsdate_to_ns(vals[NSURLCreationDateKey]);
+                            int64_t added_ns = cloud_nsdate_to_ns(vals[NSURLAddedToDirectoryDateKey]);
+                            if (created_ns == 0 || added_ns == 0) {
+                                int64_t gb = 0, ga = 0;
+                                cloud_read_crtime_addedtime(cpath, is_symlink, haveStat ? &st : NULL, &gb, &ga);
+                                if (created_ns == 0) created_ns = gb;
+                                if (added_ns == 0) added_ns = ga;
+                            }
+                            NSNumber *fsize = vals[NSURLFileSizeKey];
+                            NSString *sizeStr = @"";
+                            if (!is_raw_dir && fsize != nil) {
+                                sizeStr = [bcf stringFromByteCount:[fsize longLongValue]];
+                            }
+                            NSArray *tagArr = vals[NSURLTagNamesKey];
+                            NSString *tagsCsv = ([tagArr isKindOfClass:[NSArray class]] && tagArr.count > 0)
+                                ? [tagArr componentsJoinedByString:@","]
+                                : @"";
 
-                        BOOL has_custom_icon = is_app || is_pkg || (is_dir && folder_has_custom_icon_or_color(p, cpath));
+                            BOOL has_custom_icon = is_app || is_pkg || (is_dir && folder_has_custom_icon_or_color(p, cpath));
 
-                        BOOL is_ubiq = NO;
-                        BOOL is_shared = NO;
-                        int32_t cstatus = CLOUD_STATUS_NONE;
-                        uint32_t cprog = 0u;
-                        NSString *cerr = @"";
+                            BOOL is_ubiq = NO;
+                            BOOL is_shared = NO;
+                            int32_t cstatus = CLOUD_STATUS_NONE;
+                            uint32_t cprog = 0u;
+                            NSString *cerr = @"";
 
-                        if (wantCloud) {
-                            is_ubiq = [vals[NSURLIsUbiquitousItemKey] boolValue];
-                            BOOL excluded = [vals[NSURLUbiquitousItemIsExcludedFromSyncKey] boolValue];
-                            is_shared = [vals[NSURLUbiquitousItemIsSharedKey] boolValue];
-                            if (excluded) {
-                                cstatus = CLOUD_STATUS_INELIGIBLE;
-                            } else if (is_ubiq || is_dataless) {
-                                is_ubiq = YES;
-                                NSError *dlErr = vals[NSURLUbiquitousItemDownloadingErrorKey];
-                                NSError *upErr = vals[NSURLUbiquitousItemUploadingErrorKey];
-                                BOOL hasConflict = [vals[NSURLUbiquitousItemHasUnresolvedConflictsKey] boolValue];
-                                BOOL isDl = [vals[NSURLUbiquitousItemIsDownloadingKey] boolValue];
-                                BOOL isUp = [vals[NSURLUbiquitousItemIsUploadingKey] boolValue];
-                                BOOL dlReq = [vals[NSURLUbiquitousItemDownloadRequestedKey] boolValue];
-                                NSNumber *uploadedNum = vals[NSURLUbiquitousItemIsUploadedKey];
-                                BOOL isUploaded = (uploadedNum != nil) ? [uploadedNum boolValue] : YES;
-                                NSString *dlStat = vals[NSURLUbiquitousItemDownloadingStatusKey];
+                            if (wantCloud) {
+                                is_ubiq = [vals[NSURLIsUbiquitousItemKey] boolValue];
+                                BOOL excluded = [vals[NSURLUbiquitousItemIsExcludedFromSyncKey] boolValue];
+                                is_shared = [vals[NSURLUbiquitousItemIsSharedKey] boolValue];
+                                if (excluded) {
+                                    cstatus = CLOUD_STATUS_INELIGIBLE;
+                                } else if (is_ubiq || is_dataless) {
+                                    is_ubiq = YES;
+                                    NSError *dlErr = vals[NSURLUbiquitousItemDownloadingErrorKey];
+                                    NSError *upErr = vals[NSURLUbiquitousItemUploadingErrorKey];
+                                    BOOL hasConflict = [vals[NSURLUbiquitousItemHasUnresolvedConflictsKey] boolValue];
+                                    BOOL isDl = [vals[NSURLUbiquitousItemIsDownloadingKey] boolValue];
+                                    BOOL isUp = [vals[NSURLUbiquitousItemIsUploadingKey] boolValue];
+                                    BOOL dlReq = [vals[NSURLUbiquitousItemDownloadRequestedKey] boolValue];
+                                    NSNumber *uploadedNum = vals[NSURLUbiquitousItemIsUploadedKey];
+                                    BOOL isUploaded = (uploadedNum != nil) ? [uploadedNum boolValue] : YES;
+                                    NSString *dlStat = vals[NSURLUbiquitousItemDownloadingStatusKey];
 
-                                if (upErr != nil) {
-                                    cstatus = classify_cloud_error(upErr, &cerr);
-                                } else if (dlErr != nil) {
-                                    cstatus = classify_cloud_error(dlErr, &cerr);
-                                } else if (hasConflict) {
-                                    cstatus = CLOUD_STATUS_SYNC_ERROR;
-                                    cerr = @"Unresolved iCloud sync conflict";
-                                } else if (isDl || dlReq) {
-                                    cstatus = CLOUD_STATUS_DOWNLOADING;
-                                    cprog = 25u;
-                                } else if (isUp) {
-                                    cstatus = CLOUD_STATUS_UPLOADING;
-                                    cprog = 25u;
-                                } else if (is_dataless || [dlStat isEqualToString:NSURLUbiquitousItemDownloadingStatusNotDownloaded]) {
-                                    cstatus = CLOUD_STATUS_CLOUD_ONLY;
-                                } else if (!isUploaded) {
-                                    cstatus = CLOUD_STATUS_WAITING_TO_UPLOAD;
-                                } else if (is_path_pinned_keep_downloaded(cpath)) {
-                                    cstatus = CLOUD_STATUS_KEEP_DOWNLOADED;
-                                } else if (is_dir && ubiquitous_folder_has_dataless_child(cpath)) {
-                                    cstatus = CLOUD_STATUS_CLOUD_ONLY;
-                                } else {
-                                    cstatus = CLOUD_STATUS_DOWNLOADED;
+                                    if (upErr != nil) {
+                                        cstatus = classify_cloud_error(upErr, &cerr);
+                                    } else if (dlErr != nil) {
+                                        cstatus = classify_cloud_error(dlErr, &cerr);
+                                    } else if (hasConflict) {
+                                        cstatus = CLOUD_STATUS_SYNC_ERROR;
+                                        cerr = @"Unresolved iCloud sync conflict";
+                                    } else if (isDl || dlReq) {
+                                        cstatus = CLOUD_STATUS_DOWNLOADING;
+                                        cprog = 25u;
+                                    } else if (isUp) {
+                                        cstatus = CLOUD_STATUS_UPLOADING;
+                                        cprog = 25u;
+                                    } else if (is_dataless || [dlStat isEqualToString:NSURLUbiquitousItemDownloadingStatusNotDownloaded]) {
+                                        cstatus = CLOUD_STATUS_CLOUD_ONLY;
+                                    } else if (!isUploaded) {
+                                        cstatus = CLOUD_STATUS_WAITING_TO_UPLOAD;
+                                    } else if (is_path_pinned_keep_downloaded(cpath)) {
+                                        cstatus = CLOUD_STATUS_KEEP_DOWNLOADED;
+                                    } else if (is_dir && ubiquitous_folder_has_dataless_child(cpath)) {
+                                        cstatus = CLOUD_STATUS_CLOUD_ONLY;
+                                    } else {
+                                        cstatus = CLOUD_STATUS_DOWNLOADED;
+                                    }
                                 }
                             }
+
+                            uint32_t flags = (is_app ? 1u : 0u)
+                                           | (is_pkg ? 2u : 0u)
+                                           | (is_dir ? 4u : 0u)
+                                           | (is_ubiq ? 8u : 0u)
+                                           | (is_shared ? 16u : 0u)
+                                           | (has_custom_icon ? 32u : 0u);
+
+                            [out appendFormat:@"%lu\t%u\t%d\t%u\t%@\t%@\t%@\t%@\t%@\t%@\t%lld\t%lld\n",
+                                (unsigned long)i,
+                                flags,
+                                cstatus,
+                                cprog,
+                                cloud_clean_tsv(disp),
+                                cloud_clean_tsv(kind),
+                                cloud_clean_tsv(modStr),
+                                cloud_clean_tsv(sizeStr),
+                                cloud_clean_tsv(tagsCsv),
+                                cloud_clean_tsv(cerr),
+                                (long long)created_ns,
+                                (long long)added_ns];
                         }
 
-                        uint32_t flags = (is_app ? 1u : 0u)
-                                       | (is_pkg ? 2u : 0u)
-                                       | (is_dir ? 4u : 0u)
-                                       | (is_ubiq ? 8u : 0u)
-                                       | (is_shared ? 16u : 0u)
-                                       | (has_custom_icon ? 32u : 0u);
-
-                        [out appendFormat:@"%lu\t%u\t%d\t%u\t%@\t%@\t%@\t%@\t%@\t%@\t%lld\t%lld\n",
-                            (unsigned long)i,
-                            flags,
-                            cstatus,
-                            cprog,
-                            cloud_clean_tsv(disp),
-                            cloud_clean_tsv(kind),
-                            cloud_clean_tsv(modStr),
-                            cloud_clean_tsv(sizeStr),
-                            cloud_clean_tsv(tagsCsv),
-                            cloud_clean_tsv(cerr),
-                            (long long)created_ns,
-                            (long long)added_ns];
+                        if (atomic_load(&g_meta_gen) != gen) return;
+                        NSData *utf8 = [out dataUsingEncoding:NSUTF8StringEncoding];
+                        push_meta_batch(gen, utf8);
                     }
-
-                    if (atomic_load(&g_meta_gen) != gen) return;
-                    NSData *utf8 = [out dataUsingEncoding:NSUTF8StringEncoding];
-                    push_meta_batch(gen, utf8);
                 }
+                if (atomic_load(&g_meta_gen) == gen) {
+                    push_meta_done(gen);
+                }
+                malloc_zone_pressure_relief(NULL, 0);
             }
         });
         return 1;
@@ -911,7 +931,10 @@ int32_t cp_cloud_meta_start(uint64_t gen, const uint8_t *paths_bytes, size_t pat
 int32_t cp_cloud_meta_cancel(uint64_t new_gen) {
     atomic_store(&g_meta_gen, new_gen);
     pthread_mutex_lock(&g_meta_lock);
-    for (int i = 0; i < CLOUD_META_RING_CAP; i++) g_meta_ring[i].data = nil;
+    for (int i = 0; i < CLOUD_META_RING_CAP; i++) {
+        g_meta_ring[i].data = nil;
+        g_meta_ring[i].is_done = NO;
+    }
     g_meta_head = g_meta_tail = 0;
     pthread_mutex_unlock(&g_meta_lock);
     return 1;
@@ -924,8 +947,17 @@ int32_t cp_cloud_meta_poll(uint64_t *out_gen, uint8_t *out_buf, size_t out_cap) 
     while (g_meta_head != g_meta_tail) {
         CloudMetaBatch b = g_meta_ring[g_meta_head];
         g_meta_ring[g_meta_head].data = nil;
+        g_meta_ring[g_meta_head].is_done = NO;
         g_meta_head = (g_meta_head + 1) % CLOUD_META_RING_CAP;
-        if (b.gen != cur_gen || b.data == nil || b.data.length == 0) {
+        if (b.gen != cur_gen) {
+            continue;
+        }
+        if (b.is_done) {
+            *out_gen = b.gen;
+            pthread_mutex_unlock(&g_meta_lock);
+            return -1;
+        }
+        if (b.data == nil || b.data.length == 0) {
             continue;
         }
         size_t len = MIN(b.data.length, out_cap);
@@ -1390,9 +1422,12 @@ int32_t cp_cloud_thumb_request(uint64_t gen, const uint8_t *key_bytes, size_t ke
             || !reserve_img_request(&g_thumb_lock, &g_thumb_head, &g_thumb_tail, &g_thumb_pending)) return 0;
 
         dispatch_async(g_thumb_queue, ^{
+            BOOL heldSem = NO;
             @autoreleasepool {
-                dispatch_semaphore_wait(g_thumb_sem, DISPATCH_TIME_FOREVER);
                 @try {
+                    if (atomic_load(&g_thumb_gen) != gen) return;
+                    dispatch_semaphore_wait(g_thumb_sem, DISPATCH_TIME_FOREVER);
+                    heldSem = YES;
                     if (atomic_load(&g_thumb_gen) != gen) return;
                     // CRITICAL CLOUD GUARD: never open or thumbnail dataless/cloud-only files!
                     if (!is_path_locally_available(path)) {
@@ -1427,7 +1462,7 @@ int32_t cp_cloud_thumb_request(uint64_t gen, const uint8_t *key_bytes, size_t ke
                     }
                 } @finally {
                     atomic_fetch_sub(&g_thumb_pending, 1u);
-                    dispatch_semaphore_signal(g_thumb_sem);
+                    if (heldSem) dispatch_semaphore_signal(g_thumb_sem);
                 }
             }
         });
@@ -2182,8 +2217,9 @@ int32_t cp_cloud_expand_start(uint64_t gen, const uint8_t *dir_bytes, size_t dir
                     return;
                 }
 
-                NSMutableString *out = [NSMutableString stringWithCapacity:4096u];
+                NSMutableData *out = [NSMutableData dataWithCapacity:4096u];
                 char full[PATH_MAX];
+                char lineBuf[PATH_MAX + 128];
                 struct dirent *de = NULL;
                 int iter = 0;
                 BOOL canceled = NO;
@@ -2197,6 +2233,7 @@ int32_t cp_cloud_expand_start(uint64_t gen, const uint8_t *dir_bytes, size_t dir
                     if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) {
                         continue;
                     }
+                    if (strchr(nm, '\n') != NULL || strchr(nm, '\t') != NULL) continue;
                     int n = snprintf(full, sizeof(full), "%s/%s", cdir, nm);
                     if (n <= 0 || (size_t)n >= sizeof(full)) continue;
 
@@ -2230,25 +2267,24 @@ int32_t cp_cloud_expand_start(uint64_t gen, const uint8_t *dir_bytes, size_t dir
                                    | (is_hidden ? 4u : 0u)
                                    | (is_dataless ? 8u : 0u);
 
-                    NSString *nsName = [NSString stringWithUTF8String:nm];
-                    if (nsName == nil) continue;
-                    if ([nsName containsString:@"\n"] || [nsName containsString:@"\t"]) continue;
-                    [out appendFormat:@"%u\t%llu\t%lld\t%lld\t%lld\t%@\n",
+                    int ln = snprintf(lineBuf, sizeof(lineBuf), "%u\t%llu\t%lld\t%lld\t%lld\t%s\n",
                         flags,
                         (unsigned long long)size_bytes,
                         (long long)mtime_ns,
                         (long long)birth_ns,
                         (long long)added_ns,
-                        nsName];
+                        nm);
+                    if (ln > 0 && (size_t)ln < sizeof(lineBuf)) {
+                        [out appendBytes:lineBuf length:(size_t)ln];
+                    }
                 }
                 closedir(d);
 
                 if (canceled || atomic_load(&g_expand_gen) != gen) return;
-                NSData *utf8 = [out dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
                 pthread_mutex_lock(&g_expand_lock);
                 if (atomic_load(&g_expand_gen) == gen) {
                     g_expand_ready_gen = gen;
-                    g_expand_ready_data = utf8;
+                    g_expand_ready_data = out;
                     g_expand_ready_offset = 0u;
                 }
                 pthread_mutex_unlock(&g_expand_lock);
@@ -2444,19 +2480,29 @@ static NSString *read_lazy_tags(const char *cpath, NSString *path) {
     return @"";
 }
 
-static void push_colmeta_batch(uint64_t gen, NSData *data) {
-    if (data == nil || data.length == 0) return;
+static void push_colmeta_entry(uint64_t gen, NSData *data, BOOL is_done) {
+    if (!is_done && (data == nil || data.length == 0)) return;
     pthread_mutex_lock(&g_colmeta_lock);
     int next_tail = (g_colmeta_tail + 1) % CLOUD_COLMETA_RING_CAP;
     if (next_tail == g_colmeta_head) {
         g_colmeta_ring[g_colmeta_head].data = nil;
+        g_colmeta_ring[g_colmeta_head].is_done = NO;
         g_colmeta_head = (g_colmeta_head + 1) % CLOUD_COLMETA_RING_CAP;
     }
     g_colmeta_ring[g_colmeta_tail].gen = gen;
     g_colmeta_ring[g_colmeta_tail].data = data;
+    g_colmeta_ring[g_colmeta_tail].is_done = is_done;
     g_colmeta_tail = next_tail;
     pthread_mutex_unlock(&g_colmeta_lock);
     cloud_signal_wake(CLOUD_WAKE_COLMETA);
+}
+
+static void push_colmeta_batch(uint64_t gen, NSData *data) {
+    push_colmeta_entry(gen, data, NO);
+}
+
+static void push_colmeta_done(uint64_t gen) {
+    push_colmeta_entry(gen, nil, YES);
 }
 
 int32_t cp_cloud_colmeta_start(uint64_t gen, uint32_t mask, const uint8_t *paths_bytes, size_t paths_len) {
@@ -2475,79 +2521,85 @@ int32_t cp_cloud_colmeta_start(uint64_t gen, uint32_t mask, const uint8_t *paths
                 NSUInteger total = paths.count;
                 for (NSUInteger start = 0; start < total; start += batchSize) {
                     if (atomic_load(&g_colmeta_gen) != gen) return;
-                    NSUInteger end = MIN(start + batchSize, total);
-                    NSMutableString *out = [NSMutableString stringWithCapacity:(end - start) * 128u];
+                    @autoreleasepool {
+                        NSUInteger end = MIN(start + batchSize, total);
+                        NSMutableString *out = [NSMutableString stringWithCapacity:(end - start) * 128u];
 
-                    for (NSUInteger i = start; i < end; i++) {
-                        if ((i & 7u) == 0u && atomic_load(&g_colmeta_gen) != gen) return;
-                        NSString *p = paths[i];
-                        if (p.length == 0) continue;
-                        const char *cpath = [p fileSystemRepresentation];
-                        if (cpath == NULL) continue;
+                        for (NSUInteger i = start; i < end; i++) {
+                            if ((i & 7u) == 0u && atomic_load(&g_colmeta_gen) != gen) return;
+                            NSString *p = paths[i];
+                            if (p.length == 0) continue;
+                            const char *cpath = [p fileSystemRepresentation];
+                            if (cpath == NULL) continue;
 
-                        struct stat st;
-                        BOOL haveStat = (lstat(cpath, &st) == 0);
-                        BOOL is_dataless = haveStat && ((st.st_flags & SF_DATALESS) != 0u);
-                        BOOL is_symlink = haveStat && S_ISLNK(st.st_mode);
-                        BOOL is_raw_dir = haveStat && S_ISDIR(st.st_mode);
-                        if (is_symlink) {
-                            struct stat fst;
-                            if (stat(cpath, &fst) == 0) {
-                                is_raw_dir = S_ISDIR(fst.st_mode);
-                                if ((fst.st_flags & SF_DATALESS) != 0u) is_dataless = YES;
-                            }
-                        }
-
-                        int64_t created_ns = 0;
-                        int64_t added_ns = 0;
-                        int64_t last_opened_ns = 0;
-                        NSString *version = @"";
-                        NSString *comments = @"";
-                        NSString *tagsCsv = @"";
-
-                        MDItemRef mdItem = NULL;
-                        BOOL triedMd = NO;
-
-                        if ((mask & (LAZY_COL_CREATED | LAZY_COL_ADDED)) != 0u) {
-                            cloud_read_crtime_addedtime(cpath, is_symlink, haveStat ? &st : NULL, &created_ns, &added_ns);
-                            if ((mask & LAZY_COL_ADDED) != 0u && added_ns == 0) {
-                                id xad = read_xattr_plist_or_string(cpath, "com.apple.metadata:kMDItemDateAdded");
-                                if ([xad isKindOfClass:[NSDate class]]) {
-                                    added_ns = cloud_nsdate_to_ns((NSDate *)xad);
+                            struct stat st;
+                            BOOL haveStat = (lstat(cpath, &st) == 0);
+                            BOOL is_dataless = haveStat && ((st.st_flags & SF_DATALESS) != 0u);
+                            BOOL is_symlink = haveStat && S_ISLNK(st.st_mode);
+                            BOOL is_raw_dir = haveStat && S_ISDIR(st.st_mode);
+                            if (is_symlink) {
+                                struct stat fst;
+                                if (stat(cpath, &fst) == 0) {
+                                    is_raw_dir = S_ISDIR(fst.st_mode);
+                                    if ((fst.st_flags & SF_DATALESS) != 0u) is_dataless = YES;
                                 }
                             }
-                        }
-                        if ((mask & LAZY_COL_LAST_OPENED) != 0u) {
-                            last_opened_ns = read_lazy_last_opened_ns(cpath, p, is_dataless, &mdItem, &triedMd);
-                        }
-                        if ((mask & LAZY_COL_VERSION) != 0u) {
-                            version = read_lazy_version(cpath, p, is_raw_dir, is_dataless, &mdItem, &triedMd);
-                        }
-                        if ((mask & LAZY_COL_COMMENTS) != 0u) {
-                            comments = read_lazy_comments(cpath, p, is_dataless, &mdItem, &triedMd);
-                        }
-                        if ((mask & LAZY_COL_TAGS) != 0u) {
-                            tagsCsv = read_lazy_tags(cpath, p);
-                        }
-                        if (mdItem != NULL) {
-                            CFRelease(mdItem);
+
+                            int64_t created_ns = 0;
+                            int64_t added_ns = 0;
+                            int64_t last_opened_ns = 0;
+                            NSString *version = @"";
+                            NSString *comments = @"";
+                            NSString *tagsCsv = @"";
+
+                            MDItemRef mdItem = NULL;
+                            BOOL triedMd = NO;
+
+                            if ((mask & (LAZY_COL_CREATED | LAZY_COL_ADDED)) != 0u) {
+                                cloud_read_crtime_addedtime(cpath, is_symlink, haveStat ? &st : NULL, &created_ns, &added_ns);
+                                if ((mask & LAZY_COL_ADDED) != 0u && added_ns == 0) {
+                                    id xad = read_xattr_plist_or_string(cpath, "com.apple.metadata:kMDItemDateAdded");
+                                    if ([xad isKindOfClass:[NSDate class]]) {
+                                        added_ns = cloud_nsdate_to_ns((NSDate *)xad);
+                                    }
+                                }
+                            }
+                            if ((mask & LAZY_COL_LAST_OPENED) != 0u) {
+                                last_opened_ns = read_lazy_last_opened_ns(cpath, p, is_dataless, &mdItem, &triedMd);
+                            }
+                            if ((mask & LAZY_COL_VERSION) != 0u) {
+                                version = read_lazy_version(cpath, p, is_raw_dir, is_dataless, &mdItem, &triedMd);
+                            }
+                            if ((mask & LAZY_COL_COMMENTS) != 0u) {
+                                comments = read_lazy_comments(cpath, p, is_dataless, &mdItem, &triedMd);
+                            }
+                            if ((mask & LAZY_COL_TAGS) != 0u) {
+                                tagsCsv = read_lazy_tags(cpath, p);
+                            }
+                            if (mdItem != NULL) {
+                                CFRelease(mdItem);
+                            }
+
+                            [out appendFormat:@"%lu\t%u\t%lld\t%lld\t%lld\t%@\t%@\t%@\n",
+                                (unsigned long)i,
+                                mask,
+                                (long long)created_ns,
+                                (long long)added_ns,
+                                (long long)last_opened_ns,
+                                cloud_clean_tsv(version),
+                                cloud_clean_tsv(comments),
+                                cloud_clean_tsv(tagsCsv)];
                         }
 
-                        [out appendFormat:@"%lu\t%u\t%lld\t%lld\t%lld\t%@\t%@\t%@\n",
-                            (unsigned long)i,
-                            mask,
-                            (long long)created_ns,
-                            (long long)added_ns,
-                            (long long)last_opened_ns,
-                            cloud_clean_tsv(version),
-                            cloud_clean_tsv(comments),
-                            cloud_clean_tsv(tagsCsv)];
+                        if (atomic_load(&g_colmeta_gen) != gen) return;
+                        NSData *utf8 = [out dataUsingEncoding:NSUTF8StringEncoding];
+                        push_colmeta_batch(gen, utf8);
                     }
-
-                    if (atomic_load(&g_colmeta_gen) != gen) return;
-                    NSData *utf8 = [out dataUsingEncoding:NSUTF8StringEncoding];
-                    push_colmeta_batch(gen, utf8);
                 }
+                if (atomic_load(&g_colmeta_gen) == gen) {
+                    push_colmeta_done(gen);
+                }
+                malloc_zone_pressure_relief(NULL, 0);
             }
         });
         return 1;
@@ -2557,7 +2609,10 @@ int32_t cp_cloud_colmeta_start(uint64_t gen, uint32_t mask, const uint8_t *paths
 int32_t cp_cloud_colmeta_cancel(uint64_t new_gen) {
     atomic_store(&g_colmeta_gen, new_gen);
     pthread_mutex_lock(&g_colmeta_lock);
-    for (int i = 0; i < CLOUD_COLMETA_RING_CAP; i++) g_colmeta_ring[i].data = nil;
+    for (int i = 0; i < CLOUD_COLMETA_RING_CAP; i++) {
+        g_colmeta_ring[i].data = nil;
+        g_colmeta_ring[i].is_done = NO;
+    }
     g_colmeta_head = g_colmeta_tail = 0;
     pthread_mutex_unlock(&g_colmeta_lock);
     return 1;
@@ -2570,8 +2625,17 @@ int32_t cp_cloud_colmeta_poll(uint64_t *out_gen, uint8_t *out_buf, size_t out_ca
     while (g_colmeta_head != g_colmeta_tail) {
         CloudColMetaBatch b = g_colmeta_ring[g_colmeta_head];
         g_colmeta_ring[g_colmeta_head].data = nil;
+        g_colmeta_ring[g_colmeta_head].is_done = NO;
         g_colmeta_head = (g_colmeta_head + 1) % CLOUD_COLMETA_RING_CAP;
-        if (b.gen != cur_gen || b.data == nil || b.data.length == 0) {
+        if (b.gen != cur_gen) {
+            continue;
+        }
+        if (b.is_done) {
+            *out_gen = b.gen;
+            pthread_mutex_unlock(&g_colmeta_lock);
+            return -1;
+        }
+        if (b.data == nil || b.data.length == 0) {
             continue;
         }
         size_t len = MIN(b.data.length, out_cap);

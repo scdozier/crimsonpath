@@ -1,7 +1,7 @@
 namespace crimsonpath
 
 pub const CLOUD_MAX_GPU_IMAGES: u64 = 192u64
-pub const CLOUD_DIR_CACHE_MAX: u64 = 24u64
+pub const CLOUD_DIR_CACHE_MAX: u64 = 8u64
 pub const CLOUD_STATUS_MAP_MAX: u64 = 4096u64
 pub const INSPECTOR_MIN_W: f32 = 216.0
 pub const INSPECTOR_MAX_W: f32 = 420.0
@@ -1085,11 +1085,20 @@ pub fn flush_cloud_runtime(
     // 5. Poll Phase 2 async metadata + iCloud status batches (up to 4 batches per frame)
     if s.cloud.meta_inflight_gen != 0u64 {
         let mbuf = std.Vec.zeroed_u8(65536u64)
+        let meta_touched = false
+        let meta_done = false
+        let meta_pidx = s.cloud.meta_pane_idx
         for _ in 0u64..4u64 {
             let out_gen: u64 = 0u64
             let rc = CpCloud.meta_poll(mut out_gen, mut mbuf.view_of_mut())
-            if rc <= 0 { break }
+            if rc == 0 { break }
             if out_gen != s.cloud.meta_inflight_gen { continue }
+            if rc < 0 {
+                s.cloud.meta_inflight_gen = 0u64
+                s.cloud.meta_paths.clear()
+                meta_done = true
+                break
+            }
             let pidx = s.cloud.meta_pane_idx
             if pidx >= s.panes.len() { break }
             let raw = std.text.from_utf8_lossy(mbuf.view_of()[..rc.to_u64()])
@@ -1184,58 +1193,62 @@ pub fn flush_cloud_runtime(
                     }
                 }
             }
-            if pidx < s.panes.len() {
-                cloud_dir_cache_store(mut s, s.panes[pidx].path.clone(), s.settings.show_hidden, s.panes[pidx].entries.clone())
-            }
+            meta_touched = true
             visual = true
+        }
+        // Only snapshot the full pane listing into dir_cache once metadata completes (avoids N*batches deep clones).
+        if (meta_done || meta_touched) && meta_done && meta_pidx < s.panes.len() {
+            cloud_dir_cache_store(mut s, s.panes[meta_pidx].path.clone(), s.settings.show_hidden, s.panes[meta_pidx].entries.clone())
         }
     }
 
     // 6. Poll live NSMetadataQuery incremental per-item cloud status updates (no full reload!)
-    let live_buf = std.Vec.zeroed_u8(16384u64)
-    let lrc = CpCloud.poll_live_status(mut live_buf.view_of_mut())
-    if lrc > 0 {
-        let raw = std.text.from_utf8_lossy(live_buf.view_of()[..lrc.to_u64()])
-        for ln in raw.split("\n") {
-            if ln.is_empty() { continue }
-            let cols = ln.split("\t")
-            if cols.len() < 4u64 { continue }
-            let st_code = cloud_parse_i64(cols[0]).to_i32()
-            let pct = std.num.min(100u64, cloud_parse_u64(cols[1])).to_u8()
-            let path = cols[2].trim()
-            let err_s = cols[3].trim()
-            if path.is_empty() { continue }
-            let prev = cloud_state_for(s, path)
-            if prev.is_mock { continue }
-            let st = cloud_status_from_code(st_code)
-            if !cloud_art_may_request(prev) && st != .CloudOnly && st != .Downloading {
-                cloud_invalidate_path_icons(mut s, [path.clone()])
+    if !s.cloud.watched_cloud_dir.is_empty() || (wake & CLOUD_WAKE_LIVE_STATUS) != 0 {
+        let live_buf = std.Vec.zeroed_u8(16384u64)
+        let lrc = CpCloud.poll_live_status(mut live_buf.view_of_mut())
+        if lrc > 0 {
+            let raw = std.text.from_utf8_lossy(live_buf.view_of()[..lrc.to_u64()])
+            for ln in raw.split("\n") {
+                if ln.is_empty() { continue }
+                let cols = ln.split("\t")
+                if cols.len() < 4u64 { continue }
+                let st_code = cloud_parse_i64(cols[0]).to_i32()
+                let pct = std.num.min(100u64, cloud_parse_u64(cols[1])).to_u8()
+                let path = cols[2].trim()
+                let err_s = cols[3].trim()
+                if path.is_empty() { continue }
+                let prev = cloud_state_for(s, path)
+                if prev.is_mock { continue }
+                let st = cloud_status_from_code(st_code)
+                if !cloud_art_may_request(prev) && st != .CloudOnly && st != .Downloading {
+                    cloud_invalidate_path_icons(mut s, [path.clone()])
+                }
+                s.cloud.status_map.insert(path.clone(), CloudItemState {
+                    status: st,
+                    progress: pct,
+                    error_msg: err_s,
+                    is_ubiquitous: true,
+                    is_shared: prev.is_shared,
+                    has_custom_icon: prev.has_custom_icon,
+                    is_mock: false,
+                })
+                if st == .Downloading || st == .Uploading {
+                    ensure_progress_ring_texture(mut s, mut sh, pct)
+                }
+                visual = true
             }
-            s.cloud.status_map.insert(path.clone(), CloudItemState {
-                status: st,
-                progress: pct,
-                error_msg: err_s,
-                is_ubiquitous: true,
-                is_shared: prev.is_shared,
-                has_custom_icon: prev.has_custom_icon,
-                is_mock: false,
-            })
-            if st == .Downloading || st == .Uploading {
-                ensure_progress_ring_texture(mut s, mut sh, pct)
+        }
+        let agg_a: u32 = 0u32
+        let agg_p: u32 = 0u32
+        let _ = CpCloud.aggregate_progress(mut agg_a, mut agg_p)
+        if agg_a != s.cloud.agg_active_transfers || agg_p != s.cloud.agg_progress_pct {
+            s.cloud.agg_active_transfers = agg_a
+            s.cloud.agg_progress_pct = agg_p
+            if agg_a > 0u32 {
+                ensure_progress_ring_texture(mut s, mut sh, std.num.min(100u32, agg_p).to_u8())
             }
             visual = true
         }
-    }
-    let agg_a: u32 = 0u32
-    let agg_p: u32 = 0u32
-    let _ = CpCloud.aggregate_progress(mut agg_a, mut agg_p)
-    if agg_a != s.cloud.agg_active_transfers || agg_p != s.cloud.agg_progress_pct {
-        s.cloud.agg_active_transfers = agg_a
-        s.cloud.agg_progress_pct = agg_p
-        if agg_a > 0u32 {
-            ensure_progress_ring_texture(mut s, mut sh, std.num.min(100u32, agg_p).to_u8())
-        }
-        visual = true
     }
 
     // 7. Sync native cancellation generations before polling/queuing so stale-gen ring items are purged immediately.
@@ -1249,48 +1262,53 @@ pub fn flush_cloud_runtime(
     }
 
     // 8. Poll ready async thumbnails first (up to 16 per frame) to free ring slots before queuing new work.
-    let kbuf = std.Vec.zeroed_u8(4096u64)
-    let tbuf = std.Vec.zeroed_u8(MEM_THUMB_MAX_DIM.to_u64() * MEM_THUMB_MAX_DIM.to_u64() * 4u64)
-    for _ in 0u64..16u64 {
-        let out_gen: u64 = 0u64
-        let out_st: i32 = 0
-        let klen: u32 = 0u32
-        let tw: u32 = 0u32
-        let th: u32 = 0u32
-        let rc = CpCloud.thumb_poll(mut out_gen, mut out_st, mut kbuf.view_of_mut(), mut klen, mut tbuf.view_of_mut(), mut tw, mut th)
-        if rc == 0 { break }
-        if out_gen != s.cloud.thumb_gen || klen == 0u32 { continue }
-        let key = std.text.from_utf8_lossy(kbuf.view_of()[..klen.to_u64()])
-        let _ = s.cloud.thumbs_requested.remove(key.clone())
-        if out_st == 1 && rc > 0 && tw > 0u32 && th > 0u32 {
-            if cloud_upload_image_bounded(mut s, mut sh, key, tbuf.view_of()[..rc.to_u64()], tw, th) {
-                visual = true
+    if !s.cloud.thumbs_requested.is_empty() || (wake & CLOUD_WAKE_THUMB) != 0 {
+        let kbuf = std.Vec.zeroed_u8(4096u64)
+        let tbuf = std.Vec.zeroed_u8(MEM_THUMB_MAX_DIM.to_u64() * MEM_THUMB_MAX_DIM.to_u64() * 4u64)
+        for _ in 0u64..16u64 {
+            let out_gen: u64 = 0u64
+            let out_st: i32 = 0
+            let klen: u32 = 0u32
+            let tw: u32 = 0u32
+            let th: u32 = 0u32
+            let rc = CpCloud.thumb_poll(mut out_gen, mut out_st, mut kbuf.view_of_mut(), mut klen, mut tbuf.view_of_mut(), mut tw, mut th)
+            if rc == 0 { break }
+            if out_gen != s.cloud.thumb_gen || klen == 0u32 { continue }
+            let key = std.text.from_utf8_lossy(kbuf.view_of()[..klen.to_u64()])
+            let _ = s.cloud.thumbs_requested.remove(key.clone())
+            if out_st == 1 && rc > 0 && tw > 0u32 && th > 0u32 {
+                if cloud_upload_image_bounded(mut s, mut sh, key, tbuf.view_of()[..rc.to_u64()], tw, th) {
+                    visual = true
+                }
+            } else {
+                // Native non-local results are negative-cached until cloud status changes.
+                s.image_failed.insert(key, true)
             }
-        } else {
-            // Native non-local results are negative-cached until cloud status changes.
-            s.image_failed.insert(key, true)
         }
     }
 
     // 9. Poll ready async file-specific custom icons (up to 16 per frame) before queuing new work.
-    let ibuf = std.Vec.zeroed_u8(MEM_ICON_MAX_DIM.to_u64() * MEM_ICON_MAX_DIM.to_u64() * 4u64)
-    for _ in 0u64..16u64 {
-        let out_gen: u64 = 0u64
-        let out_st: i32 = 0
-        let klen: u32 = 0u32
-        let iw: u32 = 0u32
-        let ih: u32 = 0u32
-        let rc = CpCloud.icon_poll(mut out_gen, mut out_st, mut kbuf.view_of_mut(), mut klen, mut ibuf.view_of_mut(), mut iw, mut ih)
-        if rc == 0 { break }
-        if out_gen != s.cloud.icon_gen || klen == 0u32 { continue }
-        let key = std.text.from_utf8_lossy(kbuf.view_of()[..klen.to_u64()])
-        let _ = s.cloud.icons_requested.remove(key.clone())
-        if out_st == 1 && rc > 0 && iw > 0u32 && ih > 0u32 {
-            if cloud_upload_image_bounded(mut s, mut sh, key, ibuf.view_of()[..rc.to_u64()], iw, ih) {
-                visual = true
+    if !s.cloud.icons_requested.is_empty() || (wake & CLOUD_WAKE_ICON) != 0 {
+        let kbuf = std.Vec.zeroed_u8(4096u64)
+        let ibuf = std.Vec.zeroed_u8(MEM_ICON_MAX_DIM.to_u64() * MEM_ICON_MAX_DIM.to_u64() * 4u64)
+        for _ in 0u64..16u64 {
+            let out_gen: u64 = 0u64
+            let out_st: i32 = 0
+            let klen: u32 = 0u32
+            let iw: u32 = 0u32
+            let ih: u32 = 0u32
+            let rc = CpCloud.icon_poll(mut out_gen, mut out_st, mut kbuf.view_of_mut(), mut klen, mut ibuf.view_of_mut(), mut iw, mut ih)
+            if rc == 0 { break }
+            if out_gen != s.cloud.icon_gen || klen == 0u32 { continue }
+            let key = std.text.from_utf8_lossy(kbuf.view_of()[..klen.to_u64()])
+            let _ = s.cloud.icons_requested.remove(key.clone())
+            if out_st == 1 && rc > 0 && iw > 0u32 && ih > 0u32 {
+                if cloud_upload_image_bounded(mut s, mut sh, key, ibuf.view_of()[..rc.to_u64()], iw, ih) {
+                    visual = true
+                }
+            } else {
+                s.image_failed.insert(key, true)
             }
-        } else {
-            s.image_failed.insert(key, true)
         }
     }
 

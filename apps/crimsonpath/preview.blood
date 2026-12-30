@@ -174,6 +174,7 @@ priv fn any_overlay_covers_inspector(s: AppState) -> bool {
 /// Returns the selected local file path when the Inspector preview box should host a native `QLPreviewView`.
 pub fn preview_inspector_should_host_ql(s: AppState) -> Option<str> {
     if any_overlay_covers_inspector(s) { return .None }
+    if pages_show_downloads_space_panel(s) { return .None }
     if !s.inspector_open || s.active_tab != .Folder || s.layout_kind != .OnePane {
         return .None
     }

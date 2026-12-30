@@ -553,11 +553,6 @@ pub fn pages_drain_pkg_worker(
     res_ch: std.sync.Channel<PagesPkgRes>,
 ) -> bool {
     let changed = false
-    if s.pages.pkg_scan_pending {
-        s.pages.pkg_scan_pending = false
-        let _ = req_sink.send(PagesPkgReq { gen: s.pages.pkg_scan_gen, home: s.home_dir.clone() })
-        changed = true
-    }
     loop {
         match res_ch.try_recv() {
             .Ok(res) => {
@@ -565,6 +560,12 @@ pub fn pages_drain_pkg_worker(
                 changed = true
             }
             .Err(_) => break
+        }
+    }
+    if s.pages.pkg_scan_pending {
+        if req_sink.try_send(PagesPkgReq { gen: s.pages.pkg_scan_gen, home: s.home_dir.clone() }) is .Ok(_) {
+            s.pages.pkg_scan_pending = false
+            changed = true
         }
     }
     changed

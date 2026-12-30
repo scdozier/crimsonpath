@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <fts.h>
 #include <limits.h>
+#include <malloc/malloc.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -78,6 +79,10 @@ static id               g_event_monitor = nil;
 static atomic_bool      g_fs_pending = false;
 static atomic_bool      g_sizes_pending = false;
 static NSMutableDictionary<NSString *, id> *g_watches = nil;
+static NSMutableSet<NSString *> *g_fs_changed_dirs = nil;
+static BOOL             g_fs_changed_overflow = NO;
+static BOOL             g_fs_debounce_armed = NO;
+static dispatch_queue_t g_watch_queue = nil;
 static pthread_mutex_t  g_size_lock = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSString *, NSNumber *> *g_bundle_sizes = nil;
 static NSMutableSet<NSString *> *g_bundle_inflight = nil;
@@ -606,13 +611,17 @@ int32_t cp_macos_init(void) {
 
 
 // Newline-separated folders to watch; the kernel wakes us, so an idle window never redraws.
-// shortcut: sees entries added, removed or renamed, not in-place writes; use FSEvents if sizes must update live.
+// Coalesces bursts over 250ms and records changed directory paths so unrelated tabs/windows stay warm.
 int32_t cp_macos_watch_dirs(const uint8_t *paths, size_t len) {
     @autoreleasepool {
         NSString *joined = nsstring_from_bytes(paths, len);
         NSSet<NSString *> *want = [NSSet setWithArray:[joined componentsSeparatedByString:@"\n"]];
         if (g_watches == nil) {
             g_watches = [NSMutableDictionary dictionary];
+        }
+        if (g_watch_queue == nil) {
+            dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+            g_watch_queue = dispatch_queue_create("com.scdozier.crimsonpath.dir_watch", attr);
         }
         for (NSString *p in [g_watches allKeys]) {
             if (![want containsObject:p]) {
@@ -631,14 +640,55 @@ int32_t cp_macos_watch_dirs(const uint8_t *paths, size_t len) {
             }
             dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd,
                 DISPATCH_VNODE_WRITE | DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME,
-                dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+                g_watch_queue);
             if (src == NULL) {
                 close(fd);
                 continue;
             }
+            NSString *pathCopy = [p copy];
             dispatch_source_set_event_handler(src, ^{
-                if (!atomic_exchange(&g_fs_pending, true)) {
-                    enqueue_event(CP_EVT_FS_CHANGED, 0.0f, 0.0f);
+                unsigned long flags = dispatch_source_get_data(src);
+                BOOL armTimer = NO;
+                pthread_mutex_lock(&g_lock);
+                if (g_fs_changed_dirs == nil) {
+                    g_fs_changed_dirs = [NSMutableSet set];
+                }
+                if (!g_fs_changed_overflow) {
+                    if ([g_fs_changed_dirs count] >= 64u) {
+                        g_fs_changed_overflow = YES;
+                        [g_fs_changed_dirs removeAllObjects];
+                    } else {
+                        [g_fs_changed_dirs addObject:pathCopy];
+                    }
+                }
+                if (!g_fs_debounce_armed) {
+                    g_fs_debounce_armed = YES;
+                    armTimer = YES;
+                }
+                pthread_mutex_unlock(&g_lock);
+
+                if ((flags & (DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME)) != 0ul) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (g_watches[pathCopy] == (id)src) {
+                            [g_watches removeObjectForKey:pathCopy];
+                        }
+                        dispatch_source_cancel(src);
+                    });
+                }
+
+                if (armTimer) {
+                    dispatch_after(
+                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
+                        g_watch_queue,
+                        ^{
+                            pthread_mutex_lock(&g_lock);
+                            g_fs_debounce_armed = NO;
+                            pthread_mutex_unlock(&g_lock);
+                            if (!atomic_exchange(&g_fs_pending, true)) {
+                                enqueue_event(CP_EVT_FS_CHANGED, 0.0f, 0.0f);
+                            }
+                        }
+                    );
                 }
             });
             dispatch_source_set_cancel_handler(src, ^{ close(fd); });
@@ -646,6 +696,32 @@ int32_t cp_macos_watch_dirs(const uint8_t *paths, size_t len) {
             g_watches[p] = src;
         }
         return (int32_t)g_watches.count;
+    }
+}
+
+int32_t cp_macos_poll_fs_changed_dirs(uint8_t *out_buf, size_t out_cap) {
+    @autoreleasepool {
+        NSArray<NSString *> *dirs = nil;
+        BOOL overflow = NO;
+        pthread_mutex_lock(&g_lock);
+        overflow = g_fs_changed_overflow;
+        g_fs_changed_overflow = NO;
+        if (!overflow && g_fs_changed_dirs != nil && [g_fs_changed_dirs count] > 0u) {
+            dirs = [g_fs_changed_dirs allObjects];
+        }
+        [g_fs_changed_dirs removeAllObjects];
+        pthread_mutex_unlock(&g_lock);
+
+        if (overflow || dirs == nil || [dirs count] == 0u || out_buf == NULL || out_cap == 0u) {
+            return 0;
+        }
+        NSString *joined = [dirs componentsJoinedByString:@"\n"];
+        NSData *utf8 = [joined dataUsingEncoding:NSUTF8StringEncoding];
+        if (utf8 == nil || [utf8 length] == 0u || [utf8 length] > out_cap) {
+            return 0;
+        }
+        memcpy(out_buf, [utf8 bytes], [utf8 length]);
+        return (int32_t)[utf8 length];
     }
 }
 
@@ -1857,8 +1933,12 @@ static uint64_t compute_bundle_size_sync(NSString *path) {
         return 0u;
     }
     uint64_t total = 0u;
+    uint64_t visited = 0u;
     FTSENT *ent = NULL;
     while ((ent = fts_read(tree)) != NULL) {
+        if (++visited > 250000u) {
+            break;
+        }
         if (ent->fts_info == FTS_D && ent->fts_statp != NULL && (ent->fts_statp->st_flags & SF_DATALESS) != 0) {
             fts_set(tree, ent, FTS_SKIP);
             continue;
@@ -1912,6 +1992,7 @@ int32_t cp_macos_bundle_size(
                     g_bundle_sizes[pathCopy] = @(bytes);
                     [g_bundle_inflight removeObject:pathCopy];
                     pthread_mutex_unlock(&g_size_lock);
+                    malloc_zone_pressure_relief(NULL, 0);
                     if (!atomic_exchange(&g_sizes_pending, true)) {
                         enqueue_event(CP_EVT_SIZES_READY, 0.0f, 0.0f);
                     }

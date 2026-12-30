@@ -467,8 +467,20 @@ priv fn drain_macos_bridge_events(
         } else if ev.kind == MACOS_EVT_PEEK {
             update(mut state, .TogglePeekSelected, mut cmds)
         } else if ev.kind == MACOS_EVT_FS_CHANGED {
-            folder_views_on_fs_changed(mut state)
-            refresh_all_windows_active_tabs(mut state)
+            let dbuf = std.Vec.zeroed_u8(16384u64)
+            let dlen = CpMacOs.poll_fs_changed_dirs(mut dbuf.view_of_mut())
+            let changed_dirs: Vec<str> = []
+            if dlen > 0 {
+                let raw = std.text.from_utf8_lossy(dbuf.view_of()[..dlen.to_u64()])
+                for ln in raw.split("\n") {
+                    let clean = ln.trim()
+                    if !clean.is_empty() {
+                        changed_dirs.push(clean)
+                    }
+                }
+            }
+            folder_views_on_fs_changed_dirs(mut state, changed_dirs.clone())
+            refresh_windows_for_changed_dirs(mut state, changed_dirs)
             need_all = true
         } else if ev.kind == MACOS_EVT_MD_IMAGE {
             need_all = true

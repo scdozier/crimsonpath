@@ -99,6 +99,7 @@ pub struct AppState {
     // Window geometry & sidebar/splitter resize state
     pub win_w: f32 = 1360.0
     pub win_h: f32 = 860.0
+    pub win_scale: f32 = 2.0
     pub sidebar_w: f32 = SIDEBAR_DEFAULT_W
     pub sidebar_drag_active: bool = false
     pub sidebar_drag_start_x: f32 = 0.0

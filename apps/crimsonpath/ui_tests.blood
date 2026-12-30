@@ -780,7 +780,8 @@ test "app bundle icons resolve distinct artwork via sync file_icon and async clo
         assert w1 == 64u32 && h1 == 64u32 && w2 == 64u32 && h2 == 64u32
         assert rgba_diff_pixels(mail_rgba.view_of(), prev_rgba.view_of()) > 600u64
 
-        // 2. Async CpCloud.icon_request / icon_poll (drives List & Grid views) must resolve distinct icons.
+        // 2. Async CpCloud.icon_request / icon_poll (drives List & Grid views) must resolve distinct icons
+        //    at both compact List sizes (64px) and high-res Retina Grid sizes (192px).
         let _ = CpCloud.init()
         let gen: u64 = 9001u64
         let _ = CpCloud.icon_cancel(gen)
@@ -791,12 +792,13 @@ test "app bundle icons resolve distinct artwork via sync file_icon and async clo
         for tp in targets {
             let kb = std.bytes.of_str("cicon:${tp}")
             let tpb = std.bytes.of_str(tp)
-            assert CpCloud.icon_request(gen, kb.view_of(), tpb.view_of(), 64u32) == 1
+            assert CpCloud.icon_request(gen, kb.view_of(), tpb.view_of(), 192u32, 2.0) == 1
         }
 
+        let hi_sz: u64 = 192u64 * 192u64 * 4u64
         let got: Map<str, Vec<u8>> = Map.new()
         let kbuf = std.Vec.zeroed_u8(1024u64)
-        let ibuf = std.Vec.zeroed_u8(sz)
+        let ibuf = std.Vec.zeroed_u8(hi_sz)
         let tries: u64 = 0u64
         while got.len() < targets.len() && tries < 400u64 {
             let og: u64 = 0u64
@@ -810,7 +812,7 @@ test "app bundle icons resolve distinct artwork via sync file_icon and async clo
                 tries += 1u64
                 continue
             }
-            if og == gen && ost == 1 && rc == sz.to_i32() && rw == 64u32 && rh == 64u32 && klen > 0u32 {
+            if og == gen && ost == 1 && rc == hi_sz.to_i32() && rw == 192u32 && rh == 192u32 && klen > 0u32 {
                 let k = std.text.from_utf8_lossy(kbuf.view_of()[..klen.to_u64()])
                 got.insert(k, ibuf.clone())
             }
@@ -819,11 +821,39 @@ test "app bundle icons resolve distinct artwork via sync file_icon and async clo
         let .Some(a_mail) = got.lookup("cicon:${p_mail}") else { assert false; return }
         let .Some(a_prev) = got.lookup("cicon:${p_prev}") else { assert false; return }
         let .Some(a_free) = got.lookup("cicon:${p_free}") else { assert false; return }
-        assert rgba_diff_pixels(a_mail.view_of(), a_prev.view_of()) > 600u64
-        assert rgba_diff_pixels(a_mail.view_of(), a_free.view_of()) > 600u64
-        assert rgba_diff_pixels(a_prev.view_of(), a_free.view_of()) > 600u64
+        assert rgba_diff_pixels(a_mail.view_of(), a_prev.view_of()) > 5000u64
+        assert rgba_diff_pixels(a_mail.view_of(), a_free.view_of()) > 5000u64
+        assert rgba_diff_pixels(a_prev.view_of(), a_free.view_of()) > 5000u64
         if got.lookup("cicon:/Applications/Safari.app") is .Some(a_saf) {
-            assert rgba_diff_pixels(a_saf.view_of(), a_mail.view_of()) > 600u64
+            assert rgba_diff_pixels(a_saf.view_of(), a_mail.view_of()) > 5000u64
         }
+
+        // 3. Large Grid Retina size (256px) must not be clamped down to 64px.
+        let gen2: u64 = 9002u64
+        let _ = CpCloud.icon_cancel(gen2)
+        let kb2 = std.bytes.of_str("cicon:${p_mail}")
+        let pb2 = std.bytes.of_str(p_mail)
+        assert CpCloud.icon_request(gen2, kb2.view_of(), pb2.view_of(), 256u32, 2.0) == 1
+        let max_sz: u64 = 256u64 * 256u64 * 4u64
+        let ibuf2 = std.Vec.zeroed_u8(max_sz)
+        let got_256 = false
+        let tries2: u64 = 0u64
+        while !got_256 && tries2 < 400u64 {
+            let og: u64 = 0u64
+            let ost: i32 = 0
+            let klen: u32 = 0u32
+            let rw: u32 = 0u32
+            let rh: u32 = 0u32
+            let rc = CpCloud.icon_poll(mut og, mut ost, mut kbuf.view_of_mut(), mut klen, mut ibuf2.view_of_mut(), mut rw, mut rh)
+            if rc == 0 {
+                std.sys.Clock.sleep(std.time.millis(10))
+                tries2 += 1u64
+                continue
+            }
+            if og == gen2 && ost == 1 && rc == max_sz.to_i32() && rw == 256u32 && rh == 256u32 {
+                got_256 = true
+            }
+        }
+        assert got_256
     }
 }

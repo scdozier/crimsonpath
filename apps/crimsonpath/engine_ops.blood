@@ -1504,7 +1504,6 @@ pub fn update(
         }
         .ToggleFileColorTag { path, tag } => {
             undo_toggle_color_tag(mut s, path, tag)
-            cloud_invalidate_path_icons(mut s, [path.clone()])
         }
         .OpenSpecialMacLocation(kind) => {
             close_transient_menus(mut s)
@@ -3066,14 +3065,9 @@ pub fn flush_pending_macos_ops(
         any_visual_update = true
     }
 
-    // Before enrichment, so a tag just removed is not read back from disk.
-    if s.pending_tag_update is .Some((p, tags_csv)) {
-        let pb = std.bytes.of_str(p)
-        let tb = std.bytes.of_str(tags_csv)
-        let _ = CpMacOs.set_tags(pb.view_of(), tb.view_of())
-        s.pending_tag_update = .None
+    if tags_flush_disk_ops(mut s) {
+        any_visual_update = true
     }
-    tags_flush_disk_ops(mut s)
     if tags_hydrate_pending_from_disk(mut s) {
         any_visual_update = true
     }

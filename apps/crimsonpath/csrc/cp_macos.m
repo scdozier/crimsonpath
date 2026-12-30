@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
+#import "cp_tags.h"
 #import "cp_updater.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -16,7 +17,6 @@
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <sys/un.h>
-#include <sys/xattr.h>
 #include <unistd.h>
 
 enum {
@@ -1465,39 +1465,6 @@ static int32_t macos_default_tag_color(NSString *name) {
     return 0;
 }
 
-static BOOL macos_sync_finder_info_label(const char *cpath, int32_t labelColor) {
-    int32_t clamped = (labelColor >= 1 && labelColor <= 7) ? labelColor : 0;
-    uint8_t info[32];
-    memset(info, 0, sizeof(info));
-    ssize_t got = getxattr(cpath, "com.apple.FinderInfo", info, sizeof(info), 0, XATTR_NOFOLLOW);
-    if (got < 0) {
-        if (errno == ENOATTR || errno == ENOENT) {
-            if (clamped == 0) return YES;
-            info[9] = (uint8_t)((clamped & 0x7) << 1);
-            int wrc = setxattr(cpath, "com.apple.FinderInfo", info, sizeof(info), 0, XATTR_NOFOLLOW);
-            return (wrc == 0 || errno == ENOTSUP || errno == EOPNOTSUPP);
-        }
-        return (errno == ENOTSUP || errno == EOPNOTSUPP);
-    }
-    uint8_t prev_b9 = info[9];
-    uint8_t next_b9 = (uint8_t)((prev_b9 & ~0x0Eu) | (uint8_t)((clamped & 0x7) << 1));
-    info[9] = next_b9;
-    BOOL allZero = YES;
-    for (size_t i = 0; i < sizeof(info); i++) {
-        if (info[i] != 0) {
-            allZero = NO;
-            break;
-        }
-    }
-    if (allZero) {
-        int rrc = removexattr(cpath, "com.apple.FinderInfo", XATTR_NOFOLLOW);
-        return (rrc == 0 || errno == ENOATTR || errno == ENOENT || errno == ENOTSUP || errno == EOPNOTSUPP);
-    }
-    if (got == (ssize_t)sizeof(info) && prev_b9 == next_b9) return YES;
-    int wrc = setxattr(cpath, "com.apple.FinderInfo", info, sizeof(info), 0, XATTR_NOFOLLOW);
-    return (wrc == 0 || errno == ENOTSUP || errno == EOPNOTSUPP);
-}
-
 int32_t cp_macos_set_tags(
     const uint8_t *path_bytes,
     size_t         path_len,
@@ -1506,13 +1473,6 @@ int32_t cp_macos_set_tags(
 ) {
     @autoreleasepool {
         NSString *path = nsstring_from_bytes(path_bytes, path_len);
-        if (path == nil || [path length] == 0) {
-            return -1;
-        }
-        const char *cpath = [path fileSystemRepresentation];
-        if (cpath == NULL || cpath[0] == '\0') {
-            return -2;
-        }
         NSString *raw = nsstring_from_bytes(tags_bytes, tags_len);
         NSMutableArray<NSString *> *list = [NSMutableArray array];
         int32_t lastColor = 0;
@@ -1530,25 +1490,7 @@ int32_t cp_macos_set_tags(
                 }
             }
         }
-        if ([list count] == 0) {
-            int rc = removexattr(cpath, "com.apple.metadata:_kMDItemUserTags", XATTR_NOFOLLOW);
-            if (rc != 0 && errno != ENOATTR && errno != ENOENT) {
-                return -3;
-            }
-            return macos_sync_finder_info_label(cpath, 0) ? 1 : -3;
-        }
-        NSData *bplist = [NSPropertyListSerialization dataWithPropertyList:list
-                                                                    format:NSPropertyListBinaryFormat_v1_0
-                                                                   options:0
-                                                                     error:nil];
-        if (bplist == nil) {
-            return -3;
-        }
-        int rc = setxattr(cpath, "com.apple.metadata:_kMDItemUserTags", bplist.bytes, bplist.length, 0, XATTR_NOFOLLOW);
-        if (rc != 0) {
-            return -3;
-        }
-        return macos_sync_finder_info_label(cpath, lastColor) ? 1 : -3;
+        return cp_tags_write_entries(path, list, lastColor);
     }
 }
 

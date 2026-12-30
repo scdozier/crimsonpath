@@ -368,7 +368,7 @@ priv fn hover_center_of(
 }
 
 test "toolbar More menu hover switches submenus clicks actions and defers Import from iPhone or iPad by one frame" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, CpTags } {
         let tmp = std.r#test.TempDir.with_prefix("cp2test_more_ix_")?
         defer { tmp.close_quiet() }
         let root = tmp.path()
@@ -535,6 +535,7 @@ test "toolbar More menu hover switches submenus clicks actions and defers Import
         assert s.tag_ui.ctx_hover_tag.is_some()
         click_center_of(mut sess, mut s, first_dot)
         assert !s.layout_popover_open
+        assert tags_flush_disk_ops(mut s)
         assert !tags_known_on_path(s, md_file).is_empty()
 
         // Cached native Open With app list renders cleanly and queues launch

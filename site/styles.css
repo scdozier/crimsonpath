@@ -790,6 +790,13 @@
     box-shadow: var(--inset-highlight);
   }
 
+  .release-note {
+    margin-block-end: 1rem;
+    color: var(--text-muted);
+    font-size: 0.92rem;
+    line-height: 1.56;
+  }
+
   .download-actions {
     display: flex;
     flex-wrap: wrap;

@@ -260,7 +260,7 @@ pub fn mem_live_image_room(s: AppState) -> (u64, u64) {
     let inflight_new_entries: u64 = 0u64
     let inflight_extra_bytes: u64 = 0u64
     for key in s.cloud.thumbs_requested.keys() {
-        let req_dim = s.cloud.thumbs_requested.lookup(key) ?? MEM_THUMB_MAX_DIM
+        let req_dim = cloud_pending_thumb_px(s, key)
         let req_b = mem_estimate_image_bytes(req_dim, req_dim)
         if s.image_ids.contains_str(key) {
             let cur_b = match s.mem_cache.entry_bytes.lookup(key) {

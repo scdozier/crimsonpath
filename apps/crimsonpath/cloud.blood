@@ -35,9 +35,10 @@ extern service CpCloud {
     fn aggregate_progress(mut out_active: u32, mut out_pct: u32) -> i32 = "cp_cloud_aggregate_progress"
 
     fn thumb_cancel(new_gen: u64) -> i32 = "cp_cloud_thumb_cancel"
-    fn thumb_request(gen: u64, key: [u8], path: [u8], max_dim: u32, scale: f32) -> i32 = "cp_cloud_thumb_request"
+    fn thumb_request(gen: u64, request_id: u64, key: [u8], path: [u8], max_dim: u32, scale: f32) -> i32 = "cp_cloud_thumb_request"
     fn thumb_poll(
         mut out_gen: u64,
+        mut out_request_id: u64,
         mut out_status: i32,
         mut out_key: [u8],
         mut out_key_len: u32,
@@ -217,7 +218,8 @@ pub struct CloudRuntime {
 
     pub thumb_gen: u64 = 0u64
     pub thumb_gen_synced: u64 = 0u64
-    pub thumbs_requested: Map<str, u32> = Map.new()
+    pub thumb_request_seq: u64 = 0u64
+    pub thumbs_requested: Map<str, Vec<(u64, u32)>> = Map.new()
     pub thumb_cached_dim: Map<str, u32> = Map.new()
     pub icon_gen: u64 = 0u64
     pub icon_gen_synced: u64 = 0u64
@@ -1004,6 +1006,51 @@ priv fn cloud_cached_thumb_satisfies(s: AppState, key: str, desired_px: u32) -> 
     }
 }
 
+pub fn cloud_pending_thumb_px(s: AppState, key: str) -> u32 {
+    if s.cloud.thumbs_requested.get_view(key) is .Some(requests) {
+        let (_, px) = requests[requests.len() - 1u64]
+        return px
+    }
+    0u32
+}
+
+priv fn cloud_apply_thumb_result(
+    mut s: AppState,
+    mut sh: ui.Window,
+    gen: u64,
+    request_id: u64,
+    key: str,
+    rgba: [u8],
+    w: u32,
+    h: u32,
+) -> bool needs { ui.WindowHost } {
+    if gen != s.cloud.thumb_gen { return false }
+    let .Some(requests) = s.cloud.thumbs_requested.remove(key.clone()) else { return false }
+    let req_dim: u32 = 0u32
+    for i in 0u64..requests.len() {
+        let (id, dim) = requests[i]
+        if id == request_id {
+            req_dim = dim
+            let _ = requests.try_remove(i)
+            break
+        }
+    }
+    if !requests.is_empty() {
+        s.cloud.thumbs_requested.insert(key.clone(), requests)
+    }
+    if req_dim == 0u32 || cloud_cached_thumb_satisfies(s, key, req_dim) { return false }
+    if rgba.is_empty() || w == 0u32 || h == 0u32 {
+        // A lower-tier failure cannot preempt a pending upgrade.
+        if cloud_pending_thumb_px(s, key) < req_dim {
+            s.image_failed.insert(key.clone(), true)
+        }
+        return false
+    }
+    if !cloud_upload_image_bounded(mut s, mut sh, key, rgba, w, h) { return false }
+    s.cloud.thumb_cached_dim.insert(key.clone(), req_dim)
+    true
+}
+
 priv fn cloud_current_key_bytes(s: AppState, key: str) -> u64 {
     if !s.image_ids.contains_str(key) {
         return 0u64
@@ -1098,39 +1145,29 @@ priv fn queue_visible_async_thumbs_and_icons(
             queue_icon_at_px(mut s, ent.path, desired_px, scale, mut icon_budget, mut entry_room, mut byte_room)
         }
 
-        if thumb_budget > 0u64 && allow_thumb && !s.image_failed.contains_str(tkey) {
-            let desired_thumb = cloud_desired_thumb_px(s, pane_idx, ent)
-            if !cloud_cached_thumb_satisfies(s, tkey, desired_thumb) {
-                let already_inflight = if s.cloud.thumbs_requested.lookup(tkey) is .Some(in_px) { in_px >= desired_thumb } else { false }
-                if !already_inflight {
-                    let already_cached = s.image_ids.contains_str(tkey)
-                    let req_bytes = mem_estimate_image_bytes(desired_thumb, desired_thumb)
-                    let extra_bytes = if already_cached {
-                        let cur_b = cloud_current_key_bytes(s, tkey)
-                        if req_bytes > cur_b { req_bytes - cur_b } else { 0u64 }
-                    } else {
-                        req_bytes
-                    }
-                    if (already_cached || entry_room > 0u64) && byte_room >= extra_bytes {
-                        let kb = std.bytes.of_str(tkey)
-                        let pb = std.bytes.of_str(ent.path)
-                        if CpCloud.thumb_request(s.cloud.thumb_gen, kb.view_of(), pb.view_of(), desired_thumb, scale) > 0 {
-                            s.cloud.thumbs_requested.insert(tkey, desired_thumb)
-                            thumb_budget -= 1u64
-                            if !already_cached && entry_room > 0u64 {
-                                entry_room -= 1u64
-                            }
-                            if byte_room >= extra_bytes {
-                                byte_room -= extra_bytes
-                            } else {
-                                byte_room = 0u64
-                            }
-                        } else {
-                            thumb_budget = 0u64
-                        }
-                    }
-                }
-            }
+        if thumb_budget == 0u64 || !allow_thumb || s.image_failed.contains_str(tkey) { continue }
+        let desired_thumb = cloud_desired_thumb_px(s, pane_idx, ent)
+        let pending_px = cloud_pending_thumb_px(s, tkey)
+        if pending_px >= desired_thumb || cloud_cached_thumb_satisfies(s, tkey, desired_thumb) { continue }
+        let has_slot = pending_px > 0u32 || s.image_ids.contains_str(tkey)
+        let pending_bytes = if pending_px > 0u32 { mem_estimate_image_bytes(pending_px, pending_px) } else { 0u64 }
+        let reserved = std.num.max(pending_bytes, cloud_current_key_bytes(s, tkey))
+        let req_bytes = mem_estimate_image_bytes(desired_thumb, desired_thumb)
+        let extra_bytes = if req_bytes > reserved { req_bytes - reserved } else { 0u64 }
+        if (!has_slot && entry_room == 0u64) || byte_room < extra_bytes { continue }
+        let kb = std.bytes.of_str(tkey)
+        let pb = std.bytes.of_str(ent.path)
+        let id = s.cloud.thumb_request_seq + 1u64
+        if CpCloud.thumb_request(s.cloud.thumb_gen, id, kb.view_of(), pb.view_of(), desired_thumb, scale) > 0 {
+            s.cloud.thumb_request_seq = id
+            let requests = s.cloud.thumbs_requested.remove(tkey) ?? []
+            requests.push((id, desired_thumb))
+            s.cloud.thumbs_requested.insert(tkey, requests)
+            thumb_budget -= 1u64
+            if !has_slot { entry_room -= 1u64 }
+            byte_room -= extra_bytes
+        } else {
+            thumb_budget = 0u64
         }
     }
 }
@@ -1454,26 +1491,18 @@ pub fn flush_cloud_runtime(
         if poll_thumbs {
             for _ in 0u64..16u64 {
                 let out_gen: u64 = 0u64
+                let out_id: u64 = 0u64
                 let out_st: i32 = 0
                 let klen: u32 = 0u32
                 let tw: u32 = 0u32
                 let th: u32 = 0u32
-                let rc = CpCloud.thumb_poll(mut out_gen, mut out_st, mut kbuf.view_of_mut(), mut klen, mut img_buf.view_of_mut(), mut tw, mut th)
+                let rc = CpCloud.thumb_poll(mut out_gen, mut out_id, mut out_st, mut kbuf.view_of_mut(), mut klen, mut img_buf.view_of_mut(), mut tw, mut th)
                 if rc == 0 { break }
-                if out_gen != s.cloud.thumb_gen || klen == 0u32 { continue }
+                if klen == 0u32 { continue }
                 let key = std.text.from_utf8_lossy(kbuf.view_of()[..klen.to_u64()])
-                let req_dim = s.cloud.thumbs_requested.remove(key.clone()) ?? std.num.max(tw, th)
-                if out_st == 1 && rc > 0 && tw > 0u32 && th > 0u32 {
-                    let prev_dim = s.cloud.thumb_cached_dim.lookup(key) ?? 0u32
-                    if !s.image_ids.contains_str(key) || req_dim >= prev_dim {
-                        if cloud_upload_image_bounded(mut s, mut sh, key.clone(), img_buf.view_of()[..rc.to_u64()], tw, th) {
-                            s.cloud.thumb_cached_dim.insert(key, std.num.max(req_dim, std.num.max(tw, th)))
-                            visual = true
-                        }
-                    }
-                } else {
-                    // Native non-local results are negative-cached until cloud status changes.
-                    s.image_failed.insert(key, true)
+                let rgba_len = if out_st == 1 && rc > 0 { rc.to_u64() } else { 0u64 }
+                if cloud_apply_thumb_result(mut s, mut sh, out_gen, out_id, key, img_buf.view_of()[..rgba_len], tw, th) {
+                    visual = true
                 }
             }
         }

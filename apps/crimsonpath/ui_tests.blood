@@ -773,6 +773,8 @@ test "app bundle icons resolve distinct artwork via sync file_icon and async clo
         let h2: u32 = 0u32
         let mb = std.bytes.of_str(p_mail)
         let pb = std.bytes.of_str(p_prev)
+        assert CpMacOs.file_icon(mb.view_of(), 0u32, mut mail_rgba.view_of_mut(), mut w1, mut h1) == -1
+        assert CpMacOs.file_icon(mb.view_of(), 2048u32, mut mail_rgba.view_of_mut(), mut w1, mut h1) == -1
         assert CpMacOs.file_icon(mb.view_of(), 64u32, mut mail_rgba.view_of_mut(), mut w1, mut h1) == sz.to_i32()
         assert CpMacOs.file_icon(pb.view_of(), 64u32, mut prev_rgba.view_of_mut(), mut w2, mut h2) == sz.to_i32()
         assert w1 == 64u32 && h1 == 64u32 && w2 == 64u32 && h2 == 64u32

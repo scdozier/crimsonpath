@@ -1819,7 +1819,7 @@ int32_t cp_macos_file_icon(
     uint32_t      *out_h
 ) {
     @autoreleasepool {
-        if (path_bytes == NULL || path_len == 0 || out_rgba == NULL || pixel_size == 0 || out_w == NULL || out_h == NULL) {
+        if (path_bytes == NULL || path_len == 0 || out_rgba == NULL || pixel_size == 0 || pixel_size > 1024u || out_w == NULL || out_h == NULL) {
             return -1;
         }
         size_t need = (size_t)pixel_size * (size_t)pixel_size * 4u;
@@ -1831,7 +1831,7 @@ int32_t cp_macos_file_icon(
             return -1;
         }
         NSData *rgba = cp_cloud_render_file_icon_rgba(path, pixel_size);
-        if (rgba == nil || rgba.length < need) {
+        if (rgba == nil || rgba.length < need || rgba.bytes == NULL) {
             return -3;
         }
         memcpy(out_rgba, rgba.bytes, need);

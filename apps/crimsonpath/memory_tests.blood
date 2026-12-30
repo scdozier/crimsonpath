@@ -337,12 +337,43 @@ test "shrinking layout drops hidden panes, clears stale caches, and protects act
         assert !live_four.contains_str("cicon:${p0_0}")
         assert live_four.contains_str("thumb:/tmp/p3/img_0.png")
 
+        // Also verify pending_meta_start/pending_list_start targeting a popped pane are cleared even if meta_pane_idx == 0,
+        // and another open window's active tab cloud status is preserved across layout shrink.
+        ensure_win_mgr_init(mut s)
+        let other_path = "/tmp/other_win/doc.png"
+        s.cloud.status_map.insert(other_path.clone(), CloudItemState { status: .CloudOnly, is_ubiquitous: true })
+        s.win_mgr.windows.push(WindowRecord {
+            id: .Window(2u64),
+            tabs: [BrowserTab {
+                id: 10u64,
+                layout_kind: .OnePane,
+                panes: [PaneState {
+                    id: 1u64,
+                    path: "/tmp/other_win",
+                    entries: [cp.core.FsEntry {
+                        path: other_path.clone(),
+                        name: "doc.png",
+                        ext: "png",
+                        category: .Image,
+                        size_bytes: 4096u64,
+                        size_known: true,
+                    }],
+                }],
+            }],
+        })
+        s.cloud.meta_pane_idx = 0u64
+        s.cloud.pending_meta_start = .Some(3u64)
+        s.cloud.list_pane_idx = 0u64
+        s.cloud.pending_list_start = .Some((2u64, "/tmp/p2", false))
+
         // Switch back to single pane: hidden panes 1..3 must be removed immediately and cleanup flags armed.
         s.active_pane_idx = 3u64
         update(mut s, .SetLayoutKind(.OnePane), mut cmds)
         assert s.panes.len() == 1u64
         assert active_pane_count(s) == 1u64
         assert s.active_pane_idx == 0u64
+        assert s.cloud.pending_meta_start.is_none()
+        assert s.cloud.pending_list_start.is_none()
         assert s.mem_cache.needs_trim
         assert s.mem_cache.needs_malloc_trim
         assert s.mem_cache.needs_scene_trim
@@ -359,8 +390,25 @@ test "shrinking layout drops hidden panes, clears stale caches, and protects act
         assert ev.contains("thumb:/tmp/p3/img_0.png")
         assert ev.contains("cicon:${p0_0}")
         assert !ev.contains("thumb:${p0_0}")
-        // status_map also pruned hidden panes' paths.
+        // status_map pruned hidden panes' paths while preserving the other open window's active tab.
         assert !s.cloud.status_map.contains_str("/tmp/p3/img_0.png")
+        assert s.cloud.status_map.contains_str(other_path)
+
+        // In List view, a Markdown entry is not list-thumbnail-eligible, so an old Grid thumb is not pinned live.
+        let md_path = "/tmp/p0/notes.md"
+        s.panes[0u64].entries.push(cp.core.FsEntry {
+            path: md_path.clone(),
+            name: "notes.md",
+            ext: "md",
+            category: .Markdown,
+            size_bytes: 2048u64,
+            size_known: true,
+        })
+        s.image_ids.insert("thumb:${md_path}", ui.ImageId { raw: 700u32 })
+        s.image_dims.insert("thumb:${md_path}", (128u32, 128u32))
+        let live_md_list = mem_collect_live_image_keys(s)
+        assert !live_md_list.contains_str("thumb:${md_path}")
+        assert live_md_list.contains_str("cicon:${md_path}")
     }
 }
 
@@ -378,4 +426,17 @@ test "live image headroom stops queuing before live-key eviction thrash can star
         mem_record_image_upload(mut s, key, 128u32, 128u32)
     }
     assert mem_live_image_headroom(s) == 0u64
+
+    // Also verify headroom accounts for image_dims bytes even before mem_reconcile_image_cache runs.
+    let s2 = AppState {
+        win_w: 1360.0,
+        win_h: 4200.0,
+        panes: [PaneState { id: 1u64, path: "/tmp/test", entries: make_dummy_entries(160u64, 0u64), view_mode: .List }],
+    }
+    for i in 0u64..160u64 {
+        let key = "thumb:/tmp/test/photo_${i}.png"
+        s2.image_ids.insert(key.clone(), ui.ImageId { raw: (i + 1u64).to_u32() })
+        s2.image_dims.insert(key, (128u32, 128u32))
+    }
+    assert mem_live_image_headroom(s2) == 0u64
 }

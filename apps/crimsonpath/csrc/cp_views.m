@@ -4,6 +4,7 @@
 #import <errno.h>
 #import <fcntl.h>
 #import <limits.h>
+#import <malloc/malloc.h>
 #import <pthread.h>
 #import <pwd.h>
 #import <stdatomic.h>
@@ -385,6 +386,9 @@ static int views_compute_folder_stats(
     uint64_t otherFiles = 0u;
     uint64_t visited = 0u;
 
+    NSString *realHome = views_real_home_dir();
+    NSString *normPassed = views_strip_trailing_slash(homeDir);
+
     NSMutableArray<CpViewsStackDir *> *stack = [NSMutableArray arrayWithCapacity:16u];
     CpViewsStackDir *rootNode = [[CpViewsStackDir alloc] init];
     rootNode.path = rootPath;
@@ -398,141 +402,159 @@ static int views_compute_folder_stats(
             return -1;
         }
 
-        CpViewsStackDir *cur = [stack lastObject];
-        [stack removeLastObject];
+        BOOL cancelled = NO;
+        @autoreleasepool {
+            CpViewsStackDir *cur = [stack lastObject];
+            [stack removeLastObject];
 
-        const char *curC = [cur.path fileSystemRepresentation];
-        if (curC == NULL) continue;
-
-        int fd = open(curC, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0) continue;
-
-        struct stat curSt;
-        if (fstat(fd, &curSt) != 0 || curSt.st_dev != rootDev || (curSt.st_flags & SF_DATALESS) != 0u) {
-            close(fd);
-            continue;
-        }
-
-        DIR *dp = fdopendir(fd);
-        if (dp == NULL) {
-            close(fd);
-            continue;
-        }
-
-        uint32_t tick = 0u;
-        struct dirent *de = NULL;
-        while ((de = readdir(dp)) != NULL) {
-            if ((++tick & 63u) == 0u) {
-                if (atomic_load(&g_views_active_gen) != jobGen) {
-                    closedir(dp);
-                    return -1;
-                }
-            }
-            if (++visited > VIEWS_MAX_ENTRIES_PER_DIR) {
-                break;
+            const char *curC = [cur.path fileSystemRepresentation];
+            if (curC == NULL) {
+                goto next_dir;
             }
 
-            const char *name = de->d_name;
-            if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
-                continue;
-            }
-            size_t nameLen = strlen(name);
-            BOOL isHidden = (name[0] == '.');
-            // Skip .icloud placeholder stubs completely (never open/materialize)
-            if (isHidden && views_has_suffix_ci(name, nameLen, ".icloud", 7u)) {
-                continue;
-            }
-            if (strcmp(name, ".DS_Store") == 0) {
-                continue;
+            int fd = open(curC, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0) {
+                goto next_dir;
             }
 
-            struct stat st;
-            if (fstatat(dirfd(dp), name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-                continue;
+            struct stat curSt;
+            if (fstat(fd, &curSt) != 0 || curSt.st_dev != rootDev || (curSt.st_flags & SF_DATALESS) != 0u) {
+                close(fd);
+                goto next_dir;
             }
 
-            BOOL visibleHere = (showHidden != 0) || !isHidden;
-
-            if (S_ISLNK(st.st_mode)) {
-                // Never follow symlinks; count visible direct symlinks as items only.
-                if (cur.depth == 0u && visibleHere) {
-                    directItems += 1u;
-                }
-                continue;
+            DIR *dp = fdopendir(fd);
+            if (dp == NULL) {
+                close(fd);
+                goto next_dir;
             }
 
-            if (S_ISDIR(st.st_mode)) {
-                if (cur.depth == 0u && visibleHere) {
-                    directItems += 1u;
-                }
-                // Never wander into other volumes
-                if (st.st_dev != rootDev) {
-                    continue;
-                }
-                // Never materialize cloud-only directories
-                if ((st.st_flags & SF_DATALESS) != 0u) {
-                    continue;
-                }
-                // Never descend into TCC-guarded library bundles or .Trash
-                if (views_is_tcc_package_name(name)) {
-                    continue;
-                }
+            BOOL checkChildTcc = [cur.path isEqualToString:@"/"]
+                || [cur.path isEqualToString:realHome]
+                || ([normPassed length] > 0u && [cur.path isEqualToString:normPassed])
+                || [cur.path hasSuffix:@"/Public"]
+                || [cur.path hasSuffix:@"/Library"];
 
-                BOOL childHidden = cur.inHidden || isHidden;
-                BOOL childPkg = cur.inPackage;
-                if (!childHidden && !childPkg) {
-                    if (views_has_suffix_ci(name, nameLen, ".app", 4u)) {
-                        buckets[VIEWS_KIND_APPS] += 1u;
-                        childPkg = YES;
-                    } else if (views_has_suffix_ci(name, nameLen, ".rtfd", 5u)
-                               || views_has_suffix_ci(name, nameLen, ".pages", 6u)
-                               || views_has_suffix_ci(name, nameLen, ".numbers", 8u)
-                               || views_has_suffix_ci(name, nameLen, ".key", 4u)
-                               || views_has_suffix_ci(name, nameLen, ".keynote", 8u)) {
-                        buckets[VIEWS_KIND_DOCUMENTS] += 1u;
-                        childPkg = YES;
-                    } else if (views_has_suffix_ci(name, nameLen, ".xcodeproj", 10u)
-                               || views_has_suffix_ci(name, nameLen, ".xcworkspace", 12u)
-                               || views_has_suffix_ci(name, nameLen, ".playground", 11u)) {
-                        buckets[VIEWS_KIND_CODE] += 1u;
-                        childPkg = YES;
+            uint32_t tick = 0u;
+            struct dirent *de = NULL;
+            while ((de = readdir(dp)) != NULL) {
+                if ((++tick & 63u) == 0u) {
+                    if (atomic_load(&g_views_active_gen) != jobGen) {
+                        cancelled = YES;
+                        break;
                     }
                 }
+                if (++visited > VIEWS_MAX_ENTRIES_PER_DIR) {
+                    break;
+                }
 
-                if (cur.depth < VIEWS_MAX_DEPTH && visited < VIEWS_MAX_ENTRIES_PER_DIR) {
-                    NSString *childName = [[NSString alloc] initWithBytes:name length:nameLen encoding:NSUTF8StringEncoding];
-                    if (childName != nil) {
-                        NSString *childPath = [cur.path stringByAppendingPathComponent:childName];
-                        if (!views_is_tcc_or_system_guarded_path(childPath, homeDir)) {
-                            CpViewsStackDir *next = [[CpViewsStackDir alloc] init];
-                            next.path = childPath;
-                            next.depth = cur.depth + 1u;
-                            next.inHidden = childHidden;
-                            next.inPackage = childPkg;
-                            [stack addObject:next];
+                const char *name = de->d_name;
+                if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+                    continue;
+                }
+                size_t nameLen = strlen(name);
+                BOOL isHidden = (name[0] == '.');
+                // Skip .icloud placeholder stubs completely (never open/materialize)
+                if (isHidden && views_has_suffix_ci(name, nameLen, ".icloud", 7u)) {
+                    continue;
+                }
+                if (strcmp(name, ".DS_Store") == 0) {
+                    continue;
+                }
+
+                struct stat st;
+                if (fstatat(dirfd(dp), name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                    continue;
+                }
+
+                BOOL visibleHere = (showHidden != 0) || !isHidden;
+
+                if (S_ISLNK(st.st_mode)) {
+                    // Never follow symlinks; count visible direct symlinks as items only.
+                    if (cur.depth == 0u && visibleHere) {
+                        directItems += 1u;
+                    }
+                    continue;
+                }
+
+                if (S_ISDIR(st.st_mode)) {
+                    if (cur.depth == 0u && visibleHere) {
+                        directItems += 1u;
+                    }
+                    // Never wander into other volumes
+                    if (st.st_dev != rootDev) {
+                        continue;
+                    }
+                    // Never materialize cloud-only directories
+                    if ((st.st_flags & SF_DATALESS) != 0u) {
+                        continue;
+                    }
+                    // Never descend into TCC-guarded library bundles or .Trash
+                    if (views_is_tcc_package_name(name)) {
+                        continue;
+                    }
+
+                    BOOL childHidden = cur.inHidden || isHidden;
+                    BOOL childPkg = cur.inPackage;
+                    if (!childHidden && !childPkg) {
+                        if (views_has_suffix_ci(name, nameLen, ".app", 4u)) {
+                            buckets[VIEWS_KIND_APPS] += 1u;
+                            childPkg = YES;
+                        } else if (views_has_suffix_ci(name, nameLen, ".rtfd", 5u)
+                                   || views_has_suffix_ci(name, nameLen, ".pages", 6u)
+                                   || views_has_suffix_ci(name, nameLen, ".numbers", 8u)
+                                   || views_has_suffix_ci(name, nameLen, ".key", 4u)
+                                   || views_has_suffix_ci(name, nameLen, ".keynote", 8u)) {
+                            buckets[VIEWS_KIND_DOCUMENTS] += 1u;
+                            childPkg = YES;
+                        } else if (views_has_suffix_ci(name, nameLen, ".xcodeproj", 10u)
+                                   || views_has_suffix_ci(name, nameLen, ".xcworkspace", 12u)
+                                   || views_has_suffix_ci(name, nameLen, ".playground", 11u)) {
+                            buckets[VIEWS_KIND_CODE] += 1u;
+                            childPkg = YES;
+                        }
+                    }
+
+                    if (cur.depth < VIEWS_MAX_DEPTH && visited < VIEWS_MAX_ENTRIES_PER_DIR) {
+                        NSString *childName = [[NSString alloc] initWithBytes:name length:nameLen encoding:NSUTF8StringEncoding];
+                        if (childName != nil) {
+                            NSString *childPath = [cur.path stringByAppendingPathComponent:childName];
+                            if (!checkChildTcc || !views_is_tcc_or_system_guarded_path(childPath, homeDir)) {
+                                CpViewsStackDir *next = [[CpViewsStackDir alloc] init];
+                                next.path = childPath;
+                                next.depth = cur.depth + 1u;
+                                next.inHidden = childHidden;
+                                next.inPackage = childPkg;
+                                [stack addObject:next];
+                            }
+                        }
+                    }
+                } else if (S_ISREG(st.st_mode)) {
+                    if (cur.depth == 0u && visibleHere) {
+                        directItems += 1u;
+                    }
+                    // st_size from fstatat never opens or downloads dataless cloud files
+                    if (st.st_size > 0) {
+                        totalBytes += (uint64_t)st.st_size;
+                    }
+                    if (!cur.inHidden && !cur.inPackage && !isHidden) {
+                        uint32_t k = views_classify_ext(name);
+                        if (k >= 1u && k <= 7u) {
+                            buckets[k] += 1u;
+                        } else {
+                            otherFiles += 1u;
                         }
                     }
                 }
-            } else if (S_ISREG(st.st_mode)) {
-                if (cur.depth == 0u && visibleHere) {
-                    directItems += 1u;
-                }
-                // st_size from fstatat never opens or downloads dataless cloud files
-                if (st.st_size > 0) {
-                    totalBytes += (uint64_t)st.st_size;
-                }
-                if (!cur.inHidden && !cur.inPackage && !isHidden) {
-                    uint32_t k = views_classify_ext(name);
-                    if (k >= 1u && k <= 7u) {
-                        buckets[k] += 1u;
-                    } else {
-                        otherFiles += 1u;
-                    }
-                }
             }
-        }
 
-        closedir(dp);
+            closedir(dp);
+        next_dir:
+            (void)0;
+        }
+        if (cancelled) {
+            return -1;
+        }
         if (visited > VIEWS_MAX_ENTRIES_PER_DIR) {
             break;
         }
@@ -587,6 +609,7 @@ static void views_push_result_locked(uint64_t gen, NSString *path, uint64_t byte
 }
 
 static void views_worker_drain(void) {
+    BOOL didWork = NO;
     for (;;) {
         @autoreleasepool {
             CpViewsJob *job = nil;
@@ -603,6 +626,9 @@ static void views_worker_drain(void) {
             if (job == nil) {
                 g_views_worker_scheduled = NO;
                 pthread_mutex_unlock(&g_views_lock);
+                if (didWork) {
+                    malloc_zone_pressure_relief(NULL, 0);
+                }
                 return;
             }
             // Check cache again before hitting disk
@@ -616,6 +642,7 @@ static void views_worker_drain(void) {
             }
             pthread_mutex_unlock(&g_views_lock);
 
+            didWork = YES;
             uint64_t bytes = 0u;
             uint64_t items = 0u;
             uint32_t kind = VIEWS_KIND_EMPTY;

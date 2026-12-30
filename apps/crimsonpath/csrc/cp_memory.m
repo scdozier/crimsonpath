@@ -23,27 +23,46 @@ extern void objc_autoreleasePoolPop(void *pool);
 
 #define CP_EVT_MEMORY_PRESSURE 34
 #define CP_MAX_TRACKED_LAYERS 64
-#define CP_MAX_BACK_SURFACES 3
+#define CP_MAX_BACK_SURFACES 1
 
-typedef struct {
+@interface CpLayerSurfaceSlot : NSObject {
+@public
     void *layer_key;
+    __weak CAMetalLayer *layer;
     IOSurfaceRef front;
     IOSurfaceRef backs[CP_MAX_BACK_SURFACES];
     int back_count;
     size_t width;
     size_t height;
     uint64_t gen;
-    BOOL in_use;
-} CpLayerSurfaceSlot;
+}
+@end
+
+@implementation CpLayerSurfaceSlot
+- (void)dealloc {
+    if (front != NULL) {
+        CFRelease(front);
+        front = NULL;
+    }
+    for (int i = 0; i < back_count; i++) {
+        if (backs[i] != NULL) {
+            CFRelease(backs[i]);
+            backs[i] = NULL;
+        }
+    }
+    back_count = 0;
+}
+@end
 
 static dispatch_source_t g_mem_pressure_source = nil;
 static atomic_int g_mem_pressure_level = 0;
 static id<CAMetalDrawable> (*g_orig_next_drawable)(id, SEL) = NULL;
 static Class g_ui_metal_view_cls = Nil;
 static pthread_mutex_t g_surface_lock = PTHREAD_MUTEX_INITIALIZER;
-static CpLayerSurfaceSlot g_surface_slots[CP_MAX_TRACKED_LAYERS];
+static NSMutableArray<CpLayerSurfaceSlot *> *g_surface_slots = nil;
 
 static void slot_clear_surfaces_locked(CpLayerSurfaceSlot *slot) {
+    if (slot == nil) return;
     if (slot->front != NULL) {
         CFRelease(slot->front);
         slot->front = NULL;
@@ -59,23 +78,36 @@ static void slot_clear_surfaces_locked(CpLayerSurfaceSlot *slot) {
     slot->height = 0;
 }
 
-static CpLayerSurfaceSlot *slot_find_or_alloc_locked(void *layer_key, BOOL create) {
-    int free_idx = -1;
-    for (int i = 0; i < CP_MAX_TRACKED_LAYERS; i++) {
-        if (g_surface_slots[i].in_use && g_surface_slots[i].layer_key == layer_key) {
-            return &g_surface_slots[i];
-        }
-        if (!g_surface_slots[i].in_use && free_idx < 0) {
-            free_idx = i;
+static void sweep_dead_slots_locked(void) {
+    if (g_surface_slots == nil) return;
+    for (NSInteger i = (NSInteger)[g_surface_slots count] - 1; i >= 0; i--) {
+        CpLayerSurfaceSlot *slot = g_surface_slots[(NSUInteger)i];
+        if (slot->layer == nil) {
+            slot->gen++;
+            slot_clear_surfaces_locked(slot);
+            [g_surface_slots removeObjectAtIndex:(NSUInteger)i];
         }
     }
-    if (!create || free_idx < 0) {
-        return NULL;
+}
+
+static CpLayerSurfaceSlot *slot_find_or_alloc_locked(CAMetalLayer *ml, void *layer_key, BOOL create) {
+    if (g_surface_slots == nil) {
+        if (!create) return nil;
+        g_surface_slots = [[NSMutableArray alloc] initWithCapacity:8u];
     }
-    CpLayerSurfaceSlot *slot = &g_surface_slots[free_idx];
-    memset(slot, 0, sizeof(*slot));
-    slot->in_use = YES;
+    sweep_dead_slots_locked();
+    for (CpLayerSurfaceSlot *slot in g_surface_slots) {
+        if (slot->layer_key == layer_key && (ml == nil || slot->layer == ml)) {
+            return slot;
+        }
+    }
+    if (!create || ml == nil || [g_surface_slots count] >= CP_MAX_TRACKED_LAYERS) {
+        return nil;
+    }
+    CpLayerSurfaceSlot *slot = [[CpLayerSurfaceSlot alloc] init];
     slot->layer_key = layer_key;
+    slot->layer = ml;
+    [g_surface_slots addObject:slot];
     return slot;
 }
 
@@ -83,12 +115,11 @@ static void release_tracked_surfaces_for_layer(CAMetalLayer *ml) {
     if (ml == nil) return;
     void *key = (__bridge void *)ml;
     pthread_mutex_lock(&g_surface_lock);
-    CpLayerSurfaceSlot *slot = slot_find_or_alloc_locked(key, NO);
-    if (slot != NULL) {
+    CpLayerSurfaceSlot *slot = slot_find_or_alloc_locked(ml, key, NO);
+    if (slot != nil) {
         slot->gen++;
         slot_clear_surfaces_locked(slot);
-        slot->in_use = NO;
-        slot->layer_key = NULL;
+        [g_surface_slots removeObjectIdenticalTo:slot];
     }
     pthread_mutex_unlock(&g_surface_lock);
 }
@@ -98,8 +129,8 @@ static void purge_idle_back_surfaces(void *layer_key, uint64_t expected_gen, BOO
     int purge_n = 0;
 
     pthread_mutex_lock(&g_surface_lock);
-    CpLayerSurfaceSlot *slot = slot_find_or_alloc_locked(layer_key, NO);
-    if (slot != NULL && slot->gen == expected_gen) {
+    CpLayerSurfaceSlot *slot = slot_find_or_alloc_locked(nil, layer_key, NO);
+    if (slot != nil && slot->gen == expected_gen) {
         for (int i = 0; i < slot->back_count; i++) {
             IOSurfaceRef b = slot->backs[i];
             if (b != NULL && b != slot->front) {
@@ -134,100 +165,127 @@ static void purge_idle_back_surfaces(void *layer_key, uint64_t expected_gen, BOO
     }
 }
 
-// Two frame buffers per window instead of three; restore non-volatile before returning any drawable
-// and schedule a one-shot idle purge of the hidden back buffer(s) only (never the displayed front).
-static id<CAMetalDrawable> cp_swizzled_next_drawable(CAMetalLayer *self, SEL _cmd) {
-    if (self.maximumDrawableCount > 2) {
-        self.maximumDrawableCount = 2;
-    }
-    id<CAMetalDrawable> drawable = g_orig_next_drawable(self, _cmd);
-    if (drawable == nil) {
-        return nil;
-    }
+static void purge_all_idle_back_surfaces(void) {
+    IOSurfaceRef to_purge[CP_MAX_TRACKED_LAYERS * CP_MAX_BACK_SURFACES];
+    int purge_n = 0;
 
+    pthread_mutex_lock(&g_surface_lock);
+    sweep_dead_slots_locked();
+    for (CpLayerSurfaceSlot *slot in g_surface_slots) {
+        for (int i = 0; i < slot->back_count && purge_n < CP_MAX_TRACKED_LAYERS * CP_MAX_BACK_SURFACES; i++) {
+            IOSurfaceRef b = slot->backs[i];
+            if (b != NULL && b != slot->front) {
+                CFRetain(b);
+                to_purge[purge_n++] = b;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_surface_lock);
+
+    for (int i = 0; i < purge_n; i++) {
+        IOSurfaceRef b = to_purge[i];
+        if (!IOSurfaceIsInUse(b)) {
+            uint32_t old_state = 0;
+            (void)IOSurfaceSetPurgeable(b, kIOSurfacePurgeableVolatile, &old_state);
+        }
+        CFRelease(b);
+    }
+}
+
+// Two frame buffers per window instead of three; only touch UiMetalView's own layers so
+// QuickLook/WebKit/PDFKit CAMetalLayers are never mutated or stalled. Restore non-volatile
+// before returning any drawable and schedule a one-shot idle purge of the hidden back buffer only.
+static id<CAMetalDrawable> cp_swizzled_next_drawable(CAMetalLayer *self, SEL _cmd) {
     if (g_ui_metal_view_cls == Nil) {
         g_ui_metal_view_cls = NSClassFromString(@"UiMetalView");
     }
-    if (g_ui_metal_view_cls != Nil && [self.delegate isKindOfClass:g_ui_metal_view_cls]) {
-        IOSurfaceRef surf = drawable.texture.iosurface;
-        if (surf != NULL) {
-            // Always restore non-volatile BEFORE Metal renders into this drawable.
-            uint32_t old_state = 0;
-            (void)IOSurfaceSetPurgeable(surf, kIOSurfacePurgeableNonVolatile, &old_state);
+    BOOL isUiMetal = (g_ui_metal_view_cls != Nil && [self.delegate isKindOfClass:g_ui_metal_view_cls]);
+    if (isUiMetal && self.maximumDrawableCount > 2) {
+        self.maximumDrawableCount = 2;
+    }
+    id<CAMetalDrawable> drawable = g_orig_next_drawable(self, _cmd);
+    if (drawable == nil || !isUiMetal) {
+        return drawable;
+    }
 
-            size_t w = IOSurfaceGetWidth(surf);
-            size_t h = IOSurfaceGetHeight(surf);
-            void *layer_key = (__bridge void *)self;
-            uint64_t scheduled_gen = 0;
+    IOSurfaceRef surf = drawable.texture.iosurface;
+    if (surf != NULL) {
+        // Always restore non-volatile BEFORE Metal renders into this drawable.
+        uint32_t old_state = 0;
+        (void)IOSurfaceSetPurgeable(surf, kIOSurfacePurgeableNonVolatile, &old_state);
 
-            pthread_mutex_lock(&g_surface_lock);
-            CpLayerSurfaceSlot *slot = slot_find_or_alloc_locked(layer_key, YES);
-            if (slot != NULL) {
-                if (slot->width != 0 && (slot->width != w || slot->height != h)) {
-                    slot_clear_surfaces_locked(slot);
+        size_t w = IOSurfaceGetWidth(surf);
+        size_t h = IOSurfaceGetHeight(surf);
+        void *layer_key = (__bridge void *)self;
+        uint64_t scheduled_gen = 0;
+
+        pthread_mutex_lock(&g_surface_lock);
+        CpLayerSurfaceSlot *slot = slot_find_or_alloc_locked(self, layer_key, YES);
+        if (slot != nil) {
+            if (slot->width != 0 && (slot->width != w || slot->height != h)) {
+                slot_clear_surfaces_locked(slot);
+            }
+            slot->width = w;
+            slot->height = h;
+
+            // Remove `surf` from backs if it is being promoted to front.
+            for (int i = 0; i < slot->back_count; i++) {
+                if (slot->backs[i] == surf) {
+                    CFRelease(slot->backs[i]);
+                    for (int j = i; j + 1 < slot->back_count; j++) {
+                        slot->backs[j] = slot->backs[j + 1];
+                    }
+                    slot->backs[slot->back_count - 1] = NULL;
+                    slot->back_count--;
+                    break;
                 }
-                slot->width = w;
-                slot->height = h;
+            }
 
-                // Remove `surf` from backs if it is being promoted to front.
+            // Demote previous front into backs (capped at CP_MAX_BACK_SURFACES = 1).
+            if (slot->front != NULL && slot->front != surf) {
+                BOOL exists = NO;
                 for (int i = 0; i < slot->back_count; i++) {
-                    if (slot->backs[i] == surf) {
-                        CFRelease(slot->backs[i]);
-                        for (int j = i; j + 1 < slot->back_count; j++) {
-                            slot->backs[j] = slot->backs[j + 1];
-                        }
-                        slot->backs[slot->back_count - 1] = NULL;
-                        slot->back_count--;
+                    if (slot->backs[i] == slot->front) {
+                        exists = YES;
                         break;
                     }
                 }
-
-                // Demote previous front into backs.
-                if (slot->front != NULL && slot->front != surf) {
-                    BOOL exists = NO;
-                    for (int i = 0; i < slot->back_count; i++) {
-                        if (slot->backs[i] == slot->front) {
-                            exists = YES;
-                            break;
+                if (!exists) {
+                    if (slot->back_count >= CP_MAX_BACK_SURFACES) {
+                        CFRelease(slot->backs[0]);
+                        for (int j = 0; j + 1 < CP_MAX_BACK_SURFACES; j++) {
+                            slot->backs[j] = slot->backs[j + 1];
                         }
+                        slot->back_count = CP_MAX_BACK_SURFACES - 1;
                     }
-                    if (!exists) {
-                        if (slot->back_count >= CP_MAX_BACK_SURFACES) {
-                            CFRelease(slot->backs[0]);
-                            for (int j = 0; j + 1 < CP_MAX_BACK_SURFACES; j++) {
-                                slot->backs[j] = slot->backs[j + 1];
-                            }
-                            slot->back_count = CP_MAX_BACK_SURFACES - 1;
-                        }
-                        slot->backs[slot->back_count++] = slot->front;
-                        slot->front = NULL;
-                    } else {
-                        CFRelease(slot->front);
-                        slot->front = NULL;
-                    }
+                    slot->backs[slot->back_count++] = slot->front;
+                    slot->front = NULL;
+                } else {
+                    CFRelease(slot->front);
+                    slot->front = NULL;
                 }
+            }
 
-                if (slot->front != surf) {
-                    if (slot->front != NULL) {
-                        CFRelease(slot->front);
-                    }
-                    CFRetain(surf);
-                    slot->front = surf;
+            if (slot->front != surf) {
+                if (slot->front != NULL) {
+                    CFRelease(slot->front);
                 }
-
-                scheduled_gen = ++slot->gen;
+                CFRetain(surf);
+                slot->front = surf;
             }
-            pthread_mutex_unlock(&g_surface_lock);
 
-            if (scheduled_gen != 0) {
-                dispatch_after(
-                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                    dispatch_get_main_queue(),
-                    ^{
-                        purge_idle_back_surfaces(layer_key, scheduled_gen, YES);
-                    }
-                );
-            }
+            scheduled_gen = ++slot->gen;
+        }
+        pthread_mutex_unlock(&g_surface_lock);
+
+        if (scheduled_gen != 0) {
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(),
+                ^{
+                    purge_idle_back_surfaces(layer_key, scheduled_gen, YES);
+                }
+            );
         }
     }
     return drawable;
@@ -391,6 +449,9 @@ int32_t cp_macos_memory_init(void) {
             while (level > prev && !atomic_compare_exchange_weak(&g_mem_pressure_level, &prev, level)) {
             }
             cp_macos_clear_bundle_size_cache(level >= 2 ? 1 : 0);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                purge_all_idle_back_surfaces();
+            });
             malloc_zone_pressure_relief(NULL, 0);
             cp_macos_enqueue_external(CP_EVT_MEMORY_PRESSURE);
         });
@@ -415,6 +476,7 @@ int32_t cp_macos_trim_native_caches(int32_t aggressive) {
     @autoreleasepool {
         int32_t cleared = cp_macos_clear_bundle_size_cache(aggressive);
         cp_md_trim_caches(aggressive);
+        purge_all_idle_back_surfaces();
         if (aggressive) {
             [[NSURLCache sharedURLCache] removeAllCachedResponses];
         }

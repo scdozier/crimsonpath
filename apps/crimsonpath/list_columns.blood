@@ -1344,12 +1344,17 @@ pub fn list_cols_flush_runtime(mut s: AppState, now_ns: i64) -> bool needs { std
     if s.list_cols.colmeta_inflight_gen != 0u64 {
         let cbuf = std.Vec.zeroed_u8(65536u64)
         let received_any = false
+        let colmeta_done = false
         let highest_idx: u64 = 0u64
         for _ in 0u64..4u64 {
             let out_gen: u64 = 0u64
             let rc = CpCloud.colmeta_poll(mut out_gen, mut cbuf.view_of_mut())
-            if rc <= 0 { break }
+            if rc == 0 { break }
             if out_gen != s.list_cols.colmeta_inflight_gen { continue }
+            if rc < 0 {
+                colmeta_done = true
+                break
+            }
             received_any = true
             let raw = std.text.from_utf8_lossy(cbuf.view_of()[..rc.to_u64()])
             for ln in raw.split("\n") {
@@ -1409,8 +1414,9 @@ pub fn list_cols_flush_runtime(mut s: AppState, now_ns: i64) -> bool needs { std
             }
             visual = true
         }
-        if received_any && highest_idx >= s.list_cols.colmeta_inflight_paths.len() {
+        if colmeta_done || (received_any && highest_idx >= s.list_cols.colmeta_inflight_paths.len()) {
             s.list_cols.colmeta_inflight_gen = 0u64
+            s.list_cols.colmeta_inflight_paths.clear()
         }
     }
 

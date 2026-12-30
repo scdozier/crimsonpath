@@ -152,12 +152,17 @@ pub fn folder_views_lookup(s: AppState, path: str) -> Option<FolderStats> {
     .None
 }
 
-pub fn folder_views_on_fs_changed(mut s: AppState) needs { CpViews } {
+pub fn folder_views_on_fs_changed_dirs(mut s: AppState, changed_dirs: Vec<str>) needs { CpViews } {
+    let any_hit = false
     for pi in 0u64..s.panes.len() {
         let dir = s.panes[pi].path
         if dir.is_empty() || is_virtual_finder_path(dir) {
             continue
         }
+        if !pane_matches_changed_dirs(s.panes[pi], changed_dirs) {
+            continue
+        }
+        any_hit = true
         let pb = std.bytes.of_str(dir)
         let _ = CpViews.invalidate(pb.view_of())
         let slash = "${dir}/"
@@ -173,9 +178,15 @@ pub fn folder_views_on_fs_changed(mut s: AppState) needs { CpViews } {
         s.panes[pi].dir_bytes = Map.new()
         s.panes[pi].dir_counts = Map.new()
     }
-    s.folder_views.active_gen += 1u64
-    s.folder_views.queued_paths = Set.new()
-    let _ = CpViews.set_gen(s.folder_views.active_gen)
+    if any_hit {
+        s.folder_views.active_gen += 1u64
+        s.folder_views.queued_paths = Set.new()
+        let _ = CpViews.set_gen(s.folder_views.active_gen)
+    }
+}
+
+pub fn folder_views_on_fs_changed(mut s: AppState) needs { CpViews } {
+    folder_views_on_fs_changed_dirs(mut s, [])
 }
 
 pub fn folder_views_on_memory_pressure(mut s: AppState, aggressive: bool) needs { CpViews } {
@@ -241,7 +252,7 @@ pub fn flush_folder_views_runtime(mut s: AppState) -> bool needs { CpViews } {
     if !s.folder_views.native_ready {
         return false
     }
-    let _ = CpViews.poll_wake()
+    let woke = CpViews.poll_wake()
     let changed = false
 
     let key = folder_views_pane_key(s)
@@ -254,7 +265,7 @@ pub fn flush_folder_views_runtime(mut s: AppState) -> bool needs { CpViews } {
 
     if s.active_tab == .Folder {
         let to_queue: Vec<str> = []
-        for pi in 0u64..s.panes.len() {
+        for pi in 0u64..active_pane_count(s) {
             let vis = browser_pane_visible_indices(s, pi)
             let n = s.panes[pi].entries.len()
             for ei in vis {
@@ -290,38 +301,41 @@ pub fn flush_folder_views_runtime(mut s: AppState) -> bool needs { CpViews } {
         }
     }
 
-    let pbuf = std.Vec.zeroed_u8(4096u64)
-    for _ in 0u64..64u64 {
-        let rgen: u64 = 0u64
-        let rbytes: u64 = 0u64
-        let ritems: u64 = 0u64
-        let rkind: u32 = 0u32
-        let rvalid: u32 = 0u32
-        let plen = CpViews.poll_result(
-            mut rgen,
-            mut rbytes,
-            mut ritems,
-            mut rkind,
-            mut rvalid,
-            mut pbuf.view_of_mut(),
-        )
-        if plen <= 0 {
-            break
-        }
-        if rgen != s.folder_views.active_gen {
-            continue
-        }
-        let path = std.text.from_utf8_lossy(pbuf.view_of()[..plen.to_u64()])
-        let stats = FolderStats {
-            bytes: rbytes,
-            item_count: ritems,
-            kind: FolderContentKind.from_u32(rkind),
-            valid: rvalid != 0u32,
-            show_hidden: s.settings.show_hidden,
-        }
-        folder_views_cache_put(mut s, path.clone(), stats)
-        if stats.valid && folder_views_apply_to_panes(mut s, path, stats) {
-            changed = true
+    if woke != 0 || !s.folder_views.queued_paths.is_empty() {
+        let pbuf = std.Vec.zeroed_u8(4096u64)
+        for _ in 0u64..64u64 {
+            let rgen: u64 = 0u64
+            let rbytes: u64 = 0u64
+            let ritems: u64 = 0u64
+            let rkind: u32 = 0u32
+            let rvalid: u32 = 0u32
+            let plen = CpViews.poll_result(
+                mut rgen,
+                mut rbytes,
+                mut ritems,
+                mut rkind,
+                mut rvalid,
+                mut pbuf.view_of_mut(),
+            )
+            if plen <= 0 {
+                break
+            }
+            if rgen != s.folder_views.active_gen {
+                continue
+            }
+            let path = std.text.from_utf8_lossy(pbuf.view_of()[..plen.to_u64()])
+            let _ = s.folder_views.queued_paths.remove(path)
+            let stats = FolderStats {
+                bytes: rbytes,
+                item_count: ritems,
+                kind: FolderContentKind.from_u32(rkind),
+                valid: rvalid != 0u32,
+                show_hidden: s.settings.show_hidden,
+            }
+            folder_views_cache_put(mut s, path.clone(), stats)
+            if stats.valid && folder_views_apply_to_panes(mut s, path, stats) {
+                changed = true
+            }
         }
     }
     changed

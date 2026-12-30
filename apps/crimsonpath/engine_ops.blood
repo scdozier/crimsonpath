@@ -2999,7 +2999,7 @@ priv fn enrich_pane_macos_meta(mut s: AppState, idx: u64) -> bool needs { CpMacO
         if ei < s.panes[idx].entries.len() && (s.panes[idx].entries[ei].is_app || s.panes[idx].entries[ei].is_package) {
             let bsz: u64 = 0u64
             let epb = std.bytes.of_str(s.panes[idx].entries[ei].path)
-            if CpMacOs.bundle_size(epb.view_of(), mut bsz) == 1 {
+            if CpMacOs.bundle_size(epb.view_of(), mut bsz) == MACOS_BUNDLE_SIZE_COMPLETE {
                 s.panes[idx].entries[ei].size_bytes = bsz
                 s.panes[idx].entries[ei].size_known = true
                 s.panes[idx].entries[ei].size_str = format_bytes_macos(bsz)
@@ -3045,7 +3045,7 @@ pub fn apply_ready_bundle_sizes(mut s: AppState) -> bool needs { CpMacOs } {
             if (s.panes[idx].entries[ei].is_app || s.panes[idx].entries[ei].is_package) && !s.panes[idx].entries[ei].size_known {
                 let bsz: u64 = 0u64
                 let pb = std.bytes.of_str(s.panes[idx].entries[ei].path)
-                if CpMacOs.bundle_size(pb.view_of(), mut bsz) == 1 {
+                if CpMacOs.bundle_size(pb.view_of(), mut bsz) == MACOS_BUNDLE_SIZE_COMPLETE {
                     s.panes[idx].entries[ei].size_bytes = bsz
                     s.panes[idx].entries[ei].size_known = true
                     s.panes[idx].entries[ei].size_str = format_bytes_macos(bsz)

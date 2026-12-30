@@ -572,3 +572,337 @@ test "live image room accounts accurately for high-res icons and in-place resolu
     let expected_delta = mem_estimate_image_bytes(256u32, 256u32) - mem_estimate_image_bytes(192u32, 192u32)
     assert b_room - b_room2 == expected_delta
 }
+
+test "downloads storage overview suppresses hidden inspector QuickLook hosting" {
+    let dl_dir = "/tmp/cp2test_dl"
+    let pdf_path = "${dl_dir}/report.pdf"
+    let pdf_ent = cp.core.FsEntry {
+        path: pdf_path.clone(),
+        name: "report.pdf",
+        ext: "pdf",
+        category: .Pdf,
+        size_bytes: 16384u64,
+        size_known: true,
+    }
+    let s = AppState {
+        win_w: 1360.0,
+        win_h: 860.0,
+        inspector_open: true,
+        dl_space_panel_open: true,
+        layout_kind: .OnePane,
+        active_tab: .Folder,
+        panes: [PaneState {
+            id: 1u64,
+            path: dl_dir.clone(),
+            entries: [move pdf_ent],
+            selected_paths: [pdf_path.clone()],
+        }],
+    }
+    s.settings.downloads_dir = dl_dir
+
+    // Storage Overview is covering the Inspector in Downloads, so QLPreviewView must NOT be hosted.
+    assert pages_show_downloads_space_panel(s)
+    assert preview_inspector_should_host_ql(s).is_none()
+
+    // Once Storage Overview is closed, Inspector becomes visible and QLPreviewView is eligible.
+    s.dl_space_panel_open = false
+    assert !pages_show_downloads_space_panel(s)
+    assert preview_inspector_should_host_ql(s) == .Some(pdf_path)
+}
+
+test "scoped FS change invalidation preserves unrelated folder sizes and dir cache" {
+    provide { std.sys.Host, CpViews } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_fs_scope")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let dl_dir = cp.core.join_path(root, "Downloads")
+        let repos_dir = cp.core.join_path(root, "Repos")
+        let repo_a = cp.core.join_path(repos_dir, "repo_a")
+        std.sys.Fs.make_dir_all(dl_dir)?
+        std.sys.Fs.make_dir_all(repo_a)?
+        std.sys.write_text("${dl_dir}/a.txt", "hello")?
+        std.sys.write_text("${repo_a}/main.blood", "pub fn f() {}")?
+
+        let s = open_app_state_with_root("", root, 1_767_000_000_000_000_000i64, true, .Some(repos_dir.clone()))
+        let _ = CpViews.init()
+        s.folder_views.native_ready = true
+        s.panes[0u64].dir_bytes.insert(repo_a.clone(), 9_600_000_000u64)
+        folder_views_cache_put(mut s, repo_a, FolderStats {
+            bytes: 9_600_000_000u64,
+            item_count: 10u64,
+            kind: .Code,
+            valid: true,
+            show_hidden: false,
+        })
+        cloud_dir_cache_store(mut s, repos_dir, false, s.panes[0u64].entries.clone())
+        cloud_dir_cache_store(mut s, dl_dir, false, [])
+        let gen_before = s.folder_views.active_gen
+
+        // An FS event in Downloads must NOT invalidate Repos's folder sizes, cache, or generation.
+        folder_views_on_fs_changed_dirs(mut s, [dl_dir.clone()])
+        refresh_windows_for_changed_dirs(mut s, [dl_dir.clone()])
+        assert s.folder_views.active_gen == gen_before
+        assert s.panes[0u64].dir_bytes.lookup(repo_a) == .Some(9_600_000_000u64)
+        assert folder_views_lookup(s, repo_a).is_some()
+        assert cloud_dir_cache_lookup(mut s, repos_dir, false).is_some()
+        assert cloud_dir_cache_lookup(mut s, dl_dir, false).is_none()
+
+        // An FS event in Repos itself DOES invalidate Repos.
+        folder_views_on_fs_changed_dirs(mut s, [repos_dir.clone()])
+        assert s.folder_views.active_gen == gen_before + 1u64
+        assert s.panes[0u64].dir_bytes.is_empty()
+        assert folder_views_lookup(s, repo_a).is_none()
+    }
+}
+
+test "scoped FS refresh rebuilds expanded children from a background parent cache hit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_expanded_cache")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let parent = "${root}/parent"
+        let expanded = "${parent}/z-folder"
+        let deleted = "${expanded}/deleted.txt"
+        let added = "${expanded}/added.txt"
+        let sibling = "${parent}/a.txt"
+        let other = "${root}/other"
+        std.sys.Fs.make_dir_all(expanded)?
+        std.sys.Fs.make_dir_all(other)?
+        std.sys.write_text(deleted, "old")?
+        std.sys.write_text(sibling, "sibling")?
+
+        let s = open_app_state_with_root("", root, 1_767_000_000_000_000_000i64, true, .Some(parent.clone()))
+        s.panes[0u64].view_mode = .List
+        s.panes[0u64].sort_key = .Name
+        s.panes[0u64].sort_asc = false
+        s.panes[0u64].expanded_dirs = [expanded.clone()]
+        sync_pane(mut s, 0u64)
+        assert s.panes[0u64].entries[0u64].path == expanded
+        assert s.panes[0u64].entries[1u64].path == deleted
+        assert s.panes[0u64].entries[1u64].depth == 1u64
+        s.panes[0u64].entries[0u64].kind_desc = "Enriched folder kind"
+        cloud_dir_cache_store(mut s, parent, s.settings.show_hidden, s.panes[0u64].entries.clone())
+
+        let cmds = ui.Cmds.new<AppMsg>()
+        let background = s.win_mgr.active_win
+        update(mut s, .Tab(.NewWindowAt(other.clone())), mut cmds)
+        let foreground = s.win_mgr.active_win
+        assert foreground != background
+        let hits_before = s.cloud.dir_cache_hits
+
+        std.sys.Fs.remove(deleted)?
+        std.sys.write_text(added, "new")?
+        refresh_windows_for_changed_dirs(mut s, [expanded.clone()])
+        assert s.win_mgr.active_win == foreground
+        assert active_pane_path(s) == other
+        assert s.cloud.dir_cache_hits == hits_before + 1u64
+
+        activate_window_into_state(mut s, background)
+        let rows = s.panes[0u64].entries
+        assert rows.len() == 3u64
+        assert rows[0u64].path == expanded && rows[0u64].depth == 0u64
+        assert rows[0u64].kind_desc == "Enriched folder kind"
+        assert rows[1u64].path == added && rows[1u64].depth == 1u64
+        assert rows[2u64].path == sibling && rows[2u64].depth == 0u64
+    }
+}
+
+test "cloud meta and colmeta emit completion sentinels even with missing tail paths" {
+    provide { std.sys.Host, CpCloud } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_meta_done")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let f1 = cp.core.join_path(root, "present.txt")
+        let missing = cp.core.join_path(root, "missing_tail.txt")
+        std.sys.write_text(f1, "hello")?
+
+        let _ = CpCloud.init()
+        let paths = "${f1}\n${missing}"
+        let pb = std.bytes.of_str(paths)
+
+        let meta_gen: u64 = 9001u64
+        assert CpCloud.meta_start(meta_gen, pb.view_of(), 0) == 1
+        let mbuf = std.Vec.zeroed_u8(16384u64)
+        let meta_done = false
+        for _ in 0u64..100u64 {
+            let og: u64 = 0u64
+            let rc = CpCloud.meta_poll(mut og, mut mbuf.view_of_mut())
+            if rc < 0 && og == meta_gen {
+                meta_done = true
+                break
+            }
+            if rc == 0 {
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+        }
+        assert meta_done
+
+        let col_gen: u64 = 9002u64
+        assert CpCloud.colmeta_start(col_gen, LAZY_COL_CREATED | LAZY_COL_VERSION, pb.view_of()) == 1
+        let cbuf = std.Vec.zeroed_u8(16384u64)
+        let col_done = false
+        for _ in 0u64..100u64 {
+            let og: u64 = 0u64
+            let rc = CpCloud.colmeta_poll(mut og, mut cbuf.view_of_mut())
+            if rc < 0 && og == col_gen {
+                col_done = true
+                break
+            }
+            if rc == 0 {
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+        }
+        assert col_done
+    }
+}
+
+test "vnode watcher debounces bursts and reports the changed directory path" {
+    provide { std.sys.Host, CpMacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_vnode_watch")?
+        defer { tmp.close_quiet() }
+        let dir = tmp.path()
+
+        let _ = CpMacOs.init()
+        let wb = std.bytes.of_str(dir)
+        assert CpMacOs.watch_dirs(wb.view_of()) >= 1
+        defer { let _ = CpMacOs.watch_dirs([]) }
+
+        // Drain any pre-existing events.
+        let ev = MacOsBridgeEvent {}
+        while CpMacOs.poll_event(mut ev) != 0 {}
+
+        // Trigger a burst of 5 writes into the watched dir.
+        for i in 0u64..5u64 {
+            std.sys.write_text("${dir}/burst_${i}.txt", "data")?
+        }
+
+        let fs_events: u64 = 0u64
+        let reported_dir = false
+        let dbuf = std.Vec.zeroed_u8(4096u64)
+        for _ in 0u64..60u64 {
+            while CpMacOs.poll_event(mut ev) != 0 {
+                if ev.kind == MACOS_EVT_FS_CHANGED {
+                    fs_events += 1u64
+                    let n = CpMacOs.poll_fs_changed_dirs(mut dbuf.view_of_mut())
+                    if n > 0 {
+                        let raw = std.text.from_utf8_lossy(dbuf.view_of()[..n.to_u64()])
+                        if raw.contains(dir) {
+                            reported_dir = true
+                        }
+                    }
+                }
+            }
+            if reported_dir { break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        assert fs_events >= 1u64
+        assert fs_events <= 2u64
+        assert reported_dir
+    }
+}
+
+priv fn wait_for_native_event(fd: i32, kind: i32, timeout_ms: i32) -> bool needs { std.os.Libc, CpMacOs } {
+    let ev = MacOsBridgeEvent {}
+    for _ in 0u64..64u64 {
+        while CpMacOs.poll_event(mut ev) != 0 {
+            if ev.kind == kind { return true }
+        }
+        if std.os.term_poll(fd, std.os.POLLIN, timeout_ms) <= 0 { return false }
+    }
+    false
+}
+
+priv fn wait_for_vnode_paths(fd: i32, timeout_ms: i32) -> Vec<str> needs { std.os.Libc, CpMacOs } {
+    if wait_for_native_event(fd, MACOS_EVT_FS_CHANGED, timeout_ms) {
+        let buf = std.Vec.zeroed_u8(4096u64)
+        let n = CpMacOs.poll_fs_changed_dirs(mut buf.view_of_mut())
+        if n > 0 {
+            return std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()]).split("\n")
+        }
+    }
+    []
+}
+
+test "vnode watcher follows immediate replacement and delayed recreation at the same path" {
+    provide { std.sys.Host, std.os.Libc, CpMacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_vnode_rebind")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let parent = "${root}/parent"
+        let dir = "${parent}/watched"
+        let moved = "${root}/moved"
+        std.sys.Fs.make_dir_all(dir)?
+        let fd = CpMacOs.init()
+        assert fd >= 0
+        let wb = std.bytes.of_str(dir)
+        assert CpMacOs.watch_dirs(wb.view_of()) == 1
+        defer { let _ = CpMacOs.watch_dirs([]) }
+
+        std.sys.Fs.rename(dir, moved)?
+        std.sys.Fs.make_dir_all(dir)?
+        assert wait_for_vnode_paths(fd, 2000) == [dir.clone()]
+        let _ = wait_for_vnode_paths(fd, 400)
+        let fresh = "${dir}/fresh.txt"
+        std.sys.write_text(fresh, "replacement")?
+        assert wait_for_vnode_paths(fd, 2000) == [dir.clone()]
+
+        std.sys.Fs.remove(fresh)?
+        std.sys.Fs.remove(dir)?
+        std.sys.Fs.remove(parent)?
+        assert wait_for_vnode_paths(fd, 2000) == [dir.clone()]
+        std.sys.write_text("${root}/unrelated.txt", "ignore")?
+        assert wait_for_vnode_paths(fd, 400).is_empty()
+        std.sys.Fs.make_dir_all(parent)?
+        assert wait_for_vnode_paths(fd, 400).is_empty()
+        std.sys.Fs.make_dir_all(dir)?
+        assert wait_for_vnode_paths(fd, 2000) == [dir.clone()]
+        std.sys.write_text("${dir}/later.txt", "recreated")?
+        assert wait_for_vnode_paths(fd, 2000) == [dir.clone()]
+
+        assert CpMacOs.watch_dirs([]) == 0
+        std.sys.write_text("${dir}/cancelled.txt", "ignore")?
+        assert wait_for_vnode_paths(fd, 400).is_empty()
+    }
+}
+
+test "bundle size bridge caches incomplete results without applying an exact size" {
+    provide { std.sys.Host, std.os.Libc, CpMacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_bundle_size")?
+        defer { tmp.close_quiet() }
+        let complete = "${tmp.path()}/Complete.app"
+        let incomplete = "${tmp.path()}/Missing.app"
+        std.sys.Fs.make_dir_all(complete)?
+        std.sys.write_text("${complete}/payload", "hello")?
+        let cb = std.bytes.of_str(complete)
+        let ib = std.bytes.of_str(incomplete)
+        let fd = CpMacOs.init()
+        assert fd >= 0
+        let bytes: u64 = 0u64
+        assert CpMacOs.bundle_size(cb.view_of(), mut bytes) == 0
+        assert CpMacOs.bundle_size(ib.view_of(), mut bytes) == 0
+        let status: i32 = 0
+        for _ in 0u64..3u64 {
+            status = CpMacOs.bundle_size(ib.view_of(), mut bytes)
+            if status != 0 { break }
+            assert wait_for_native_event(fd, MACOS_EVT_SIZES_READY, 2000)
+        }
+        assert status == MACOS_BUNDLE_SIZE_INCOMPLETE && bytes == 0u64
+        assert CpMacOs.bundle_size(ib.view_of(), mut bytes) == MACOS_BUNDLE_SIZE_INCOMPLETE
+        assert CpMacOs.bundle_size(cb.view_of(), mut bytes) == MACOS_BUNDLE_SIZE_COMPLETE && bytes == 5u64
+
+        let s = AppState { panes: [PaneState {
+            sort_key: .Size,
+            sort_asc: true,
+            entries: [
+                cp.core.FsEntry { path: complete.clone(), is_app: true },
+                cp.core.FsEntry { path: incomplete.clone(), is_app: true },
+            ],
+        }] }
+        assert apply_ready_bundle_sizes(mut s)
+        assert s.panes[0u64].entries[0u64].path == incomplete
+        assert !s.panes[0u64].entries[0u64].size_known && s.panes[0u64].entries[0u64].size_str.is_empty()
+        assert s.panes[0u64].entries[1u64].path == complete
+        assert s.panes[0u64].entries[1u64].size_known && s.panes[0u64].entries[1u64].size_bytes == 5u64
+        assert !apply_ready_bundle_sizes(mut s)
+    }
+}

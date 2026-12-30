@@ -623,33 +623,6 @@ pub fn cleanup_drain_worker(
     res_ch: std.sync.Channel<CleanupRes>,
 ) -> bool needs { CpCleanup } {
     let changed = false
-    if s.pages.clean_scan_pending {
-        s.pages.clean_scan_pending = false
-        let _ = CpCleanup.set_active_gen(s.pages.clean_scan_gen)
-        let _ = req_sink.send(CleanupReq {
-            gen: s.pages.clean_scan_gen,
-            home: s.home_dir.clone(),
-            downloads_dir: s.settings.downloads_dir.clone(),
-            now_ns: s.now_ns,
-            fallback_total: s.mac_info.disk_total_bytes,
-            fallback_free: s.mac_info.disk_free_bytes,
-        })
-        changed = true
-    }
-    if s.pages.cleanup.docker_delete_pending {
-        s.pages.cleanup.docker_delete_pending = false
-        let cmds = s.pages.cleanup.pending_docker_cmds.clone()
-        s.pages.cleanup.pending_docker_cmds.clear()
-        let _ = req_sink.send(CleanupReq {
-            gen: s.pages.clean_scan_gen,
-            home: s.home_dir.clone(),
-            is_docker_delete: true,
-            docker_bin: s.pages.cleanup.docker_bin_path.clone(),
-            docker_sock: s.pages.cleanup.docker_report.socket_path.clone(),
-            docker_cmds: cmds,
-        })
-        changed = true
-    }
     loop {
         match res_ch.try_recv() {
             .Ok(res) => {
@@ -657,6 +630,35 @@ pub fn cleanup_drain_worker(
                 changed = true
             }
             .Err(_) => break
+        }
+    }
+    if s.pages.clean_scan_pending {
+        let _ = CpCleanup.set_active_gen(s.pages.clean_scan_gen)
+        if req_sink.try_send(CleanupReq {
+            gen: s.pages.clean_scan_gen,
+            home: s.home_dir.clone(),
+            downloads_dir: s.settings.downloads_dir.clone(),
+            now_ns: s.now_ns,
+            fallback_total: s.mac_info.disk_total_bytes,
+            fallback_free: s.mac_info.disk_free_bytes,
+        }) is .Ok(_) {
+            s.pages.clean_scan_pending = false
+            changed = true
+        }
+    }
+    if s.pages.cleanup.docker_delete_pending {
+        let cmds = s.pages.cleanup.pending_docker_cmds.clone()
+        if req_sink.try_send(CleanupReq {
+            gen: s.pages.clean_scan_gen,
+            home: s.home_dir.clone(),
+            is_docker_delete: true,
+            docker_bin: s.pages.cleanup.docker_bin_path.clone(),
+            docker_sock: s.pages.cleanup.docker_report.socket_path.clone(),
+            docker_cmds: cmds,
+        }) is .Ok(_) {
+            s.pages.cleanup.docker_delete_pending = false
+            s.pages.cleanup.pending_docker_cmds.clear()
+            changed = true
         }
     }
     changed

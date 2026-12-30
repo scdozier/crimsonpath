@@ -1,0 +1,159 @@
+namespace crimsonpath
+
+priv struct ThumbTestResult {
+    gen: u64 = 0u64
+    id: u64 = 0u64
+    status: i32 = 0
+    w: u32 = 0u32
+    h: u32 = 0u32
+    rgba: Vec<u8> = []
+}
+
+priv fn thumb_test_wait() needs { std.os.Libc, CpCloud } {
+    let fd = CpCloud.init()
+    assert fd >= 0 && std.os.term_poll(fd, std.os.POLLIN, 2000) > 0
+}
+
+priv fn thumb_test_poll(key: str) -> ThumbTestResult needs { std.os.Libc, CpCloud } {
+    let kbuf = Vec.zeroed_u8(4096u64)
+    let buf = Vec.zeroed_u8(256u64 * 256u64 * 4u64)
+    let result = ThumbTestResult {}
+    for _ in 0u64..16u64 {
+        let _ = CpCloud.poll_wake()
+        let klen: u32 = 0u32
+        let rc = CpCloud.thumb_poll(mut result.gen, mut result.id, mut result.status, mut kbuf.view_of_mut(), mut klen, mut buf.view_of_mut(), mut result.w, mut result.h)
+        if rc != 0 {
+            assert std.text.from_utf8_lossy(kbuf.view_of()[..klen.to_u64()]) == key
+            if result.status == 1 { result.rgba = buf.slice(0u64, rc.to_u64()) }
+            return result
+        }
+        thumb_test_wait()
+    }
+    assert false
+    result
+}
+
+priv fn thumb_test_apply(mut s: AppState, mut sh: ui.Window, key: str, result: ThumbTestResult) -> bool needs { ui.WindowHost } {
+    cloud_apply_thumb_result(mut s, mut sh, result.gen, result.id, key, result.rgba.view_of(), result.w, result.h)
+}
+
+priv fn thumb_test_state(root: str, path: str) -> AppState {
+    let ent = cp.core.FsEntry { name: "photo.png", path: path.clone(), category: .Image, size_bytes: 100u64 }
+    AppState {
+        active_tab: .Folder,
+        layout_kind: .SideBySide,
+        inspector_open: false,
+        settings: cp.core.AppSettings { icon_scale: .Medium },
+        panes: [
+            PaneState { path: root.clone(), entries: [ent.clone()], view_mode: .List },
+            PaneState { path: root.clone(), entries: [ent], view_mode: .Grid },
+        ],
+    }
+}
+
+test "native thumbnail tiers match two pane requests in either completion order" {
+    provide { std.sys.Host, std.os.Libc, CpCloud, ui.WindowHost } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-thumb-order-")?
+        defer { tmp.close_quiet() }
+        let path = "${tmp.path()}/photo.png"
+        let key = "thumb:${path}"
+        let pixels = Vec.filled(100u64 * 50u64 * 4u64, 255u8)
+        std.sys.Fs.write(path, image.png_encode(image.Image { w: 100u32, h: 50u32, pixels })?)?
+
+        let sh = ui.Window.open(64.0, 64.0, "thumbnail-cache-test", .Dark, ui.SurfaceMode.Headless {})
+        assert sh.is_open()
+        defer { sh.close() }
+        for smaller_first in [true, false] {
+            let s = thumb_test_state(tmp.path(), path)
+            let icon_budget = 0u64
+            let thumb_budget = 2u64
+            let entry_room = 1u64
+            let byte_room = mem_estimate_image_bytes(192u32, 192u32)
+            queue_visible_async_thumbs_and_icons(mut s, 0u64, mut icon_budget, mut thumb_budget, mut entry_room, mut byte_room)
+            assert cloud_pending_thumb_px(s, key) == 64u32 && thumb_budget == 1u64
+            queue_visible_async_thumbs_and_icons(mut s, 1u64, mut icon_budget, mut thumb_budget, mut entry_room, mut byte_room)
+            assert cloud_pending_thumb_px(s, key) == 192u32 && thumb_budget == 0u64
+            assert entry_room == 0u64 && byte_room == 0u64
+            let (room, bytes) = mem_live_image_room(s)
+            assert room == MEM_IMAGE_MAX_ENTRIES_NORMAL - 1u64
+            assert bytes == MEM_IMAGE_MAX_BYTES_NORMAL - mem_estimate_image_bytes(192u32, 192u32)
+
+            let a = thumb_test_poll(key)
+            let b = thumb_test_poll(key)
+            let (small, large) = if a.id < b.id { (a, b) } else { (b, a) }
+            assert small.status == 1 && small.w == 64u32 && small.h == 32u32
+            assert large.status == 1 && large.w == 100u32 && large.h == 50u32
+            if smaller_first {
+                assert thumb_test_apply(mut s, mut sh, key, small)
+                assert s.cloud.thumb_cached_dim.lookup(key) == .Some(64u32)
+                assert cloud_pending_thumb_px(s, key) == 192u32
+                assert thumb_test_apply(mut s, mut sh, key, large)
+            } else {
+                assert thumb_test_apply(mut s, mut sh, key, large)
+                assert cloud_pending_thumb_px(s, key) == 64u32
+                assert !thumb_test_apply(mut s, mut sh, key, small)
+            }
+            assert s.cloud.thumbs_requested.is_empty()
+            assert s.cloud.thumb_cached_dim.lookup(key) == .Some(192u32)
+            assert s.image_dims.lookup(key) == .Some((100u32, 50u32))
+            let _ = flush_cloud_runtime(mut s, mut sh)
+            assert s.cloud.thumb_request_seq == 2u64
+            sh.release_image(s.image_ids.lookup(key) ?? ui.ImageId.none())
+        }
+    }
+}
+
+test "native thumbnail failures and invalidated requests do not consume a replacement" {
+    provide { std.sys.Host, std.os.Libc, CpCloud, ui.WindowHost } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test-thumb-stale-")?
+        defer { tmp.close_quiet() }
+        let path = "${tmp.path()}/photo.png"
+        let key = "thumb:${path}"
+        std.sys.write_text(path, "")?
+        let sh = ui.Window.open(64.0, 64.0, "thumbnail-failure-test", .Dark, ui.SurfaceMode.Headless {})
+        assert sh.is_open()
+        defer { sh.close() }
+        let s = thumb_test_state(tmp.path(), path)
+        s.layout_kind = .OnePane
+        let _ = flush_cloud_runtime(mut s, mut sh)
+        let stale = thumb_test_poll(key)
+        assert stale.status == -1
+
+        cloud_invalidate_path_icons(mut s, [path.clone()])
+        let _ = flush_cloud_runtime(mut s, mut sh)
+        let current = thumb_test_poll(key)
+        assert stale.id != current.id && stale.gen == current.gen && current.status == -1
+        assert !thumb_test_apply(mut s, mut sh, key, stale)
+        assert !s.image_failed.contains_str(key) && cloud_pending_thumb_px(s, key) == 64u32
+        assert !thumb_test_apply(mut s, mut sh, key, current)
+        assert s.image_failed.contains_str(key) && s.cloud.thumbs_requested.is_empty()
+
+        let icon_budget = 0u64
+        let thumb_budget = 1u64
+        let (entry_room, byte_room) = mem_live_image_room(s)
+        queue_visible_async_thumbs_and_icons(mut s, 0u64, mut icon_budget, mut thumb_budget, mut entry_room, mut byte_room)
+        assert thumb_budget == 1u64 && s.cloud.thumbs_requested.is_empty()
+        cloud_invalidate_path_icons(mut s, [path.clone()])
+        cloud_cancel_pane_jobs(mut s)
+        let _ = flush_cloud_runtime(mut s, mut sh)
+        let small = thumb_test_poll(key)
+        assert small.status == -1 && small.gen != current.gen
+        assert !cloud_apply_thumb_result(mut s, mut sh, current.gen, small.id, key, [], 0u32, 0u32)
+        assert !s.image_failed.contains_str(key) && cloud_pending_thumb_px(s, key) == 64u32
+
+        let pixels = Vec.filled(100u64 * 50u64 * 4u64, 255u8)
+        std.sys.Fs.write(path, image.png_encode(image.Image { w: 100u32, h: 50u32, pixels })?)?
+        s.layout_kind = .SideBySide
+        queue_visible_async_thumbs_and_icons(mut s, 1u64, mut icon_budget, mut thumb_budget, mut entry_room, mut byte_room)
+        assert !thumb_test_apply(mut s, mut sh, key, small)
+        assert !s.image_failed.contains_str(key) && cloud_pending_thumb_px(s, key) == 192u32
+        for _ in 0u64..16u64 {
+            if s.cloud.thumbs_requested.is_empty() { break }
+            thumb_test_wait()
+            let _ = flush_cloud_runtime(mut s, mut sh)
+        }
+        assert s.cloud.thumbs_requested.is_empty() && !s.image_failed.contains_str(key)
+        assert s.cloud.thumb_cached_dim.lookup(key) == .Some(192u32)
+        assert s.image_dims.lookup(key) == .Some((100u32, 50u32))
+    }
+}

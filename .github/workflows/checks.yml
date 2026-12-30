@@ -24,7 +24,7 @@ jobs:
       - name: Check shell script syntax
         run: |
           set -e
-          for script in bin/app bin/qa-agent mac/*.sh; do
+          for script in bin/app mac/*.sh; do
             bash -n "$script"
           done
 

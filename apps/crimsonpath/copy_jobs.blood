@@ -272,6 +272,14 @@ priv fn make_job_label(kind: u32, count: u64) -> str {
     }
 }
 
+priv fn copy_escape_field(field: str) -> str {
+    field.replace("%", "%25").replace("\t", "%09").replace("\n", "%0A").replace("\r", "%0D")
+}
+
+priv fn copy_unescape_field(field: str) -> str {
+    field.replace("%09", "\t").replace("%0A", "\n").replace("%0D", "\r").replace("%25", "%")
+}
+
 priv fn serialize_plan_tsv(items: Vec<PlannedTransfer>) -> str {
     let buf = std.bytes.Bytes.with_capacity(items.len() * 96u64)
     for it in items {
@@ -281,7 +289,7 @@ priv fn serialize_plan_tsv(items: Vec<PlannedTransfer>) -> str {
             "C"
         }
         let r = if it.replace_existing { "1" } else { "0" }
-        buf.push_str("${k}\t${r}\t${it.src}\t${it.dst}\n")
+        buf.push_str("${k}\t${r}\t${copy_escape_field(it.src)}\t${copy_escape_field(it.dst)}\n")
     }
     buf.to_str() ?? ""
 }
@@ -565,9 +573,9 @@ priv fn apply_completed_job_tsv(mut s: AppState, tsv: str) needs { std.sys.Fs, s
     let status = hdr[2].clone()
     let kind_opt: Option<u64> = try std.num.parse_u64(hdr[3])
     let kind: u32 = (kind_opt ?? 0u64).to_u32()
-    let dest_dir = hdr[4].clone()
-    let orig_label = hdr[5].clone()
-    let err_msg = hdr[6].clone()
+    let dest_dir = copy_unescape_field(hdr[4])
+    let orig_label = copy_unescape_field(hdr[5])
+    let err_msg = copy_unescape_field(hdr[6])
 
     remove_in_flight_job(mut s, job_id)
     s.copy_jobs.last_status = status.clone()
@@ -581,13 +589,15 @@ priv fn apply_completed_job_tsv(mut s: AppState, tsv: str) needs { std.sys.Fs, s
         let cols = ln.split("\t")
         if cols.len() < 3u64 { continue }
         let tag = cols[0]
+        let src = copy_unescape_field(cols[1])
+        let dst = copy_unescape_field(cols[2])
         if tag == "TRASH" {
-            ops.push(.Trash { original: cols[1].clone(), trashed: cols[2].clone() })
+            ops.push(.Trash { original: src, trashed: dst })
         } else if tag == "COPY" {
-            ops.push(.CopyItem { src: cols[1].clone(), created: cols[2].clone() })
+            ops.push(.CopyItem { src, created: dst })
             item_count += 1u64
         } else if tag == "MOVE" {
-            ops.push(.Move { from: cols[1].clone(), to: cols[2].clone() })
+            ops.push(.Move { from: src, to: dst })
             item_count += 1u64
         }
     }
@@ -661,9 +671,7 @@ pub fn copy_jobs_drain_completed(mut s: AppState) -> bool needs { std.sys.Fs, st
 /// Flushes clipboard/copy requests and drains background progress & completions.
 /// Returns true ONLY when visible UI state changed (guarantees zero redraws when idle or < 0.3s).
 pub fn copy_jobs_flush_and_drain(mut s: AppState) -> bool needs { std.sys.Fs, std.sys.Clock, CpCopy, CpDrag } {
-    let visual_changed = false
-
-    let _ = clipboard_flush_pending(mut s)
+    let visual_changed = clipboard_flush_pending(mut s)
 
     if s.copy_jobs.pending_cancel_active {
         s.copy_jobs.pending_cancel_active = false
@@ -1044,8 +1052,9 @@ test "background copy queue: small copy hides panel, Replace trashes & undoes, C
         std.sys.Fs.make_dir_all(src_dir)?
         std.sys.Fs.make_dir_all(dst_dir)?
 
-        let f1 = cp.core.join_path(src_dir, "small.txt")
-        let d1 = cp.core.join_path(dst_dir, "small.txt")
+        let name = "small %0A\twith\na newline\r.txt "
+        let f1 = cp.core.join_path(src_dir, name)
+        let d1 = cp.core.join_path(dst_dir, name)
         std.sys.write_text(f1, "new-content")?
         std.sys.write_text(d1, "original-content")?
 
@@ -1064,8 +1073,9 @@ test "background copy queue: small copy hides panel, Replace trashes & undoes, C
         assert std.sys.Fs.read_text(d1)? == "original-content"
 
         // 2. Cross-volume move copies via copyfile and removes source; Undo moves it back!
-        let f_mv = cp.core.join_path(src_dir, "xvol.txt")
-        let d_mv = cp.core.join_path(dst_dir, "xvol.txt")
+        let move_name = "xvol\n%09\t.txt"
+        let f_mv = cp.core.join_path(src_dir, move_name)
+        let d_mv = cp.core.join_path(dst_dir, move_name)
         std.sys.write_text(f_mv, "cross-vol-body")?
         s.copy_jobs.conflict_override = .None
         copy_jobs_enqueue_with_conflicts(mut s, [f_mv.clone()], dst_dir.clone(), true, false, true)

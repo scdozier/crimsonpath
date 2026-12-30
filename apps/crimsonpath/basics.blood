@@ -18,6 +18,7 @@ pub fn add_paths_to_workspace(mut s: AppState, ws_id: u64, paths: Vec<str>) -> b
     }
     for wi in 0u64..s.workspaces.len() {
         if s.workspaces[wi].id == ws_id {
+            let updated = s.workspaces[wi].clone()
             let added_any = false
             for raw_p in paths {
                 let sp = raw_p.trim()
@@ -28,7 +29,7 @@ pub fn add_paths_to_workspace(mut s: AppState, ws_id: u64, paths: Vec<str>) -> b
                 let .Some(st) = st_opt else {
                     continue
                 }
-                let exists = for it in s.workspaces[wi].items {
+                let exists = for it in updated.items {
                     if it.path == sp {
                         break true
                     }
@@ -43,7 +44,7 @@ pub fn add_paths_to_workspace(mut s: AppState, ws_id: u64, paths: Vec<str>) -> b
                     } else {
                         (0u64, st.len)
                     }
-                    s.workspaces[wi].items.push(cp.core.WorkspaceItem {
+                    updated.items.push(cp.core.WorkspaceItem {
                         path: sp.clone(),
                         label: cp.core.path_basename(sp),
                         is_dir: is_d,
@@ -56,13 +57,19 @@ pub fn add_paths_to_workspace(mut s: AppState, ws_id: u64, paths: Vec<str>) -> b
                     added_any = true
                 }
             }
-            if added_any {
-                s.workspaces[wi].updated_ns = s.now_ns
-                let updated = s.workspaces[wi].clone()
-                let _ = store_upsert_workspace(s.db_path, move updated)
-                push_toast(mut s, "Pinned to ${s.workspaces[wi].name}", false)
+            if !added_any { return false }
+            updated.updated_ns = s.now_ns
+            match try store_upsert_workspace(s.db_path, move updated) {
+                .Ok(saved) => {
+                    s.workspaces[wi] = saved
+                    push_toast(mut s, "Pinned to ${s.workspaces[wi].name}", false)
+                    return true
+                }
+                .Err(e) => {
+                    push_toast(mut s, "Could not save workspace: ${e.message}", false)
+                    return false
+                }
             }
-            return added_any
         }
     }
     false

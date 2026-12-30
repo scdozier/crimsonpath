@@ -108,4 +108,5 @@ extern service CpMacOs {
     fn md_open_file_panel(initial_dir: [u8], mut out_buf: [u8]) -> i32 = "cp_macos_md_open_file_panel"
     fn md_save_file_panel(dir: [u8], name: [u8], title: [u8], mut out_buf: [u8]) -> i32 = "cp_macos_md_save_file_panel"
     fn set_editor_dirty(dirty: i32) -> i32 = "cp_macos_set_editor_dirty"
+    fn backing_scale(cg_wid: i32) -> f32 = "cp_macos_backing_scale"
 }

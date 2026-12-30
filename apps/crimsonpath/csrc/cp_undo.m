@@ -370,15 +370,15 @@ int32_t cp_macos_rename_excl(
         if ([fromPath length] == 0 || [toPath length] == 0) {
             return -1;
         }
-        const char *fromC = [fromPath fileSystemRepresentation];
-        const char *toC = [toPath fileSystemRepresentation];
-        if (renamex_np(fromC, toC, RENAME_EXCL) == 0) {
+        if (memchr(from_bytes, 0, from_len) || memchr(to_bytes, 0, to_len)) return -1;
+        if (renamex_np(fromPath.UTF8String, toPath.UTF8String, RENAME_EXCL) == 0) {
             return 1;
         }
         int e = errno;
         if (e == EEXIST) return -2;
         if (e == EXDEV) return -3;
         if (e == ENOENT || e == ENOTDIR) return -4;
+        if (e == ENOTSUP || e == ENOSYS) return -5;
         return -1;
     }
 }

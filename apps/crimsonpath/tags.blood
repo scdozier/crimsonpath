@@ -23,10 +23,9 @@ extern service CpTags {
     fn discover_spotlight_poll(mut out_buf: [u8]) -> i32 = "cp_tags_discover_spotlight_poll"
 }
 
-pub struct PendingTagDiskOp {
-    pub path: str = ""
-    pub add_spec: str = ""
-    pub rem_spec: str = ""
+pub enum PendingTagDiskOp {
+    Set { paths: Vec<str>, name: str, color: u8, add: Option<bool> }
+    History(bool)
 }
 
 pub struct TagUiState {
@@ -449,9 +448,9 @@ pub fn tags_registry_set_favorite(mut s: AppState, name: str, favorite: bool) ->
     false
 }
 
-// ---------- Disk Tag Delta Queue (Preserves Unrelated Existing Tags) ----------
+// ---------- Disk Tag Deltas (Preserves Unrelated Existing Tags) ----------
 
-pub fn tags_enqueue_diff(mut s: AppState, path: str, from_tags: Vec<str>, to_tags: Vec<str>) {
+priv fn tags_diff(s: AppState, from_tags: Vec<str>, to_tags: Vec<str>) -> (str, str) {
     let adds: Vec<str> = []
     let rems: Vec<str> = []
     for t in to_tags {
@@ -465,41 +464,64 @@ pub fn tags_enqueue_diff(mut s: AppState, path: str, from_tags: Vec<str>, to_tag
             rems.push(tag_clean_name(t))
         }
     }
-    if adds.is_empty() && rems.is_empty() { return }
-    s.tag_ui.pending_disk_ops.push(PendingTagDiskOp {
-        path: path.clone(),
-        add_spec: std.text.join(adds, "\n"),
-        rem_spec: std.text.join(rems, "\n"),
-    })
+    (std.text.join(adds, "\n"), std.text.join(rems, "\n"))
 }
 
-pub fn tags_enqueue_single_op(mut s: AppState, path: str, name: str, color: u8, add: bool) {
-    let clean = tag_clean_name(name)
-    if clean.is_empty() { return }
-    if add {
-        s.tag_ui.pending_disk_ops.push(PendingTagDiskOp {
-            path: path.clone(),
-            add_spec: "${clean}\t${tag_clamp_color(color)}",
-            rem_spec: "",
-        })
-    } else {
-        s.tag_ui.pending_disk_ops.push(PendingTagDiskOp {
-            path: path.clone(),
-            add_spec: "",
-            rem_spec: clean,
-        })
+priv fn tags_read_disk(path: str) -> Option<Vec<str>> needs { CpTags } {
+    let pb = std.bytes.of_str(path)
+    let buf = std.Vec.zeroed_u8(8192u64)
+    let rc = CpTags.read_raw(pb.view_of(), mut buf.view_of_mut())
+    if rc == -3 {
+        buf = std.Vec.zeroed_u8(2u64 * 1024u64 * 1024u64)
+        rc = CpTags.read_raw(pb.view_of(), mut buf.view_of_mut())
+    }
+    if rc < 0 { return .None }
+    let names: Vec<str> = []
+    if rc > 0 {
+        let raw = std.text.from_utf8_lossy(buf.view_of()[..rc.to_u64()])
+        for ln in raw.split("\n") {
+            if ln.is_empty() { continue }
+            let name = tag_clean_name(ln.split("\t")[0u64])
+            if !name.is_empty() && !tags_vec_contains_ci(names, name) { names.push(name) }
+        }
+    }
+    .Some(names)
+}
+
+priv fn tags_reconcile_on_path(mut s: AppState, path: str, disk: Option<Vec<str>>) needs { std.sys.Fs } {
+    let .Some(names) = disk else { return }
+    store_set_tags(s.db_path, path, names)
+    tags_update_live_entries(mut s, path, names)
+}
+
+priv fn tags_apply_on_disk(mut s: AppState, path: str, adds: str, rems: str) -> (i32, Option<Vec<str>>) needs { std.sys.Fs, CpTags } {
+    let pb = std.bytes.of_str(path)
+    let ab = std.bytes.of_str(adds)
+    let rb = std.bytes.of_str(rems)
+    let rc = CpTags.apply_op(pb.view_of(), ab.view_of(), rb.view_of())
+    let disk = tags_read_disk(path)
+    tags_reconcile_on_path(mut s, path, disk)
+    (if rc > 0 && disk.is_none() { -7 } else { rc }, disk)
+}
+
+priv fn tags_write_error(path: str, rc: i32) -> str {
+    let file = cp.core.path_basename(path)
+    match rc {
+        -8 => "Could not update FinderInfo or restore previous tags on '${file}'"
+        -7 => "Could not read tags for '${file}'"
+        -6 => "Could not update FinderInfo for '${file}'"
+        _ => "Could not write tags for '${file}'"
     }
 }
 
-pub fn tags_flush_disk_ops(mut s: AppState) needs { CpTags } {
-    if s.tag_ui.pending_disk_ops.is_empty() { return }
-    let ops = std.mem.take(mut s.tag_ui.pending_disk_ops)
-    for op in ops {
-        let pb = std.bytes.of_str(op.path)
-        let ab = std.bytes.of_str(op.add_spec)
-        let rb = std.bytes.of_str(op.rem_spec)
-        let _ = CpTags.apply_op(pb.view_of(), ab.view_of(), rb.view_of())
+priv fn tags_refresh_views(mut s: AppState, paths: Vec<str>) {
+    cloud_invalidate_path_icons(mut s, paths)
+    for i in 0u64..s.panes.len() {
+        if finder_tag_from_uri(s.panes[i].path) is .Some(name) {
+            search_sync_tag_pane(mut s, i, name)
+        }
     }
+    s.win_mgr.dirty_all_windows = true
 }
 
 /// Starts read-only tag discovery (Finder prefs sync + one-shot background Spotlight MDQuery).
@@ -613,6 +635,17 @@ pub fn tags_update_live_entries(mut s: AppState, path: str, next_tags: Vec<str>)
             }
         }
     }
+    for wi in 0u64..s.win_mgr.windows.len() {
+        for ti in 0u64..s.win_mgr.windows[wi].tabs.len() {
+            for pi in 0u64..s.win_mgr.windows[wi].tabs[ti].panes.len() {
+                for ei in 0u64..s.win_mgr.windows[wi].tabs[ti].panes[pi].entries.len() {
+                    if s.win_mgr.windows[wi].tabs[ti].panes[pi].entries[ei].path == path {
+                        s.win_mgr.windows[wi].tabs[ti].panes[pi].entries[ei].tags = next_tags.clone()
+                    }
+                }
+            }
+        }
+    }
     for ci in 0u64..s.cloud.dir_cache.len() {
         for ei in 0u64..s.cloud.dir_cache[ci].entries.len() {
             if s.cloud.dir_cache[ci].entries[ei].path == path {
@@ -628,6 +661,14 @@ pub fn tags_update_live_entries(mut s: AppState, path: str, next_tags: Vec<str>)
         s.list_cols.colmeta_gen += 1u64
         s.list_cols.colmeta_inflight_gen = 0u64
         s.list_cols.colmeta_inflight_paths.clear()
+    }
+    if s.cloud.meta_inflight_gen != 0u64 && s.cloud.meta_paths.contains(path) {
+        s.cloud.meta_gen += 1u64
+        s.cloud.meta_inflight_gen = 0u64
+        s.cloud.meta_paths.clear()
+        if s.cloud.native_ready && s.cloud.meta_pane_idx < s.panes.len() {
+            s.cloud.pending_meta_start = .Some(s.cloud.meta_pane_idx)
+        }
     }
     if !s.search.tag_cache_name.is_empty() || !s.search.tag_cache_entries.is_empty() {
         s.search.tag_cache_name = ""
@@ -709,116 +750,176 @@ pub fn tags_queue_hydrate(mut s: AppState, targets: Vec<str>) needs { std.sys.Fs
 pub fn tags_hydrate_pending_from_disk(mut s: AppState) -> bool needs { std.sys.Fs, CpTags } {
     if s.tag_ui.pending_disk_hydrate.is_empty() { return false }
     let paths = std.mem.take(mut s.tag_ui.pending_disk_hydrate)
-    let buf = std.Vec.zeroed_u8(8192u64)
     let changed = false
     for p in paths {
         if p.is_empty() || is_virtual_finder_path(p) || !undo_lstat_exists(p) { continue }
-        let pb = std.bytes.of_str(p)
-        let rc = CpTags.read_raw(pb.view_of(), mut buf.view_of_mut())
-        if rc < 0 { continue }
-        let disk_tags: Vec<str> = []
-        if rc > 0 {
-            let raw = std.text.from_utf8_lossy(buf.view_of()[..rc.to_u64()])
-            for ln in raw.split("\n") {
-                if ln.is_empty() { continue }
-                let cols = ln.split("\t")
-                let nm = tag_clean_name(cols[0u64])
-                if !nm.is_empty() && !tags_vec_contains_ci(disk_tags, nm) {
-                    disk_tags.push(nm)
-                }
-            }
-        }
+        let .Some(disk_tags) = tags_read_disk(p) else { continue }
         let cur_info = tags_applied_on_targets(s, [p.clone()])
         let cur_tags: Vec<str> = []
         for (nm, _) in cur_info { cur_tags.push(nm.clone()) }
-        if !tags_vecs_equal_ci(cur_tags, disk_tags) {
-            store_set_tags(s.db_path, p, disk_tags)
-            tags_update_live_entries(mut s, p, disk_tags)
+        if !tags_vecs_equal_ci(cur_tags, disk_tags) || !tags_vecs_equal_ci(store_get_tags(s.db_path, p), disk_tags) {
+            tags_reconcile_on_path(mut s, p, .Some(disk_tags))
             changed = true
         }
     }
     changed
 }
 
-/// Applies or removes `tag` across `targets` as a single undoable operation, preserving all unrelated tags.
-pub fn tags_set_on_targets(
+priv fn tags_queue_set(mut s: AppState, paths: Vec<str>, name: str, color: u8, add: Option<bool>) {
+    let clean = tag_clean_name(name)
+    if !paths.is_empty() && !clean.is_empty() {
+        s.tag_ui.pending_disk_ops.push(.Set { paths: paths.clone(), name: clean, color, add })
+    }
+}
+
+pub fn tags_flush_disk_ops(mut s: AppState) -> bool needs { std.sys.Fs, CpTags } {
+    let ops = std.mem.take(mut s.tag_ui.pending_disk_ops)
+    if ops.is_empty() { return false }
+    for op in ops {
+        match op {
+            .Set { paths, name, color, add } => {
+                let adding = match add {
+                    .Some(value) => value
+                    .None => {
+                        for p in paths {
+                            if !tags_vec_contains_ci(tags_known_on_path(s, p), name) { break true }
+                        } else { false }
+                    }
+                }
+                tags_set_on_targets(mut s, paths, name, color, adding)
+            }
+            .History(redo) => {
+                let rec: Option<cp.core.UndoRecord> = if redo {
+                    if s.redo_stack.is_empty() { .None } else { s.redo_stack.get_cloned(s.redo_stack.len() - 1u64) }
+                } else {
+                    if s.undo_stack.is_empty() { .None } else { s.undo_stack.get_cloned(s.undo_stack.len() - 1u64) }
+                }
+                if rec is .Some(top) && tags_is_history(top) {
+                    tags_replay_history(mut s, top, redo)
+                } else if redo { do_redo_safe(mut s) } else { do_undo_safe(mut s) }
+            }
+        }
+    }
+    true
+}
+
+/// Applies or removes `tag` across `targets` as one undoable operation, preserving unrelated tags.
+priv fn tags_set_on_targets(
     mut s: AppState,
     targets: Vec<str>,
-    tag: str,
+    clean: str,
     color: u8,
     add: bool,
-) needs { std.sys.Fs } {
-    let clean = tag_clean_name(tag)
-    if clean.is_empty() || targets.is_empty() { return }
-    let low = cp.core.ascii_lower(clean)
+) needs { std.sys.Fs, CpTags } {
     let eff_color = if color != TAG_COLOR_NONE { tag_clamp_color(color) } else { tag_color_for_name(s, clean) }
-
-    // If adding a brand-new custom tag, register it in the unified registry so its color & autocomplete persist.
-    if add && tags_lookup(s, clean).is_none() {
-        let _ = tags_registry_add(mut s, clean, eff_color, true, false)
-    }
-
+    let adds = if add { "${clean}\t${eff_color}" } else { "" }
+    let rems = if add { "" } else { clean.clone() }
     let ops: Vec<cp.core.UndoFileOp> = []
-    let touched: Vec<str> = []
+    let failed = 0u64
+    let first_error = ""
+    let tag_present = false
+    let applied = 0u64
+    let reconciled: Vec<str> = []
     for p in targets {
-        if !undo_lstat_exists(p) { continue }
-        let prev = tags_known_on_path(s, p)
-        let next: Vec<str> = []
-        if add {
-            for t in prev { next.push(t.clone()) }
-            if !tags_vec_contains_ci(next, clean) { next.push(clean.clone()) }
-        } else {
-            for t in prev {
-                if cp.core.ascii_lower(tag_clean_name(t)) != low { next.push(t.clone()) }
-            }
-        }
-        if prev == next {
-            // Even if memory lacked a Finder-applied disk tag, still enqueue explicit disk removal.
-            if !add {
-                tags_enqueue_single_op(mut s, p, clean, eff_color, false)
-                touched.push(p.clone())
-            }
+        let before = tags_read_disk(p)
+        if add && before is .Some(names) && tags_vec_contains_ci(names, clean) {
+            tags_reconcile_on_path(mut s, p, before)
+            reconciled.push(p.clone())
+            tag_present = true
             continue
         }
-        store_set_tags(s.db_path, p, next)
-        tags_update_live_entries(mut s, p, next)
-        tags_enqueue_single_op(mut s, p, clean, eff_color, add)
-        touched.push(p.clone())
-        ops.push(.SetTags { path: p.clone(), prev_tags: prev, next_tags: next })
-    }
-
-    let has_undo = !ops.is_empty()
-    if ops.is_empty() && touched.is_empty() { return }
-    if has_undo {
-        let label = if add {
-            if ops.len() == 1u64 { "Add Tag '${clean}'" } else { "Add Tag '${clean}' (${ops.len()} items)" }
+        let (rc, after) = tags_apply_on_disk(mut s, p, adds, rems)
+        if rc <= 0 {
+            failed += 1u64
+            if first_error.is_empty() || rc == -8 { first_error = tags_write_error(p, rc) }
         } else {
-            if ops.len() == 1u64 { "Remove Tag '${clean}'" } else { "Remove Tag '${clean}' (${ops.len()} items)" }
+            applied += 1u64
         }
-        push_undo(mut s, cp.core.UndoRecord {
-            id: 0u64,
-            label,
-            ops: move ops,
-            created_ns: s.now_ns,
-        })
-        capture_pending_undo_fingerprints(mut s)
-    }
-    if s.cloud.native_ready {
-        for p in touched {
-            let parent = cp.core.path_parent(p)
-            if !parent.is_empty() {
-                cloud_dir_cache_invalidate(mut s, parent)
+        if after is .Some(actual) {
+            reconciled.push(p.clone())
+            let next = tags_matching_name(actual, clean)
+            if !next.is_empty() { tag_present = true }
+            if before is .Some(prev) {
+                let prev_tag = tags_matching_name(prev, clean)
+                if prev_tag.is_empty() != next.is_empty() {
+                    ops.push(.SetTags { path: p.clone(), prev_tags: prev_tag, next_tags: next })
+                }
             }
         }
     }
-    cloud_invalidate_path_icons(mut s, touched)
-    refresh_all_panes(mut s)
-    let toast = if add {
-        if targets.len() == 1u64 { "Tagged '${clean}'" } else { "Tagged ${targets.len()} items '${clean}'" }
-    } else {
-        if targets.len() == 1u64 { "Removed '${clean}' tag" } else { "Removed '${clean}' tag from ${targets.len()} items" }
+    if add && tag_present && tags_lookup(s, clean).is_none() {
+        let _ = tags_registry_add(mut s, clean, eff_color, true, false)
     }
-    push_toast(mut s, toast, has_undo)
+    let can_undo = !ops.is_empty()
+    if can_undo {
+        let action = if add { "Add" } else { "Remove" }
+        let label = if ops.len() == 1u64 { "${action} Tag '${clean}'" } else { "${action} Tag '${clean}' (${ops.len()} items)" }
+        push_undo(mut s, cp.core.UndoRecord { label, ops: move ops, created_ns: s.now_ns })
+    }
+    if !reconciled.is_empty() { tags_refresh_views(mut s, reconciled) }
+    if failed > 0u64 {
+        let toast = if targets.len() == 1u64 { first_error } else { "Tag update failed on ${failed} of ${targets.len()} items: ${first_error}" }
+        push_toast(mut s, toast, can_undo)
+    } else if applied > 0u64 {
+        let toast = if add {
+            if applied == 1u64 { "Tagged '${clean}'" } else { "Tagged ${applied} items '${clean}'" }
+        } else {
+            if applied == 1u64 { "Removed '${clean}' tag" } else { "Removed '${clean}' tag from ${applied} items" }
+        }
+        push_toast(mut s, toast, can_undo)
+    }
+}
+
+priv fn tags_matching_name(tags: Vec<str>, name: str) -> Vec<str> {
+    let low = cp.core.ascii_lower(name)
+    for t in tags {
+        if cp.core.ascii_lower(t) == low { return [t.clone()] }
+    }
+    []
+}
+
+priv fn tags_is_history(rec: cp.core.UndoRecord) -> bool {
+    !rec.ops.is_empty() && rec.ops[0u64] is .SetTags
+}
+
+priv fn tags_replay_history(mut s: AppState, rec: cp.core.UndoRecord, redo: bool) needs { std.sys.Fs, CpTags } {
+    let done: Vec<cp.core.UndoFileOp> = []
+    let failed: Vec<cp.core.UndoFileOp> = []
+    let paths: Vec<str> = []
+    let first_error = ""
+    for op in rec.ops {
+        let .SetTags { path, prev_tags, next_tags } = op else { continue }
+        let (adds, rems) = if redo { tags_diff(s, prev_tags, next_tags) } else { tags_diff(s, next_tags, prev_tags) }
+        let (rc, disk) = tags_apply_on_disk(mut s, path, adds, rems)
+        if rc > 0 {
+            done.push(op.clone())
+        } else {
+            failed.push(op.clone())
+            if first_error.is_empty() || rc == -8 { first_error = tags_write_error(path, rc) }
+        }
+        if disk.is_some() { paths.push(path.clone()) }
+    }
+    if !paths.is_empty() { tags_refresh_views(mut s, paths) }
+    if !done.is_empty() {
+        let applied = if redo { s.redo_stack.pop() ?? return } else { s.undo_stack.pop() ?? return }
+        if !failed.is_empty() {
+            // Keep failed items retryable in place; only the completed subset changes stacks.
+            let pending = applied.clone()
+            pending.ops = failed.clone()
+            if redo { s.redo_stack.push(move pending) } else { s.undo_stack.push(move pending) }
+            applied.id = s.undo.next_id
+            s.undo.next_id += 1u64
+        }
+        applied.ops = move done
+        if redo { s.undo_stack.push(move applied) } else { s.redo_stack.push(move applied) }
+    }
+    if failed.is_empty() {
+        let verb = if redo { "Redid" } else { "Undid" }
+        push_toast(mut s, "${verb}: ${rec.label}", redo)
+    } else {
+        let verb = if redo { "Redo" } else { "Undo" }
+        push_toast(mut s, "${verb} failed on ${failed.len()} of ${rec.ops.len()} items: ${first_error}", false)
+    }
 }
 
 priv fn tags_resolve_popover_targets(s: AppState, paths: Vec<str>) -> Vec<str> {
@@ -867,29 +968,23 @@ pub fn update_tag_msg(mut s: AppState, move msg: TagMsg) needs { std.sys.Fs } {
                 .None => s.tag_ui.new_tag_color
             }
             let targets = s.tag_ui.target_paths.clone()
-            tags_set_on_targets(mut s, targets, clean, col, true)
+            tags_queue_set(mut s, targets, clean, col, .Some(true))
             s.tag_ui.input_text = ""
             s.tag_ui.new_tag_color = TAG_COLOR_NONE
         }
         .ApplyTagToTargets { name, color } => {
             let targets = s.tag_ui.target_paths.clone()
             if targets.is_empty() { return }
-            // Toggle behavior when clicking an existing tag row in autocomplete
-            let all_have = for p in targets {
-                if !tags_vec_contains_ci(tags_known_on_path(s, p), name) { break false }
-            } else {
-                true
-            }
-            tags_set_on_targets(mut s, targets, name, color, !all_have)
+            tags_queue_set(mut s, targets, name, color, .None)
         }
         .RemoveTagFromTargets(name) => {
             let targets = s.tag_ui.target_paths.clone()
             if targets.is_empty() { return }
-            tags_set_on_targets(mut s, targets, name, TAG_COLOR_NONE, false)
+            tags_queue_set(mut s, targets, name, TAG_COLOR_NONE, .Some(false))
         }
         .RemoveFilesTag { paths, tag } => {
             if paths.is_empty() { return }
-            tags_set_on_targets(mut s, paths, tag, TAG_COLOR_NONE, false)
+            tags_queue_set(mut s, paths, tag, TAG_COLOR_NONE, .Some(false))
         }
         .SetCtxHoverTag(hov) => {
             s.tag_ui.ctx_hover_tag = hov
@@ -924,7 +1019,6 @@ pub fn update_tag_msg(mut s: AppState, move msg: TagMsg) needs { std.sys.Fs } {
             let sel = active_pane_selected(s)
             if !sel.is_empty() {
                 undo_toggle_color_tag(mut s, sel[0].clone(), name)
-                cloud_invalidate_path_icons(mut s, sel)
             }
         }
         .ToolbarOpenPopover => {

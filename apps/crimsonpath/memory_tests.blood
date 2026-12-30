@@ -425,7 +425,8 @@ test "live image headroom stops queuing before live-key eviction thrash can star
         s.image_dims.insert(key.clone(), (128u32, 128u32))
         mem_record_image_upload(mut s, key, 128u32, 128u32)
     }
-    assert mem_live_image_headroom(s) == 0u64
+    let (e_room1, _) = mem_live_image_room(s)
+    assert e_room1 == 0u64
 
     // Also verify headroom accounts for image_dims bytes even before mem_reconcile_image_cache runs.
     let s2 = AppState {
@@ -438,7 +439,138 @@ test "live image headroom stops queuing before live-key eviction thrash can star
         s2.image_ids.insert(key.clone(), ui.ImageId { raw: (i + 1u64).to_u32() })
         s2.image_dims.insert(key, (128u32, 128u32))
     }
-    assert mem_live_image_headroom(s2) == 0u64
+    let (e_room2, _) = mem_live_image_room(s2)
+    assert e_room2 == 0u64
+}
+
+test "icon and thumbnail pixel sizing stays compact in List view and Retina-crisp in Grid and Inspector" {
+    let app_ent = cp.core.FsEntry {
+        path: "/Applications/Safari.app",
+        name: "Safari.app",
+        ext: "app",
+        is_app: true,
+        is_package: true,
+        category: .Application,
+    }
+    let dir_ent = cp.core.FsEntry {
+        path: "/Applications/Utilities",
+        name: "Utilities",
+        is_dir: true,
+        category: .Folder,
+    }
+    let img_ent = cp.core.FsEntry {
+        path: "/tmp/photo.png",
+        name: "photo.png",
+        ext: "png",
+        category: .Image,
+        size_bytes: 8192u64,
+        size_known: true,
+    }
+    let s = AppState {
+        win_w: 1360.0,
+        win_h: 860.0,
+        win_scale: 2.0,
+        inspector_open: false,
+        panes: [PaneState {
+            id: 1u64,
+            path: "/Applications",
+            entries: [app_ent.clone(), dir_ent.clone(), img_ent.clone()],
+            view_mode: .List,
+        }],
+    }
+
+    // 1. List view @2x Retina stays compact & cheap (32px icons, 64px thumbs).
+    assert cloud_desired_icon_px(s, 0u64, app_ent) == 32u32
+    assert cloud_desired_icon_px(s, 0u64, dir_ent) == 32u32
+    assert cloud_desired_thumb_px(s, 0u64, img_ent) == 64u32
+
+    // 2. Grid view @2x Retina scales cleanly across Small (128), Medium (192), Large (256),
+    //    while Grid folder tiles stay at 64px (32pt @2x).
+    s.panes[0u64].view_mode = .Grid
+    s.settings.icon_scale = .Small
+    assert cloud_desired_icon_px(s, 0u64, app_ent) == 128u32
+    assert cloud_desired_thumb_px(s, 0u64, img_ent) == 128u32
+    assert cloud_desired_icon_px(s, 0u64, dir_ent) == 64u32
+
+    s.settings.icon_scale = .Medium
+    assert cloud_desired_icon_px(s, 0u64, app_ent) == 192u32
+    assert cloud_desired_thumb_px(s, 0u64, img_ent) == 192u32
+    assert cloud_desired_icon_px(s, 0u64, dir_ent) == 64u32
+
+    s.settings.icon_scale = .Large
+    assert cloud_desired_icon_px(s, 0u64, app_ent) == 256u32
+    assert cloud_desired_thumb_px(s, 0u64, img_ent) == 256u32
+    assert cloud_desired_icon_px(s, 0u64, dir_ent) == 64u32
+
+    // 3. 1x non-Retina display requests 1x pixel dimensions instead of oversizing.
+    s.win_scale = 1.0
+    s.settings.icon_scale = .Small
+    assert cloud_desired_icon_px(s, 0u64, app_ent) == 64u32
+    s.settings.icon_scale = .Medium
+    assert cloud_desired_icon_px(s, 0u64, app_ent) == 96u32
+    s.settings.icon_scale = .Large
+    assert cloud_desired_icon_px(s, 0u64, app_ent) == 128u32
+
+    // 4. Open Inspector upgrades selected item icon to 192px @2x (96px @1x) even in List view.
+    s.panes[0u64].view_mode = .List
+    s.inspector_open = true
+    s.inspector_path = app_ent.path.clone()
+    s.win_scale = 2.0
+    assert cloud_desired_icon_px(s, 0u64, app_ent) == 192u32
+    assert cloud_desired_icon_px(s, 0u64, dir_ent) == 32u32
+    s.win_scale = 1.0
+    assert cloud_desired_icon_px(s, 0u64, app_ent) == 96u32
+
+    // 5. WindowInfoChanged propagates backingScaleFactor and StepIconScale bumps icon/thumb gens without wiping image_ids.
+    provide { std.sys.Host } {
+        let cmds = ui.Cmds.new<AppMsg>()
+        ensure_win_mgr_init(mut s)
+        update(mut s, .Tab(.WindowInfoChanged { wid: .Main, info: ui.WindowInfo { w: 1400.0, h: 900.0, scale: 2.0, focused: true } }), mut cmds)
+        assert std.f32.abs(s.win_scale - 2.0) < 0.01
+
+        s.image_ids.insert("cicon:/Applications/Safari.app", ui.ImageId { raw: 7u32 })
+        s.image_dims.insert("cicon:/Applications/Safari.app", (128u32, 128u32))
+        let prev_igen = s.cloud.icon_gen
+        let prev_tgen = s.cloud.thumb_gen
+        s.settings.icon_scale = .Small
+        update(mut s, .StepIconScale(1i8), mut cmds)
+        assert s.settings.icon_scale == .Medium
+        assert s.cloud.icon_gen > prev_igen
+        assert s.cloud.thumb_gen > prev_tgen
+        assert s.image_ids.contains_str("cicon:/Applications/Safari.app")
+    }
+}
+
+test "live image room accounts accurately for high-res icons and in-place resolution upgrades" {
+    let entries = make_dummy_entries(60u64, 0u64)
+    let s = AppState {
+        win_w: 1360.0,
+        win_h: 860.0,
+        win_scale: 2.0,
+        panes: [PaneState { id: 1u64, path: "/tmp/test", entries, view_mode: .Grid }],
+    }
+    // Fill all visible live 192x192 icons (~5 MB) — well within 16 MB normal budget.
+    let vis = browser_pane_visible_indices(s, 0u64)
+    assert vis.len() >= 24u64
+    for ei in vis {
+        let key = "cicon:${s.panes[0u64].entries[ei].path}"
+        s.image_ids.insert(key.clone(), ui.ImageId { raw: (ei + 1u64).to_u32() })
+        s.image_dims.insert(key.clone(), (192u32, 192u32))
+        mem_record_image_upload(mut s, key, 192u32, 192u32)
+    }
+    let live_n = vis.len()
+    let (e_room, b_room) = mem_live_image_room(s)
+    assert e_room == MEM_IMAGE_MAX_ENTRIES_NORMAL - live_n
+    assert b_room == MEM_IMAGE_MAX_BYTES_NORMAL - live_n * mem_estimate_image_bytes(192u32, 192u32)
+
+    // Queuing an in-place upgrade of an already-cached live key (192 -> 256) consumes 0 entry slots
+    // and only the delta bytes (256KB - 144KB = 112KB).
+    let up_key = "cicon:${s.panes[0u64].entries[vis[0u64]].path}"
+    s.cloud.icons_requested.insert(up_key, 256u32)
+    let (e_room2, b_room2) = mem_live_image_room(s)
+    assert e_room2 == e_room
+    let expected_delta = mem_estimate_image_bytes(256u32, 256u32) - mem_estimate_image_bytes(192u32, 192u32)
+    assert b_room - b_room2 == expected_delta
 }
 
 test "downloads storage overview suppresses hidden inspector QuickLook hosting" {

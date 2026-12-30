@@ -130,7 +130,7 @@ pub fn drag_clear_temp_state(mut s: AppState) {
 // ---- Pure path, volume, validation, and Favorites helpers (unit-testable without AppKit) ----
 
 pub fn drag_clean_path(raw: str) -> str {
-    let p = raw.trim()
+    let p = raw.clone()
     while p.len() > 1u64 && p.ends_with("/") {
         p = p[0u64..(p.len() - 1u64)].clone()
     }

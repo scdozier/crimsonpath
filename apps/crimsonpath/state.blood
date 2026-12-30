@@ -99,6 +99,7 @@ pub struct AppState {
     // Window geometry & sidebar/splitter resize state
     pub win_w: f32 = 1360.0
     pub win_h: f32 = 860.0
+    pub win_scale: f32 = 2.0
     pub sidebar_w: f32 = SIDEBAR_DEFAULT_W
     pub sidebar_drag_active: bool = false
     pub sidebar_drag_start_x: f32 = 0.0
@@ -250,7 +251,6 @@ pub struct AppState {
     pub pending_clipboard_read_bookmark: bool = false
     pub pending_choose_downloads: bool = false
     pub pending_open_special: Option<str> = .None
-    pub pending_tag_update: Option<(str, str)> = .None
     pub pending_trash_paths: Vec<str> = []
     pub pending_drag_paths: Vec<str> = []
     pub narrow_on_release: Option<str> = .None

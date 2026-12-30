@@ -7,6 +7,7 @@
 #import <ImageIO/ImageIO.h>
 #import <QuickLookThumbnailing/QuickLookThumbnailing.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import "cp_tags.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <fts.h>
@@ -46,7 +47,6 @@ typedef struct {
 
 #define GETINFO_QUEUE_CAP 64
 
-static const char *kGetInfoTagsXattr       = "com.apple.metadata:_kMDItemUserTags";
 static const char *kGetInfoCommentXattr    = "com.apple.metadata:kMDItemFinderComment";
 static const char *kGetInfoFinderInfoXattr = "com.apple.FinderInfo";
 
@@ -189,41 +189,8 @@ static NSImage *getinfo_tag_dot_image(int32_t colorIdx, CGFloat size) {
 }
 
 static NSArray<NSDictionary *> *getinfo_read_tags(NSString *path) {
-    if (path == nil || path.length == 0) return @[];
-    const char *cpath = path.fileSystemRepresentation;
-    NSMutableArray<NSString *> *rawEntries = [NSMutableArray array];
-    if (cpath != NULL) {
-        ssize_t sz = getxattr(cpath, kGetInfoTagsXattr, NULL, 0, 0, XATTR_NOFOLLOW);
-        if (sz > 0 && sz <= (ssize_t)(512 * 1024)) {
-            NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)sz];
-            ssize_t got = getxattr(cpath, kGetInfoTagsXattr, buf.mutableBytes, (size_t)sz, 0, XATTR_NOFOLLOW);
-            if (got > 0) {
-                [buf setLength:(NSUInteger)got];
-                id plist = [NSPropertyListSerialization propertyListWithData:buf options:NSPropertyListImmutable format:NULL error:nil];
-                if ([plist isKindOfClass:[NSArray class]]) {
-                    for (id item in (NSArray *)plist) {
-                        if ([item isKindOfClass:[NSString class]] && ((NSString *)item).length > 0) {
-                            [rawEntries addObject:(NSString *)item];
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if (rawEntries.count == 0) {
-        struct stat lst;
-        if (lstat([path fileSystemRepresentation], &lst) == 0 && !S_ISLNK(lst.st_mode)) {
-            NSURL *u = [NSURL fileURLWithPath:path];
-            id val = nil;
-            if (u != nil && [u getResourceValue:&val forKey:NSURLTagNamesKey error:nil] && [val isKindOfClass:[NSArray class]]) {
-                for (id item in (NSArray *)val) {
-                    if ([item isKindOfClass:[NSString class]] && ((NSString *)item).length > 0) {
-                        [rawEntries addObject:(NSString *)item];
-                    }
-                }
-            }
-        }
-    }
+    NSArray<NSString *> *rawEntries = cp_tags_read_entries(path);
+    if (rawEntries == nil) return nil;
     NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
     for (NSString *raw in rawEntries) {
         NSRange nl = [raw rangeOfString:@"\n"];
@@ -244,32 +211,21 @@ static NSArray<NSDictionary *> *getinfo_read_tags(NSString *path) {
     return out;
 }
 
-static BOOL getinfo_write_tags(NSString *path, NSArray<NSDictionary *> *tags) {
-    if (path == nil || path.length == 0) return NO;
-    const char *cpath = path.fileSystemRepresentation;
-    if (cpath == NULL) return NO;
-    if (tags.count == 0) {
-        int rc = removexattr(cpath, kGetInfoTagsXattr, XATTR_NOFOLLOW);
-        return (rc == 0 || errno == ENOATTR || errno == ENOENT);
-    }
+static int32_t getinfo_write_tags(NSString *path, NSArray<NSDictionary *> *tags) {
     NSMutableArray<NSString *> *plist = [NSMutableArray arrayWithCapacity:tags.count];
+    int32_t lastColor = 0;
     for (NSDictionary *t in tags) {
         NSString *name = [t[@"name"] isKindOfClass:[NSString class]] ? t[@"name"] : @"";
         int32_t c = [t[@"color"] intValue];
         if (name.length == 0) continue;
         if (c >= 1 && c <= 7) {
+            lastColor = c;
             [plist addObject:[NSString stringWithFormat:@"%@\n%d", name, c]];
         } else {
             [plist addObject:name];
         }
     }
-    if (plist.count == 0) {
-        int rc = removexattr(cpath, kGetInfoTagsXattr, XATTR_NOFOLLOW);
-        return (rc == 0 || errno == ENOATTR || errno == ENOENT);
-    }
-    NSData *bin = [NSPropertyListSerialization dataWithPropertyList:plist format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
-    if (bin == nil || bin.length == 0) return NO;
-    return setxattr(cpath, kGetInfoTagsXattr, bin.bytes, bin.length, 0, XATTR_NOFOLLOW) == 0;
+    return cp_tags_write_entries(path, plist, lastColor);
 }
 
 static NSString *getinfo_read_comment(NSString *path) {
@@ -1289,48 +1245,54 @@ static int getinfo_perm_bits_for_label(NSString *lbl) {
     }
 }
 
-- (void)addTagNamed:(NSString *)rawName color:(int32_t)colorOverride {
-    NSString *clean = [rawName stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (clean.length == 0) return;
-    for (NSDictionary *td in _currentTags) {
-        if ([td[@"name"] caseInsensitiveCompare:clean] == NSOrderedSame) {
-            return;
-        }
-    }
-    int32_t col = (colorOverride >= 0 && colorOverride <= 7) ? colorOverride : getinfo_default_tag_color(clean);
-    [_currentTags addObject:@{ @"name": clean, @"color": @(col) }];
-    if (getinfo_write_tags(_path, _currentTags)) {
+- (void)commitTags:(NSArray<NSDictionary *> *)tags {
+    int32_t rc = getinfo_write_tags(_path, tags);
+    NSArray<NSDictionary *> *actual = getinfo_read_tags(_path);
+    if (actual != nil) {
+        [_currentTags setArray:actual];
         [self reloadTagsUI];
-        [self notifyTagsChanged];
     }
-}
-
-- (void)notifyTagsChanged {
-    NSMutableArray<NSString *> *names = [NSMutableArray array];
-    for (NSDictionary *td in _currentTags) {
-        if ([td[@"name"] isKindOfClass:[NSString class]]) [names addObject:td[@"name"]];
+    getinfo_enqueue(GETINFO_EVT_TAGS_CHANGED, _path);
+    if (rc <= 0 || actual == nil) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Could Not Update Tags";
+        if (rc == CP_TAGS_ERR_ROLLBACK) {
+            alert.informativeText = @"FinderInfo could not be updated and the previous tags could not be restored.";
+        } else if (rc == CP_TAGS_ERR_READ || actual == nil) {
+            alert.informativeText = @"The tags on disk could not be read.";
+        } else {
+            alert.informativeText = @"The tag change could not be saved.";
+        }
+        [alert beginSheetModalForWindow:_window completionHandler:nil];
     }
-    getinfo_enqueue(GETINFO_EVT_TAGS_CHANGED, [NSString stringWithFormat:@"%@\t%@",
-        getinfo_clean_tsv(_path), getinfo_clean_tsv([names componentsJoinedByString:@","])]);
 }
 
 - (void)onTagInputSubmit:(id)sender {
     (void)sender;
     NSString *raw = _tagInputField.stringValue ?: @"";
     _tagInputField.stringValue = @"";
+    NSMutableArray<NSDictionary *> *next = [_currentTags mutableCopy];
     for (NSString *part in [raw componentsSeparatedByString:@","]) {
-        [self addTagNamed:part color:-1];
+        NSString *clean = [part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (clean.length == 0) continue;
+        BOOL exists = NO;
+        for (NSDictionary *tag in next) {
+            if ([tag[@"name"] caseInsensitiveCompare:clean] == NSOrderedSame) {
+                exists = YES;
+                break;
+            }
+        }
+        if (!exists) [next addObject:@{ @"name": clean, @"color": @(getinfo_default_tag_color(clean)) }];
     }
+    if (next.count > _currentTags.count) [self commitTags:next];
 }
 
 - (void)onRemoveTagPill:(NSButton *)sender {
     NSInteger idx = sender.tag;
     if (idx < 0 || (NSUInteger)idx >= _currentTags.count) return;
-    [_currentTags removeObjectAtIndex:(NSUInteger)idx];
-    if (getinfo_write_tags(_path, _currentTags)) {
-        [self reloadTagsUI];
-        [self notifyTagsChanged];
-    }
+    NSMutableArray<NSDictionary *> *next = [_currentTags mutableCopy];
+    [next removeObjectAtIndex:(NSUInteger)idx];
+    [self commitTags:next];
 }
 
 - (void)onOpenTagMenu:(NSButton *)sender {
@@ -1379,15 +1341,13 @@ static int getinfo_perm_bits_for_label(NSString *lbl) {
             break;
         }
     }
+    NSMutableArray<NSDictionary *> *next = [_currentTags mutableCopy];
     if (existingIdx >= 0) {
-        [_currentTags removeObjectAtIndex:(NSUInteger)existingIdx];
-        if (getinfo_write_tags(_path, _currentTags)) {
-            [self reloadTagsUI];
-            [self notifyTagsChanged];
-        }
+        [next removeObjectAtIndex:(NSUInteger)existingIdx];
     } else {
-        [self addTagNamed:name color:c];
+        [next addObject:@{ @"name": name, @"color": @(c) }];
     }
+    [self commitTags:next];
 }
 
 - (void)addMoreInfoRowKey:(NSString *)key value:(NSString *)val {
@@ -1590,7 +1550,8 @@ static int getinfo_perm_bits_for_label(NSString *lbl) {
     _lockedCheck.enabled = _isOwner && !isSymlink;
 
     // Tags
-    [_currentTags setArray:getinfo_read_tags(_path)];
+    NSArray<NSDictionary *> *tagsOnDisk = getinfo_read_tags(_path);
+    if (tagsOnDisk != nil) [_currentTags setArray:tagsOnDisk];
     [self reloadTagsUI];
 
     // More Info (MDItem + ImageIO/CGPDF fallbacks without downloading iCloud files)

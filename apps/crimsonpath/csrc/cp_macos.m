@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
+#import "cp_tags.h"
 #import "cp_updater.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -17,7 +18,6 @@
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <sys/un.h>
-#include <sys/xattr.h>
 #include <unistd.h>
 
 enum {
@@ -1603,6 +1603,19 @@ int32_t cp_macos_read_tags(
     }
 }
 
+static int32_t macos_default_tag_color(NSString *name) {
+    if (name == nil) return 0;
+    if ([name caseInsensitiveCompare:@"Gray"] == NSOrderedSame ||
+        [name caseInsensitiveCompare:@"Grey"] == NSOrderedSame) return 1;
+    if ([name caseInsensitiveCompare:@"Green"] == NSOrderedSame) return 2;
+    if ([name caseInsensitiveCompare:@"Purple"] == NSOrderedSame) return 3;
+    if ([name caseInsensitiveCompare:@"Blue"] == NSOrderedSame) return 4;
+    if ([name caseInsensitiveCompare:@"Yellow"] == NSOrderedSame) return 5;
+    if ([name caseInsensitiveCompare:@"Red"] == NSOrderedSame) return 6;
+    if ([name caseInsensitiveCompare:@"Orange"] == NSOrderedSame) return 7;
+    return 0;
+}
+
 int32_t cp_macos_set_tags(
     const uint8_t *path_bytes,
     size_t         path_len,
@@ -1611,36 +1624,24 @@ int32_t cp_macos_set_tags(
 ) {
     @autoreleasepool {
         NSString *path = nsstring_from_bytes(path_bytes, path_len);
-        if (path == nil || [path length] == 0) {
-            return -1;
-        }
-        const char *cpath = [path fileSystemRepresentation];
-        if (cpath == NULL || cpath[0] == '\0') {
-            return -2;
-        }
         NSString *raw = nsstring_from_bytes(tags_bytes, tags_len);
         NSMutableArray<NSString *> *list = [NSMutableArray array];
+        int32_t lastColor = 0;
         if (raw != nil && [raw length] > 0) {
             for (NSString *part in [raw componentsSeparatedByString:@","]) {
                 NSString *trimmed = [part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
                 if ([trimmed length] > 0) {
-                    [list addObject:trimmed];
+                    int32_t col = macos_default_tag_color(trimmed);
+                    if (col >= 1 && col <= 7) {
+                        lastColor = col;
+                        [list addObject:[NSString stringWithFormat:@"%@\n%d", trimmed, col]];
+                    } else {
+                        [list addObject:trimmed];
+                    }
                 }
             }
         }
-        if ([list count] == 0) {
-            int rc = removexattr(cpath, "com.apple.metadata:_kMDItemUserTags", XATTR_NOFOLLOW);
-            return (rc == 0 || errno == ENOATTR || errno == ENOENT) ? 1 : -3;
-        }
-        NSData *bplist = [NSPropertyListSerialization dataWithPropertyList:list
-                                                                    format:NSPropertyListBinaryFormat_v1_0
-                                                                   options:0
-                                                                     error:nil];
-        if (bplist == nil) {
-            return -3;
-        }
-        int rc = setxattr(cpath, "com.apple.metadata:_kMDItemUserTags", bplist.bytes, bplist.length, 0, XATTR_NOFOLLOW);
-        return (rc == 0) ? 1 : -3;
+        return cp_tags_write_entries(path, list, lastColor);
     }
 }
 
@@ -2460,5 +2461,37 @@ int32_t cp_macos_show_column_menu(int32_t cg_wid, float x, float y, uint32_t che
         CGFloat ay = [cv isFlipped] ? (CGFloat)y : (cv.bounds.size.height - (CGFloat)y);
         [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(x, ay) inView:cv];
         return 1;
+    }
+}
+
+float cp_macos_backing_scale(int32_t cg_wid) {
+    @autoreleasepool {
+        if (NSApp != nil) {
+            if (cg_wid > 0) {
+                for (NSWindow *win in [NSApp windows]) {
+                    if ((int32_t)[win windowNumber] == cg_wid) {
+                        CGFloat s = [win backingScaleFactor];
+                        if (isfinite(s) && s >= 0.5 && s <= 4.0) {
+                            return (float)s;
+                        }
+                    }
+                }
+            }
+            NSWindow *kw = [NSApp keyWindow] ?: [NSApp mainWindow];
+            if (kw != nil) {
+                CGFloat s = [kw backingScaleFactor];
+                if (isfinite(s) && s >= 0.5 && s <= 4.0) {
+                    return (float)s;
+                }
+            }
+        }
+        NSScreen *mainScreen = [NSScreen mainScreen];
+        if (mainScreen != nil) {
+            CGFloat s = [mainScreen backingScaleFactor];
+            if (isfinite(s) && s >= 0.5 && s <= 4.0) {
+                return (float)s;
+            }
+        }
+        return 2.0f;
     }
 }

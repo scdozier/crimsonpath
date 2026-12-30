@@ -52,7 +52,6 @@ pub struct UndoState {
     pub next_id: u64 = 1u64
     pub meta: Map<u64, UndoRecordMeta> = Map.new()
     pub unfingerprinted_ids: Vec<u64> = []
-    pub pending_tag_updates: Vec<(str, str)> = []
     pub pending_alias_srcs: Vec<str> = []
     pub pending_alias_upgrades: Vec<(u64, str, str)> = []
     pub text_field_focused: bool = false
@@ -78,6 +77,7 @@ pub struct UndoState {
     pub batch_add: str = ""
     pub batch_format_base: str = "Item"
     pub batch_format_start: str = "1"
+    priv pending_batch_rename: Option<(Vec<str>, Vec<(str, str)>)> = .None
 }
 
 const UNDO_MAX_FP_ENTRIES: u64 = 4096u64
@@ -711,6 +711,10 @@ priv fn refresh_after_undo_redo(mut s: AppState, focus_paths: Vec<str>) needs { 
 }
 
 pub fn do_undo_safe(mut s: AppState) needs { std.sys.Fs } {
+    if !s.tag_ui.pending_disk_ops.is_empty() {
+        s.tag_ui.pending_disk_ops.push(.History(false))
+        return
+    }
     capture_pending_undo_fingerprints(mut s)
     if s.undo_stack.is_empty() {
         push_toast(mut s, "Nothing to undo", false)
@@ -718,6 +722,10 @@ pub fn do_undo_safe(mut s: AppState) needs { std.sys.Fs } {
     }
     let top_idx = s.undo_stack.len() - 1u64
     let rec = s.undo_stack[top_idx].clone()
+    if tags_is_history(rec) {
+        s.tag_ui.pending_disk_ops.push(.History(false))
+        return
+    }
     let meta_opt = s.undo.meta.get_cloned(rec.id)
 
     if preflight_undo(rec, meta_opt) is .Some(conflict_msg) {
@@ -782,12 +790,7 @@ pub fn do_undo_safe(mut s: AppState) needs { std.sys.Fs } {
                     break
                 }
             }
-            .SetTags { path, prev_tags, next_tags } => {
-                store_set_tags(s.db_path, path, prev_tags)
-                tags_update_live_entries(mut s, path, prev_tags)
-                tags_enqueue_diff(mut s, path, next_tags, prev_tags)
-                restored_paths.push(path.clone())
-            }
+            .SetTags { .. } => ()
             .WriteText { path, prev_bytes } => {
                 if !new_meta.write_next_bytes.contains(path) {
                     if (try std.sys.Fs.read_regular_bounded(path, 32u64 * 1024u64 * 1024u64)) is .Ok(cur_raw) {
@@ -843,6 +846,10 @@ pub fn do_undo_safe(mut s: AppState) needs { std.sys.Fs } {
 }
 
 pub fn do_redo_safe(mut s: AppState) needs { std.sys.Fs } {
+    if !s.tag_ui.pending_disk_ops.is_empty() {
+        s.tag_ui.pending_disk_ops.push(.History(true))
+        return
+    }
     capture_pending_undo_fingerprints(mut s)
     if s.redo_stack.is_empty() {
         push_toast(mut s, "Nothing to redo", false)
@@ -850,6 +857,10 @@ pub fn do_redo_safe(mut s: AppState) needs { std.sys.Fs } {
     }
     let top_idx = s.redo_stack.len() - 1u64
     let rec = s.redo_stack[top_idx].clone()
+    if tags_is_history(rec) {
+        s.tag_ui.pending_disk_ops.push(.History(true))
+        return
+    }
     let meta_opt = s.undo.meta.get_cloned(rec.id)
 
     if preflight_redo(rec, meta_opt) is .Some(conflict_msg) {
@@ -938,13 +949,7 @@ pub fn do_redo_safe(mut s: AppState) needs { std.sys.Fs } {
                 updated_ops.push(.CreateDir { dir: dir.clone() })
                 focus_paths.push(dir.clone())
             }
-            .SetTags { path, prev_tags, next_tags } => {
-                store_set_tags(s.db_path, path, next_tags)
-                tags_update_live_entries(mut s, path, next_tags)
-                tags_enqueue_diff(mut s, path, prev_tags, next_tags)
-                updated_ops.push(.SetTags { path: path.clone(), prev_tags: prev_tags.clone(), next_tags: next_tags.clone() })
-                focus_paths.push(path.clone())
-            }
+            .SetTags { .. } => ()
             .WriteText { path, prev_bytes } => {
                 let next_opt = new_meta.write_next_bytes.get_cloned(path)
                 let .Some(next_b) = next_opt else {
@@ -996,7 +1001,7 @@ pub fn do_redo_safe(mut s: AppState) needs { std.sys.Fs } {
 
 // ---------- Undoable Operations: Tags, Aliases, Paste-Move, Batch Rename ----------
 
-pub fn undo_toggle_color_tag(mut s: AppState, path: str, tag: str) needs { std.sys.Fs } {
+pub fn undo_toggle_color_tag(mut s: AppState, path: str, tag: str) {
     close_transient_menus(mut s)
     let targets: Vec<str> = []
     if s.active_pane_idx < s.panes.len() {
@@ -1009,16 +1014,7 @@ pub fn undo_toggle_color_tag(mut s: AppState, path: str, tag: str) needs { std.s
         targets.push(path.clone())
     }
 
-    // Finder rule: if every target already has `tag`, remove it from all; otherwise add to those missing it.
-    let all_have = for p in targets {
-        if !tags_vec_contains_ci(tags_known_on_path(s, p), tag) {
-            break false
-        }
-    } else {
-        true
-    }
-
-    tags_set_on_targets(mut s, targets, tag, tag_color_for_name(s, tag), !all_have)
+    tags_queue_set(mut s, targets, tag, tag_color_for_name(s, tag), .None)
 }
 
 pub fn split_stem_and_ext(name: str) -> (str, str) {
@@ -1169,10 +1165,38 @@ pub fn compute_batch_rename_pairs(
     .Ok(pairs)
 }
 
+priv fn batch_rename_exclusive(src: str, dst: str) -> Result<(), str> needs { CpMacOs } {
+    let from = std.bytes.of_str(src)
+    let to = std.bytes.of_str(dst)
+    match CpMacOs.rename_excl(from.view_of(), to.view_of()) {
+        1 => .Ok(())
+        -2 => .Err("'${cp.core.path_basename(dst)}' already exists at destination")
+        -3 => .Err("Cannot rename '${cp.core.path_basename(src)}' across volumes")
+        -4 => .Err("Source or destination folder no longer exists for '${cp.core.path_basename(src)}'")
+        -5 => .Err("The volume does not support renaming '${cp.core.path_basename(src)}' without overwrite")
+        _ => .Err("Could not rename '${cp.core.path_basename(src)}' to '${cp.core.path_basename(dst)}'")
+    }
+}
+
+priv fn rollback_batch_rename(ops: Vec<cp.core.UndoFileOp>, error: str) -> str needs { CpMacOs } {
+    let failures: Vec<str> = []
+    let i = ops.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ops[i] is .Rename { from, to } {
+            if move batch_rename_exclusive(to, from) is .Err(err) {
+                failures.push("${to} → ${from}: ${err}")
+            }
+        }
+    }
+    if failures.is_empty() { return error.clone() }
+    "${error}; could not roll back: ${std.text.join(failures, "; ")}"
+}
+
 pub fn execute_batch_rename_pairs(
     pairs: Vec<(str, str)>,
     now_ns: i64,
-) -> Result<cp.core.UndoRecord, str> needs { std.sys.Fs } {
+) -> Result<cp.core.UndoRecord, str> needs { std.sys.Fs, CpMacOs } {
     if pairs.is_empty() {
         return .Err("No filenames would change")
     }
@@ -1202,9 +1226,9 @@ pub fn execute_batch_rename_pairs(
     let ops: Vec<cp.core.UndoFileOp> = []
     if !has_overlap {
         for (src, dst) in pairs {
-            match try move_no_overwrite(src, dst) {
+            match batch_rename_exclusive(src, dst) {
                 .Ok(_) => ops.push(.Rename { from: src.clone(), to: dst.clone() })
-                .Err(e) => return .Err(e.message)
+                .Err(err) => return .Err(rollback_batch_rename(ops, err))
             }
         }
     } else {
@@ -1214,18 +1238,18 @@ pub fn execute_batch_rename_pairs(
             let (src, dst) = pairs[i]
             let parent = cp.core.path_parent(src)
             let tmp = undo_unique_path_in_dir(parent, ".cp-batch-tmp-${now_ns}-${i}")
-            match try move_no_overwrite(src, tmp) {
+            match batch_rename_exclusive(src, tmp) {
                 .Ok(_) => {
                     ops.push(.Rename { from: src.clone(), to: tmp.clone() })
                     temps.push((tmp, dst.clone()))
                 }
-                .Err(e) => return .Err(e.message)
+                .Err(err) => return .Err(rollback_batch_rename(ops, err))
             }
         }
         for (tmp, dst) in temps {
-            match try move_no_overwrite(tmp, dst) {
+            match batch_rename_exclusive(tmp, dst) {
                 .Ok(_) => ops.push(.Rename { from: tmp.clone(), to: dst.clone() })
-                .Err(e) => return .Err(e.message)
+                .Err(err) => return .Err(rollback_batch_rename(ops, err))
             }
         }
     }
@@ -1245,33 +1269,24 @@ pub fn execute_batch_rename_pairs(
     })
 }
 
-pub fn run_batch_rename_on_state(
-    mut s: AppState,
-    paths: Vec<str>,
-    mode: BatchRenameMode,
-    find_text: str,
-    replace_text: str,
-    add_text: str,
-    fmt_base: str,
-    fmt_start_str: str,
-) -> Result<u64, str> needs { std.sys.Fs } {
-    let pairs = match compute_batch_rename_pairs(paths, mode, find_text, replace_text, add_text, fmt_base, fmt_start_str) {
-        .Ok(ps) => ps
-        .Err(err) => return .Err(err)
+pub fn flush_batch_rename(mut s: AppState) -> bool needs { std.sys.Fs, CpMacOs } {
+    let .Some((paths, pairs)) = std.mem.take(mut s.undo.pending_batch_rename) else { return false }
+    match execute_batch_rename_pairs(pairs, s.now_ns) {
+        .Ok(rec) => {
+            let new_paths: Vec<str> = []
+            for (_, dst) in pairs { new_paths.push(dst.clone()) }
+            push_undo(mut s, move rec)
+            capture_pending_undo_fingerprints(mut s)
+            s.undo.batch_rename_open = false
+            refresh_after_undo_redo(mut s, new_paths)
+            push_toast(mut s, "Renamed ${pairs.len()} items", true)
+        }
+        .Err(err) => {
+            refresh_after_undo_redo(mut s, paths)
+            push_toast(mut s, "Batch rename failed: ${err}", false)
+        }
     }
-    let cnt = pairs.len()
-    let new_paths: Vec<str> = []
-    for (_, dst) in pairs { new_paths.push(dst.clone()) }
-    let rec = match execute_batch_rename_pairs(pairs, s.now_ns) {
-        .Ok(r) => r
-        .Err(err) => return .Err(err)
-    }
-    push_undo(mut s, move rec)
-    capture_pending_undo_fingerprints(mut s)
-    s.undo.batch_rename_open = false
-    refresh_after_undo_redo(mut s, new_paths)
-    push_toast(mut s, "Renamed ${cnt} items", true)
-    .Ok(cnt)
+    true
 }
 
 pub fn update_undo_msg(mut s: AppState, move msg: UndoMsg) needs { std.sys.Fs } {
@@ -1312,8 +1327,7 @@ pub fn update_undo_msg(mut s: AppState, move msg: UndoMsg) needs { std.sys.Fs } 
         }
         .ConfirmBatchRename => {
             let paths = s.undo.batch_paths.clone()
-            match run_batch_rename_on_state(
-                mut s,
+            match compute_batch_rename_pairs(
                 paths,
                 s.undo.batch_mode,
                 s.undo.batch_find,
@@ -1322,7 +1336,7 @@ pub fn update_undo_msg(mut s: AppState, move msg: UndoMsg) needs { std.sys.Fs } 
                 s.undo.batch_format_base,
                 s.undo.batch_format_start,
             ) {
-                .Ok(_) => ()
+                .Ok(pairs) => s.undo.pending_batch_rename = .Some((paths, pairs))
                 .Err(err) => push_toast(mut s, "Batch rename failed: ${err}", false)
             }
         }
@@ -1427,16 +1441,6 @@ pub fn is_text_editing_state(s: AppState) -> bool {
 
 pub fn flush_undo_macos_ops(mut s: AppState) needs { std.sys.Fs, CpMacOs } {
     capture_pending_undo_fingerprints(mut s)
-
-    // Flush multi-file tag xattr updates.
-    if !s.undo.pending_tag_updates.is_empty() {
-        let updates = std.mem.take(mut s.undo.pending_tag_updates)
-        for (p, tags_csv) in updates {
-            let pb = std.bytes.of_str(p)
-            let tb = std.bytes.of_str(tags_csv)
-            let _ = CpMacOs.set_tags(pb.view_of(), tb.view_of())
-        }
-    }
 
     // Upgrade newly created symlink aliases to genuine macOS Finder Alias bookmark files
     // (only if still unmodified, then immediately re-capture the bookmark file fingerprint).

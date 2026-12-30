@@ -256,7 +256,13 @@ pub fn update_settings_tidy_msg(mut s: AppState, move msg: SettingsTidyMsg) need
         }
         .SetIconScale(sc) => {
             close_transient_menus(mut s)
-            s.settings.icon_scale = sc
+            if s.settings.icon_scale != sc {
+                s.settings.icon_scale = sc
+                s.cloud.icon_gen += 1u64
+                s.cloud.thumb_gen += 1u64
+                s.cloud.icons_requested.clear()
+                s.cloud.thumbs_requested.clear()
+            }
             persist_settings(s)
         }
         .SetTidyRuleKind { cat, kind } => {

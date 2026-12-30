@@ -765,11 +765,15 @@ priv fn ensure_panes_for_layout(mut s: AppState, kind: cp.core.LayoutKind) needs
             s.cloud.list_inflight_gen = 0u64
             s.cloud.list_accum.clear()
             s.cloud.pending_list_start = .None
+        } else if s.cloud.pending_list_start is .Some((lp, _, _)) && lp >= want {
+            s.cloud.pending_list_start = .None
         }
         if s.cloud.meta_pane_idx >= want {
             s.cloud.meta_gen += 1u64
             s.cloud.meta_inflight_gen = 0u64
             s.cloud.meta_paths.clear()
+            s.cloud.pending_meta_start = .None
+        } else if s.cloud.pending_meta_start is .Some(mp) && mp >= want {
             s.cloud.pending_meta_start = .None
         }
         s.cloud.thumb_gen += 1u64
@@ -777,7 +781,7 @@ priv fn ensure_panes_for_layout(mut s: AppState, kind: cp.core.LayoutKind) needs
         s.cloud.thumbs_requested.clear()
         s.cloud.icons_requested.clear()
     }
-    if s.active_pane_idx >= want {
+    if want > 0u64 && s.active_pane_idx >= want {
         s.active_pane_idx = want - 1u64
     }
     if shrunk {

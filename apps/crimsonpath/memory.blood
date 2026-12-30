@@ -135,7 +135,9 @@ pub fn mem_collect_live_image_keys(s: AppState) -> Map<str, bool> {
                 cloud_thumbnail_eligible(ent, cs)
             }
             let has_thumb = thumb_eligible && s.image_ids.contains_str(tkey)
-            live.insert(tkey, true)
+            if thumb_eligible {
+                live.insert(tkey, true)
+            }
             if !has_thumb {
                 live.insert("icon:${ent.path}", true)
                 live.insert("cicon:${ent.path}", true)
@@ -215,7 +217,14 @@ pub fn mem_live_image_headroom(s: AppState) -> u64 {
     for key in s.image_ids.keys() {
         if key.starts_with("ring:") || live.contains_str(key) {
             live_cached += 1u64
-            live_bytes += s.mem_cache.entry_bytes.lookup(key) ?? 16384u64
+            let b = match s.mem_cache.entry_bytes.lookup(key) {
+                .Some(v) => v
+                .None => {
+                    let (w, h) = s.image_dims.lookup(key) ?? (64u32, 64u32)
+                    mem_estimate_image_bytes(w, h)
+                }
+            }
+            live_bytes += b
         }
     }
     let in_flight_thumbs = s.cloud.thumbs_requested.len()

@@ -31,4 +31,6 @@ rc=0
 "$dir/CrimsonPathUpdater" "$parent" "$stage/CrimsonPath.app" "$app" "" "$dir/instance.sock" || rc=$?
 test "$rc" -eq 1
 /usr/bin/codesign --verify --deep --strict "$app"
-/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist" | grep -qx 0.1.0
+expected_ver="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$root/mac/Info.plist")"
+test -n "$expected_ver" && test "$expected_ver" != "9.9.9"
+/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist" | grep -qxF "$expected_ver"

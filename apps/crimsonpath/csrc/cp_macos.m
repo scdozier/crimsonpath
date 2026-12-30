@@ -160,7 +160,7 @@ static void enqueue_ipc_path(NSString *path) {
     NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
     NSString *shortVer = [info[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]]
         ? info[@"CFBundleShortVersionString"] : @"";
-    if (shortVer.length == 0) shortVer = @"0.1.0";
+    if (shortVer.length == 0) shortVer = @"0.1.1";
     NSString *buildVer = [info[@"CFBundleVersion"] isKindOfClass:[NSString class]]
         ? info[@"CFBundleVersion"] : @"";
     if (buildVer.length == 0) buildVer = @"1";

@@ -10,8 +10,15 @@ extern service CpUpdater {
 
 pub fn update_restart_authorized(mut s: AppState, confirmed: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !confirmed || s.quit_requested || s.qa_audit_mode { return false }
-    let guarded = s.md_dirty || copy_jobs_has_active_work(s)
+    if editor_has_unsaved_edits(s) {
+        push_toast(mut s, "Save or discard editor changes before installing the update.", false)
+        return false
+    }
+    if copy_jobs_has_active_work(s) {
+        push_toast(mut s, "Wait for file operations to finish before installing the update.", false)
+        return false
+    }
     let cmds = ui.Cmds.new<AppMsg>()
     update(mut s, .Quit, mut cmds)
-    !guarded && s.quit_requested
+    s.quit_requested
 }

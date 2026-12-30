@@ -48,20 +48,37 @@ test "updater restart authorization is isolated from ordinary and guarded quits"
         dirty.md_dirty = true
         assert !update_restart_authorized(mut dirty, true)
         assert !dirty.quit_requested
-        assert dirty.editor.prompt != .None
-        update(mut dirty, .Editor(.UnsavedDontSave), mut cmds)
-        assert dirty.quit_requested
-        assert !update_restart_authorized(mut dirty, false)
+        assert dirty.md_dirty && dirty.editor.prompt == .None
+        assert !dirty.status_toast.is_empty()
+        dirty.md_dirty = false
+        assert update_restart_authorized(mut dirty, true)
+
+        let inactive = AppState {}
+        ensure_win_mgr_init(mut inactive)
+        inactive.win_mgr.windows[0].tabs.push(BrowserTab { id: 2u64, md_dirty: true })
+        assert !update_restart_authorized(mut inactive, true)
+        assert !inactive.quit_requested && inactive.editor.prompt == .None
+        assert inactive.win_mgr.windows[0].active_tab_idx == 0u64
+        assert inactive.win_mgr.windows[0].tabs[1].md_dirty
+        update(mut inactive, .Quit, mut cmds)
+        assert !inactive.quit_requested && inactive.editor.prompt != .None
+        assert inactive.win_mgr.windows[0].active_tab_idx == 1u64
+        update(mut inactive, .Editor(.UnsavedDontSave), mut cmds)
+        assert inactive.quit_requested
 
         let copying = AppState {}
         copying.copy_jobs.active = true
         assert !update_restart_authorized(mut copying, true)
-        assert !copying.quit_requested && copying.copy_jobs.close_warn_open
+        assert !copying.quit_requested && !copying.copy_jobs.close_warn_open
+        assert copying.copy_jobs.active && !copying.status_toast.is_empty()
 
         let queued = AppState {}
         queued.copy_jobs.queued_count = 1u32
         assert !update_restart_authorized(mut queued, true)
-        assert !queued.quit_requested && queued.copy_jobs.close_warn_open
+        assert !queued.quit_requested && !queued.copy_jobs.close_warn_open
+        assert queued.copy_jobs.queued_count == 1u32
+        queued.copy_jobs.queued_count = 0u32
+        assert update_restart_authorized(mut queued, true)
 
         let qa = AppState { qa_audit_mode: true }
         assert !update_restart_authorized(mut qa, true)

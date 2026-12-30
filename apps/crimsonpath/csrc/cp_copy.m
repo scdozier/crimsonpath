@@ -103,12 +103,18 @@ static NSString *copy_nsstring(const uint8_t *bytes, size_t len) {
     return s != nil ? s : @"";
 }
 
-static NSString *copy_clean_tsv(NSString *s) {
-    if (s == nil || s.length == 0) return @"";
-    NSString *r = [s stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
-    r = [r stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-    r = [r stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
-    return r;
+static NSString *copy_escape_field(NSString *s) {
+    NSString *r = [(s ?: @"") stringByReplacingOccurrencesOfString:@"%" withString:@"%25"];
+    r = [r stringByReplacingOccurrencesOfString:@"\t" withString:@"%09"];
+    r = [r stringByReplacingOccurrencesOfString:@"\n" withString:@"%0A"];
+    return [r stringByReplacingOccurrencesOfString:@"\r" withString:@"%0D"];
+}
+
+static NSString *copy_unescape_field(NSString *s) {
+    NSString *r = [s stringByReplacingOccurrencesOfString:@"%09" withString:@"\t"];
+    r = [r stringByReplacingOccurrencesOfString:@"%0A" withString:@"\n"];
+    r = [r stringByReplacingOccurrencesOfString:@"%0D" withString:@"\r"];
+    return [r stringByReplacingOccurrencesOfString:@"%25" withString:@"%"];
 }
 
 static int32_t copy_write_utf8(NSString *s, uint8_t *out_buf, size_t out_cap) {
@@ -192,15 +198,16 @@ int32_t cp_copy_use_private_pb(const uint8_t *name, size_t name_len) {
     }
 }
 
-int64_t cp_copy_pb_write_files(const uint8_t *paths_nl, size_t paths_len) {
+int64_t cp_copy_pb_write_files(const uint8_t *escaped_paths_nl, size_t paths_len) {
     @autoreleasepool {
-        NSString *raw = copy_nsstring(paths_nl, paths_len);
+        NSString *raw = copy_nsstring(escaped_paths_nl, paths_len);
         if (raw.length == 0) return -1;
         NSArray<NSString *> *parts = [raw componentsSeparatedByString:@"\n"];
         NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:parts.count];
         NSMutableArray<NSString *> *cleanPaths = [NSMutableArray arrayWithCapacity:parts.count];
-        for (NSString *p in parts) {
-            if (p.length == 0) continue;
+        for (NSString *field in parts) {
+            if (field.length == 0) continue;
+            NSString *p = copy_unescape_field(field);
             NSURL *u = [NSURL fileURLWithPath:p];
             if (u != nil) {
                 [urls addObject:u];
@@ -257,9 +264,8 @@ int64_t cp_copy_pb_write_text(const uint8_t *text, size_t text_len) {
 int32_t cp_copy_pb_read_files(uint8_t *out_buf, size_t out_cap, int64_t *out_change_count) {
     @autoreleasepool {
         NSPasteboard *pb = copy_active_pasteboard();
-        if (out_change_count != NULL) {
-            *out_change_count = (int64_t)[pb changeCount];
-        }
+        if (pb == nil) return INT32_MIN;
+        NSInteger change_count = pb.changeCount;
         NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey : @YES };
         NSArray *urls = [pb readObjectsForClasses:@[ [NSURL class] ] options:opts];
         NSMutableArray<NSString *> *paths = [NSMutableArray array];
@@ -267,7 +273,7 @@ int32_t cp_copy_pb_read_files(uint8_t *out_buf, size_t out_cap, int64_t *out_cha
             if ([obj isKindOfClass:[NSURL class]]) {
                 NSURL *u = (NSURL *)obj;
                 if (u.isFileURL && u.path.length > 0) {
-                    [paths addObject:u.path];
+                    [paths addObject:copy_escape_field(u.path)];
                 }
             }
         }
@@ -279,16 +285,18 @@ int32_t cp_copy_pb_read_files(uint8_t *out_buf, size_t out_cap, int64_t *out_cha
             if ([plist isKindOfClass:[NSArray class]]) {
                 for (id it in (NSArray *)plist) {
                     if ([it isKindOfClass:[NSString class]] && [(NSString *)it length] > 0) {
-                        [paths addObject:(NSString *)it];
+                        [paths addObject:copy_escape_field((NSString *)it)];
                     }
                 }
             }
         }
+        if (pb.changeCount != change_count) return INT32_MIN;
+        if (out_change_count != NULL) *out_change_count = (int64_t)change_count;
         if (paths.count == 0) return 0;
         NSString *joined = [paths componentsJoinedByString:@"\n"];
         NSData *utf8 = [joined dataUsingEncoding:NSUTF8StringEncoding];
-        if (utf8 == nil) return 0;
-        if (utf8.length > out_cap) return -1;
+        if (utf8 == nil || utf8.length > (size_t)INT32_MAX) return INT32_MIN;
+        if (utf8.length > out_cap) return -(int32_t)utf8.length;
         memcpy(out_buf, utf8.bytes, utf8.length);
         return (int32_t)utf8.length;
     }
@@ -580,9 +588,9 @@ static void copy_run_job(CpCopyJob *job) {
                 }
                 if (renamex_np(it.src.fileSystemRepresentation, it.dst.fileSystemRepresentation, RENAME_EXCL) == 0) {
                     if (trashed != nil) {
-                        [opsTsv appendFormat:@"TRASH\t%@\t%@\n", copy_clean_tsv(it.dst), copy_clean_tsv(trashed)];
+                        [opsTsv appendFormat:@"TRASH\t%@\t%@\n", copy_escape_field(it.dst), copy_escape_field(trashed)];
                     }
-                    [opsTsv appendFormat:@"MOVE\t%@\t%@\n", copy_clean_tsv(it.src), copy_clean_tsv(it.dst)];
+                    [opsTsv appendFormat:@"MOVE\t%@\t%@\n", copy_escape_field(it.src), copy_escape_field(it.dst)];
                     continue;
                 }
                 int rerr = errno;
@@ -665,7 +673,7 @@ static void copy_run_job(CpCopyJob *job) {
                     } else if (!isMove) {
                         // Some files inside this newly created directory finished before cancel;
                         // record the created directory so Undo removes everything this job created.
-                        [opsTsv appendFormat:@"COPY\t%@\t%@\n", copy_clean_tsv(it.src), copy_clean_tsv(it.dst)];
+                        [opsTsv appendFormat:@"COPY\t%@\t%@\n", copy_escape_field(it.src), copy_escape_field(it.dst)];
                     }
                 } else {
                     if (ctx.writing_path[0] != '\0') {
@@ -707,22 +715,22 @@ static void copy_run_job(CpCopyJob *job) {
                 if (![fm removeItemAtPath:it.src error:&rmErr]) {
                     // Copy succeeded, source removal failed — still record as COPY so Undo can remove destination.
                     if (trashed != nil) {
-                        [opsTsv appendFormat:@"TRASH\t%@\t%@\n", copy_clean_tsv(it.dst), copy_clean_tsv(trashed)];
+                        [opsTsv appendFormat:@"TRASH\t%@\t%@\n", copy_escape_field(it.dst), copy_escape_field(trashed)];
                     }
-                    [opsTsv appendFormat:@"COPY\t%@\t%@\n", copy_clean_tsv(it.src), copy_clean_tsv(it.dst)];
+                    [opsTsv appendFormat:@"COPY\t%@\t%@\n", copy_escape_field(it.src), copy_escape_field(it.dst)];
                     errMsg = [NSString stringWithFormat:@"Copied '%@' but could not remove original", base];
                     hadError = YES;
                     continue;
                 }
                 if (trashed != nil) {
-                    [opsTsv appendFormat:@"TRASH\t%@\t%@\n", copy_clean_tsv(it.dst), copy_clean_tsv(trashed)];
+                    [opsTsv appendFormat:@"TRASH\t%@\t%@\n", copy_escape_field(it.dst), copy_escape_field(trashed)];
                 }
-                [opsTsv appendFormat:@"MOVE\t%@\t%@\n", copy_clean_tsv(it.src), copy_clean_tsv(it.dst)];
+                [opsTsv appendFormat:@"MOVE\t%@\t%@\n", copy_escape_field(it.src), copy_escape_field(it.dst)];
             } else {
                 if (trashed != nil) {
-                    [opsTsv appendFormat:@"TRASH\t%@\t%@\n", copy_clean_tsv(it.dst), copy_clean_tsv(trashed)];
+                    [opsTsv appendFormat:@"TRASH\t%@\t%@\n", copy_escape_field(it.dst), copy_escape_field(trashed)];
                 }
-                [opsTsv appendFormat:@"COPY\t%@\t%@\n", copy_clean_tsv(it.src), copy_clean_tsv(it.dst)];
+                [opsTsv appendFormat:@"COPY\t%@\t%@\n", copy_escape_field(it.src), copy_escape_field(it.dst)];
             }
         }
 
@@ -733,9 +741,9 @@ static void copy_run_job(CpCopyJob *job) {
                             (unsigned long long)job.jobId,
                             statusStr,
                             job.kind,
-                            copy_clean_tsv(job.destDir),
-                            copy_clean_tsv(job.label),
-                            copy_clean_tsv(errMsg)];
+                            copy_escape_field(job.destDir),
+                            copy_escape_field(job.label),
+                            copy_escape_field(errMsg)];
         NSString *full = [header stringByAppendingString:opsTsv];
 
         BOOL wentIdle = NO;
@@ -789,11 +797,11 @@ uint64_t cp_copy_submit_job(
         for (NSString *line in [raw componentsSeparatedByString:@"\n"]) {
             if (line.length == 0) continue;
             NSArray<NSString *> *cols = [line componentsSeparatedByString:@"\t"];
-            if (cols.count < 4) continue;
+            if (cols.count != 4) return 0uLL;
             NSString *kstr = cols[0];
             NSString *rstr = cols[1];
-            NSString *src  = cols[2];
-            NSString *dst  = cols[3];
+            NSString *src  = copy_unescape_field(cols[2]);
+            NSString *dst  = copy_unescape_field(cols[3]);
             if (src.length == 0 || dst.length == 0) continue;
             CpCopyItem *it = [[CpCopyItem alloc] init];
             it.kind = kstr.length > 0 ? (char)[kstr characterAtIndex:0] : 'C';

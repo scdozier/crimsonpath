@@ -58,44 +58,42 @@ pub fn file_extension(name: str) -> str {
 
 /// Extracts leaf file/folder name from a path.
 pub fn path_basename(path: str) -> str {
-    let trimmed = path.trim()
-    if trimmed == "/" {
+    if path == "/" {
         return "Macintosh HD"
     }
-    let end = trimmed.len()
-    while end > 1u64 && trimmed.byte(end - 1u64) == '/' {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' {
         end -= 1u64
     }
     let i = end
     while i > 0u64 {
         i -= 1u64
-        if trimmed.byte(i) == '/' {
-            let s: view str = trimmed[i + 1u64..end]
+        if path.byte(i) == '/' {
+            let s: view str = path[i + 1u64..end]
             return s.to_owned()
         }
     }
-    let s: view str = trimmed[..end]
+    let s: view str = path[..end]
     s.to_owned()
 }
 
 /// Extracts parent directory of `path`.
 pub fn path_parent(path: str) -> str {
-    let trimmed = path.trim()
-    if trimmed.is_empty() || trimmed == "/" {
+    if path.is_empty() || path == "/" {
         return "/"
     }
-    let end = trimmed.len()
-    while end > 1u64 && trimmed.byte(end - 1u64) == '/' {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' {
         end -= 1u64
     }
     let i = end
     while i > 0u64 {
         i -= 1u64
-        if trimmed.byte(i) == '/' {
+        if path.byte(i) == '/' {
             if i == 0u64 {
                 return "/"
             }
-            let p: view str = trimmed[..i]
+            let p: view str = path[..i]
             return p.to_owned()
         }
     }

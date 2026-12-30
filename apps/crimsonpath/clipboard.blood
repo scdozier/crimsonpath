@@ -17,7 +17,7 @@ pub struct CopyProgressC {
 extern service CpCopy {
     fn init(qa_mode: i32) -> i32 = "cp_copy_init"
     fn use_private_pb(name: [u8]) -> i32 = "cp_copy_use_private_pb"
-    fn pb_write_files(paths_nl: [u8]) -> i64 = "cp_copy_pb_write_files"
+    fn pb_write_files(escaped_paths_nl: [u8]) -> i64 = "cp_copy_pb_write_files"
     fn pb_write_urls_only(paths_nl: [u8]) -> i64 = "cp_copy_pb_write_urls_only"
     fn pb_write_text(text: [u8]) -> i64 = "cp_copy_pb_write_text"
     fn pb_read_files(mut out_buf: [u8], mut out_change_count: i64) -> i32 = "cp_copy_pb_read_files"
@@ -112,20 +112,28 @@ pub fn clipboard_paste_into_active(mut s: AppState, force_move: bool) needs { st
     copy_jobs_run_sync_with_conflicts(mut s, srcs, dst, is_move, false)
 }
 
-pub fn clipboard_read_native_files() -> (Vec<str>, i64) needs { CpCopy } {
+pub fn clipboard_read_native_files() -> Result<(Vec<str>, i64), str> needs { CpCopy } {
     let buf = std.Vec.zeroed_u8(262144u64)
     let cc: i64 = -1i64
     let n = CpCopy.pb_read_files(mut buf.view_of_mut(), mut cc)
+    if n < 0 && n != std.i32.MIN {
+        let need = (-n).to_u64()
+        if need > 16_777_216u64 { return .Err("Clipboard file list is too large to paste") }
+        let snapshot = cc
+        buf = std.Vec.zeroed_u8(need)
+        n = CpCopy.pb_read_files(mut buf.view_of_mut(), mut cc)
+        if cc != snapshot { return .Err("Clipboard changed while reading file paths") }
+    }
+    if n < 0 { return .Err("Could not read file paths from the clipboard") }
     let paths: Vec<str> = []
     if n > 0 {
         for line in std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()]).split("\n") {
-            let trimmed = line.trim()
-            if !trimmed.is_empty() {
-                paths.push(trimmed)
+            if !line.is_empty() {
+                paths.push(copy_unescape_field(line))
             }
         }
     }
-    (paths, cc)
+    .Ok((paths, cc))
 }
 
 pub fn clipboard_read_native_text() -> (str, i64) needs { CpCopy } {
@@ -138,8 +146,9 @@ pub fn clipboard_read_native_text() -> (str, i64) needs { CpCopy } {
 
 pub fn clipboard_write_native_files(paths: Vec<str>) -> i64 needs { CpCopy } {
     if paths.is_empty() { return -1i64 }
-    let joined = std.text.join(paths, "\n")
-    let bytes = std.bytes.of_str(joined)
+    let escaped: Vec<str> = []
+    for path in paths { escaped.push(copy_escape_field(path)) }
+    let bytes = std.bytes.of_str(std.text.join(escaped, "\n"))
     CpCopy.pb_write_files(bytes.view_of())
 }
 
@@ -155,7 +164,13 @@ pub fn clipboard_flush_pending(mut s: AppState) -> bool needs { std.sys.Fs, std.
             false
         }
         .Paste { dest_dir, force_move } => {
-            let (paths, cur_cc) = clipboard_read_native_files()
+            let (paths, cur_cc) = match clipboard_read_native_files() {
+                .Ok(files) => files
+                .Err(err) => {
+                    push_toast(mut s, err, false)
+                    return true
+                }
+            }
             s.clipboard.last_change_count = cur_cc
             if paths.is_empty() {
                 return false
@@ -192,12 +207,12 @@ test "cut only moves when pasteboard changeCount is unchanged" {
 
 test "private NSPasteboard writes file URLs and plain-text paths and tracks changeCount" {
     provide { std.sys.Host, CpCopy } {
-        let pb_name = std.bytes.of_str("com.crimsonpath.unit.clipboard.test")
-        let _ = CpCopy.use_private_pb(pb_name.view_of())
+        let _ = CpCopy.use_private_pb([])
+        defer { let _ = CpCopy.pb_write_text([]) }
 
         let tmp = std.r#test.TempDir.with_prefix("cp2test_pb")?
         defer { tmp.close_quiet() }
-        let a = cp.core.join_path(tmp.path(), "one.txt")
+        let a = cp.core.join_path(tmp.path(), "one%0A\twith\na newline.txt ")
         let b = cp.core.join_path(tmp.path(), "two with space.txt")
         std.sys.write_text(a, "1")?
         std.sys.write_text(b, "2")?
@@ -205,11 +220,7 @@ test "private NSPasteboard writes file URLs and plain-text paths and tracks chan
         // 1. Copy puts BOTH file URLs and plain-text paths on pasteboard.
         let cc1 = clipboard_write_native_files([a.clone(), b.clone()])
         assert cc1 >= 0i64
-        let (read_paths, cc_r1) = clipboard_read_native_files()
-        assert cc_r1 == cc1
-        assert read_paths.len() == 2u64
-        assert read_paths[0] == a
-        assert read_paths[1] == b
+        assert clipboard_read_native_files() == .Ok(([a.clone(), b.clone()], cc1))
         let (read_txt, cc_t1) = clipboard_read_native_text()
         assert cc_t1 == cc1
         assert read_txt == "${a}\n${b}"
@@ -220,16 +231,58 @@ test "private NSPasteboard writes file URLs and plain-text paths and tracks chan
         let cc2 = CpCopy.pb_write_urls_only(ext_bytes.view_of())
         assert cc2 > cc1
         assert !clipboard_should_move_on_paste(true, cc1, cc2, false)
-        let (ext_paths, cc_r2) = clipboard_read_native_files()
-        assert cc_r2 == cc2
-        assert ext_paths.len() == 1u64
-        assert ext_paths[0] == b
+        assert clipboard_read_native_files() == .Ok(([b], cc2))
 
         // 3. Plain-text-only pasteboard produces zero file URLs.
         let txt_bytes = std.bytes.of_str("just some text")
         let cc3 = CpCopy.pb_write_text(txt_bytes.view_of())
         assert cc3 > cc2
-        let (no_files, _) = clipboard_read_native_files()
-        assert no_files.is_empty()
+        assert clipboard_read_native_files() == .Ok(([], cc3))
+    }
+}
+
+test "private NSPasteboard resizes for escaped file lists" {
+    provide { CpCopy } {
+        let _ = CpCopy.use_private_pb([])
+        defer { let _ = CpCopy.pb_write_text([]) }
+        let name = ""
+        for _ in 0u64..16u64 { name.push("%\t\n\r%0A-") }
+        let paths: Vec<str> = []
+        for i in 0u64..1500u64 { paths.push("/cp2test-pasteboard/${name}${i}") }
+        assert std.text.join(paths, "\n").len() < 262144u64
+        let written_cc = clipboard_write_native_files(paths)
+        assert written_cc >= 0i64
+
+        let buf = std.Vec.zeroed_u8(262144u64)
+        let cc: i64 = -1i64
+        let n = CpCopy.pb_read_files(mut buf.view_of_mut(), mut cc)
+        assert n < -262144 && n != std.i32.MIN
+        assert cc == written_cc
+        let exact = std.Vec.zeroed_u8((-n).to_u64())
+        assert CpCopy.pb_read_files(mut exact.view_of_mut(), mut cc) == -n
+        assert cc == written_cc
+        assert clipboard_read_native_files() == .Ok((paths, written_cc))
+    }
+}
+
+test "private NSPasteboard reports oversized file lists on paste" {
+    provide { std.sys.Host, CpCopy, CpDrag } {
+        let _ = CpCopy.use_private_pb([])
+        defer { let _ = CpCopy.pb_write_text([]) }
+        let url = std.Vec.filled<u8>(16_777_216u64 / 3u64 + 2u64, '%')
+        url[0u64] = '/'
+        let cc = CpCopy.pb_write_urls_only(url.view_of())
+        assert cc >= 0i64
+
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_pb_oversized")?
+        defer { tmp.close_quiet() }
+        let s = AppState { panes: [PaneState { path: tmp.path() }], clipboard_is_cut: true }
+        s.copy_jobs.native_ready = true
+        s.clipboard.cut_change_count = cc
+        clipboard_paste_into_active(mut s, false)
+        assert copy_jobs_flush_and_drain(mut s)
+        assert s.status_toast == "Clipboard file list is too large to paste"
+        assert s.clipboard_is_cut && s.clipboard.cut_change_count == cc
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
     }
 }

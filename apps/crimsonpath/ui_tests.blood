@@ -38,6 +38,79 @@ priv fn step_and_audit(s: AppState) {
     assert violations.is_empty()
 }
 
+test "workspace layout and bookmark writes only change UI after persistence succeeds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp_failed_store")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let blocker = cp.core.join_path(root, "not-a-directory")
+        std.sys.write_text(blocker, "file")?
+        let bad_db = cp.core.join_path(blocker, "store.sqlite")
+        let good_db = cp.core.join_path(root, "store.sqlite")
+        let s = open_app_state("", root, 1i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        s.db_path = bad_db.clone()
+
+        update(mut s, .OpenSaveLayoutModal, mut cmds)
+        update(mut s, .SetSaveLayoutName("Saved Layout"), mut cmds)
+        update(mut s, .ConfirmSaveLayout, mut cmds)
+        assert s.status_toast.starts_with("Could not save layout:")
+        assert s.saved_layouts.is_empty() && s.layout_save_modal_open
+
+        s.ws_modal_open = true
+        s.ws_modal_name = "Workspace"
+        update(mut s, .ConfirmNewWorkspace, mut cmds)
+        assert s.status_toast.starts_with("Could not save workspace:")
+        assert s.workspaces.is_empty() && s.ws_modal_open
+        assert s.active_tab == .Folder
+
+        update(mut s, .OpenNewBookmarkModal, mut cmds)
+        update(mut s, .SetBmModalUrl("https://example.com"), mut cmds)
+        update(mut s, .ConfirmNewBookmark, mut cmds)
+        assert s.status_toast.starts_with("Could not save bookmark:")
+        assert s.bookmarks.is_empty() && s.bm_modal_open
+        update(mut s, .PasteBookmarkText("https://example.org"), mut cmds)
+        assert s.status_toast.starts_with("Could not save bookmark:")
+        assert s.bookmarks.is_empty()
+
+        s.db_path = good_db.clone()
+        update(mut s, .ConfirmSaveLayout, mut cmds)
+        update(mut s, .ConfirmNewWorkspace, mut cmds)
+        update(mut s, .ConfirmNewBookmark, mut cmds)
+        let layout_id = s.saved_layouts[0].id
+        let ws_id = s.workspaces[0].id
+        let bookmark_id = s.bookmarks[0].id
+        assert layout_id > 0u64 && ws_id > 0u64 && bookmark_id > 0u64
+        assert !s.layout_save_modal_open && !s.ws_modal_open && !s.bm_modal_open
+
+        update(mut s, .Basics(.AddPathToWorkspace { ws_id, path: blocker.clone() }), mut cmds)
+        assert s.workspaces[0].items.len() == 1u64
+        s.db_path = bad_db
+        update(mut s, .RemoveFromWorkspace { ws_id, path: blocker }, mut cmds)
+        assert s.status_toast.starts_with("Could not save workspace:")
+        assert s.workspaces[0].items.len() == 1u64
+        update(mut s, .Basics(.AddPathToWorkspace { ws_id, path: root.clone() }), mut cmds)
+        assert s.status_toast.starts_with("Could not save workspace:")
+        assert s.workspaces[0].items.len() == 1u64
+        update(mut s, .ToggleBookmarkFavorite(bookmark_id), mut cmds)
+        assert s.status_toast.starts_with("Could not save bookmark:")
+        assert !s.bookmarks[0].favorite
+        update(mut s, .DeleteBookmark(bookmark_id), mut cmds)
+        assert s.status_toast.starts_with("Could not delete bookmark:")
+        update(mut s, .DeleteWorkspace(ws_id), mut cmds)
+        assert s.status_toast.starts_with("Could not delete workspace:")
+        update(mut s, .DeleteSavedLayout(layout_id), mut cmds)
+        assert s.status_toast.starts_with("Could not delete layout:")
+        assert s.saved_layouts.len() == 1u64 && s.workspaces.len() == 1u64 && s.bookmarks.len() == 1u64
+
+        let db = cp.store.CrimsonStore.open(good_db)?
+        defer { db.close() }
+        assert db.list_layouts()?.len() == 1u64
+        assert db.list_workspaces()?.len() == 1u64
+        assert db.list_bookmarks()?.len() == 1u64
+    }
+}
+
 test "render folder layouts inspector light and dark" {
     provide { std.sys.Host } {
         let s = make_test_state(false)

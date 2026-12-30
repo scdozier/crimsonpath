@@ -1519,7 +1519,10 @@ priv fn handle_qa_copy_line(
     }
     if cmd == "clipboard_read" {
         let _ = copy_jobs_flush_and_drain(mut s)
-        let (files, cc) = clipboard_read_native_files()
+        let (files, cc) = match clipboard_read_native_files() {
+            .Ok(files) => files
+            .Err(err) => return .Some("{\"ok\":false,\"error\":${std.json.encode(err)}}")
+        }
         let (txt, _) = clipboard_read_native_text()
         let w = std.json.Writer.with_capacity(512u64)
         w.begin_object()
@@ -1549,7 +1552,7 @@ pub fn QaServer.poll(
     s: QaServer,
     mut state: AppState,
     mut cmds: ui.Cmds<AppMsg>,
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, CpDrag, CpPreview, CpCopy } {
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, CpDrag, CpPreview, CpCopy, CpMacOs } {
     let handled_any = false
     for _ in 0u64..16u64 {
         let client_res = try std.sys.Net.accept(s.listener)
@@ -1587,6 +1590,7 @@ pub fn QaServer.poll(
                         }
                     }
                     let _ = copy_jobs_flush_and_drain(mut state)
+                    let _ = flush_batch_rename(mut state)
                     let out = std.bytes.of_str("${reply}\n")
                     if (try std.sys.Net.send(client, out.view_of())) is .Err(_) {
                         break

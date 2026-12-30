@@ -266,6 +266,10 @@ pub fn build_shell(
     if glass_fd is .Some(gfd) {
         sh.fd(gfd, .Noop)
     }
+    if s.updater_fd is .Some(ufd) {
+        sh.fd(ufd, .Noop)
+        sh.every("update_check", std.time.seconds(3600), .Noop)
+    }
     if cloud_fd is .Some(cfd) {
         sh.fd(cfd, .Noop)
     }
@@ -707,13 +711,18 @@ priv fn run_desktop_runner(
     move state: AppState,
     qa_port: Option<u16>,
     sock_path: str,
-) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, CpMacOs, CpGlass, CpCloud, CpDrag, CpDevtools, CpDevtoolsWake, CpSearch, CpImport, CpPreview, CpCopy, CpViews, CpTabs, CpPlaces, CpCleanup, CpSettings, CpNetwork, CpTags, CpSafeSave, CpGetInfo } {
+    mut restart_authorized: bool,
+) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, CpMacOs, CpGlass, CpCloud, CpDrag, CpDevtools, CpDevtoolsWake, CpSearch, CpImport, CpPreview, CpCopy, CpViews, CpTabs, CpPlaces, CpCleanup, CpSettings, CpNetwork, CpTags, CpSafeSave, CpGetInfo, CpUpdater } {
     let r = ui.app.Runner.open<WinId, AppMsg>()
     defer r.close()
     r.set_quit_policy(.LastWindowClosed)
     state.editor.native_safesave_ready = true
 
     let macos_raw_fd = CpMacOs.init()
+    if qa_port.is_none() {
+        let fd = CpUpdater.init()
+        if fd >= 0 { state.updater_fd = .Some(fd) }
+    }
     let _ = CpMacOs.memory_init()
     let macos_fd: Option<i32> = if macos_raw_fd >= 0 { .Some(macos_raw_fd) } else { .None }
     let glass_raw_fd = CpGlass.init()
@@ -915,6 +924,12 @@ priv fn run_desktop_runner(
             }
 
             let copy_updated = copy_jobs_flush_and_drain(mut state)
+            if !state.quit_requested && state.updater_fd.is_some() && CpUpdater.poll() != 0 {
+                restart_authorized = update_restart_authorized(mut state, true)
+                if !restart_authorized {
+                    flush_dirty_invalidations(mut state, mut r, state.win_mgr.active_win)
+                }
+            }
             if state.quit_requested {
                 r.request_quit()
                 break
@@ -993,7 +1008,7 @@ priv fn run_desktop_runner(
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost, CpMacOs, CpGlass, CpCloud, CpDrag, CpDevtools, CpDevtoolsWake, CpSearch, CpImport, CpPreview, CpCopy, CpViews, CpTabs, CpPlaces, CpCleanup, CpSettings, CpNetwork, CpTags, CpSafeSave, CpGetInfo } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost, CpMacOs, CpGlass, CpCloud, CpDrag, CpDevtools, CpDevtoolsWake, CpSearch, CpImport, CpPreview, CpCopy, CpViews, CpTabs, CpPlaces, CpCleanup, CpSettings, CpNetwork, CpTags, CpSafeSave, CpGetInfo, CpUpdater } {
         let args = std.os.args()
         let cfg = parse_cli_args(args)
 
@@ -1039,6 +1054,11 @@ pub fn main() -> u8 {
             return run_headless_smoke(state)
         }
 
-        run_desktop_runner(move state, cfg.qa_port, sock_path)
+        let restart_authorized = false
+        let rc = run_desktop_runner(move state, cfg.qa_port, sock_path, mut restart_authorized)
+        let socket = std.bytes.of_str(sock_path)
+        let profile = std.bytes.of_str(if prof_dir == default_user_profile_dir(home) { "" } else { prof_dir })
+        let _ = CpUpdater.finish(if rc == 0u8 && restart_authorized { 1 } else { 0 }, socket.view_of(), profile.view_of())
+        rc
     }
 }

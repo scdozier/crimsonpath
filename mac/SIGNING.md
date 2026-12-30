@@ -28,6 +28,12 @@ until a maintainer configures the Developer ID secrets below and runs a signed r
   under `$RUNNER_TEMP`, imports the `.p12` and `.p8` credentials for the build step only, and
   deletes the keychain and temporary files in an `if: always()` cleanup step.
 
+## Publishing updates
+
+The workflow remains artifact-only. To make a build visible to **Check for Updates…**, attach the verified `CrimsonPath-<version>-macos-arm64.dmg` and its `SHA256SUMS.txt` to the public GitHub Release on the exact stable tag `v<version>`. Drafts, prereleases, and `-unsigned.dmg` assets are not install candidates. Automatic checks are opt-in.
+
+The helper in `Contents/Helpers/CrimsonPathUpdater` is signed by the nested Mach-O loop before the outer app is signed. Keep the same Developer ID Team ID and bundle identifier across releases: the updater uses the currently installed app as its trust anchor. Users of ad-hoc/source builds (or builds from a different signing team) must install a signed release from the publishing team manually once to bootstrap in-app installs. The installed app's parent directory must be writable by the user.
+
 ## Required secrets (`macos-release` GitHub Environment)
 
 Create a GitHub Environment named **`macos-release`** restricted to `main` (optionally with

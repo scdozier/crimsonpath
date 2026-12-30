@@ -23,6 +23,14 @@ For a separate profile or to start in a specific folder, run the installed execu
 
 Replace the executable path if you installed the app somewhere else. Run it with `--help` to list available options. A separate profile isolates settings and drafts, not access to your files.
 
+## Updates
+
+Choose **CrimsonPath → Check for Updates…** to check GitHub Releases for a newer stable version. **Automatically Check for Updates** is off by default. If you turn it on, CrimsonPath checks at most once every 24 hours while it is running. It never downloads or installs an update without asking.
+
+In-app installation requires a Developer ID-signed CrimsonPath app in a location you can write to. If you use a source build or unsigned preview, choose **Open Release Page** and manually install a signed release once to enable future in-app installs. Replacing the app does not remove your profile.
+
+**Install & Restart** uses the normal quit checks. If you have unsaved editor changes or active or queued copies, deal with them first, then choose **Check for Updates…** again to return to the staged update. Quitting normally never installs it.
+
 ## Get help
 
 For bugs, include the app version, macOS version, and steps taken. Remove sensitive paths, filenames, and session data from screenshots or logs before sharing them. Report security issues [privately](../SECURITY.md#reporting-a-vulnerability).

@@ -275,6 +275,7 @@ pub struct AppState {
     pub toast_can_undo: bool = false
     pub qa_audit_mode: bool = false
     pub quit_requested: bool = false
+    pub updater_fd: Option<i32> = .None
     pub pending_screenshot_path: Option<str> = .None
     pub screenshot_seq: u64 = 0u64
     pub last_screenshot_ok: bool = false

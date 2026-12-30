@@ -114,6 +114,9 @@ jobs:
           bash mac/audit-dylibs.sh build/CrimsonPath.app
           codesign --verify --deep --strict --verbose=2 build/CrimsonPath.app
 
+      - name: Test updater offline
+        run: bash mac/test-updater.sh
+
       - name: Smoke-test packaged CLI
         shell: bash
         run: |

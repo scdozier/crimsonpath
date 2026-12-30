@@ -27,6 +27,14 @@ Include the CrimsonPath version or commit SHA, your macOS version, and minimal r
 - **Source builds and preview DMGs** are **ad-hoc signed** (`codesign --sign -`) and **not notarized**. Preview DMGs are named `CrimsonPath-<version>-macos-arm64-unsigned.dmg`. Verify the checksum before opening the DMG. If Gatekeeper blocks the app after you try to open it and you trust the verified download, use **System Settings → Privacy & Security → Open Anyway** for this app only.
 - **Developer ID signed & notarized releases** (see [`mac/SIGNING.md`](mac/SIGNING.md)) are named `CrimsonPath-<version>-macos-arm64.dmg` (without `-unsigned`) and carry stapled Apple notarization tickets.
 
+### In-app updates
+
+**Check for Updates…** contacts the public GitHub Releases API. Automatic checks are opt-in and run at most once every 24 hours. Neither headless smoke tests nor QA sessions make update requests. The updater does not send profile data to GitHub.
+
+In-app installation requires a writable Developer ID-signed app. It checks the signed DMG's SHA-256 against GitHub's asset digest or the same release's `SHA256SUMS.txt`, verifies the DMG's Developer ID before mounting it read-only, and checks the enclosed app's signing team, identity, version, architecture, and Gatekeeper assessment. It does not elevate privileges. Download and restart each require consent; normal quit does not install the update.
+
+Unsigned or ad-hoc builds can check for releases but cannot install them. To enable in-app installs, manually replace your build with a verified Developer ID-signed release once.
+
 ### Verifying SHA-256 Checksums
 
 Download `SHA256SUMS.txt` from the same release as the DMG, then run:

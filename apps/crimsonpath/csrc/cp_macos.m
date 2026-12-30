@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
+#import "cp_updater.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <fts.h>
@@ -134,6 +135,26 @@ static void enqueue_ipc_path(NSString *path) {
 @end
 
 @implementation CpMenuTarget
+- (void)onCheckForUpdates:(id)sender {
+    (void)sender;
+    cp_updater_request_check();
+}
+
+- (void)onToggleAutomaticUpdates:(NSMenuItem *)sender {
+    cp_updater_toggle_automatic();
+    sender.state = cp_updater_automatic() ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(onToggleAutomaticUpdates:)) {
+        item.state = cp_updater_automatic() ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (item.action == @selector(onToggleAutomaticUpdates:) || item.action == @selector(onCheckForUpdates:)) {
+        return cp_updater_enabled();
+    }
+    return YES;
+}
+
 - (void)onAboutCrimsonPath:(id)sender {
     (void)sender;
     NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
@@ -675,6 +696,17 @@ int32_t cp_macos_ensure_menus(void) {
 
             [appMenu insertItem:sep atIndex:0];
             [appMenu insertItem:settingsItem atIndex:0];
+            NSMenuItem *automatic = [[NSMenuItem alloc] initWithTitle:@"Automatically Check for Updates"
+                                                              action:@selector(onToggleAutomaticUpdates:) keyEquivalent:@""];
+            automatic.target = g_menu_target;
+            automatic.state = cp_updater_automatic() ? NSControlStateValueOn : NSControlStateValueOff;
+            automatic.enabled = cp_updater_enabled();
+            [appMenu insertItem:automatic atIndex:0];
+            NSMenuItem *check = [[NSMenuItem alloc] initWithTitle:@"Check for Updates…"
+                                                          action:@selector(onCheckForUpdates:) keyEquivalent:@""];
+            check.target = g_menu_target;
+            check.enabled = cp_updater_enabled();
+            [appMenu insertItem:check atIndex:0];
             [appMenu insertItem:aboutItem atIndex:0];
             [appMenu insertItem:aboutAppItem atIndex:0];
         }

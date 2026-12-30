@@ -203,8 +203,11 @@ note "Built arm64 executable: $(wc -c < "$BIN" | tr -d '[:space:]') bytes"
 # 3. Assemble CrimsonPath.app & audit dylib self-containment
 # ---------------------------------------------------------------------------
 step "Assembling CrimsonPath.app"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Helpers"
 install -m 0755 "$BIN" "$APP/Contents/MacOS/CrimsonPath"
+HELPER="$APP/Contents/Helpers/CrimsonPathUpdater"
+clang -arch arm64 -mmacosx-version-min=15.0 -fobjc-arc -framework AppKit -framework Security \
+    "$REPO_ROOT/apps/crimsonpath/csrc/cp_update_helper.m" -o "$HELPER" || die "updater helper build failed"
 cp "$MAC_DIR/Info.plist" "$APP/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$APP_VERSION" "$APP/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$APP/Contents/Info.plist"
@@ -246,6 +249,7 @@ if [ "$RELEASE_KIND" = "public" ]; then
     xcrun stapler validate "$APP" || die "stapler validate failed for CrimsonPath.app"
     codesign --verify --deep --strict --verbose=2 "$APP" || die "post-staple codesign --verify failed"
 else
+    codesign --force --sign - "$HELPER" || die "ad-hoc helper codesign failed"
     codesign --force --sign - --identifier "$BUNDLE_ID" "$APP" || die "ad-hoc codesign failed"
     codesign --verify --deep --strict --verbose=2 "$APP" || die "ad-hoc codesign --verify failed"
 fi

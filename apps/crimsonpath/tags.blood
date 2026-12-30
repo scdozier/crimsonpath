@@ -629,6 +629,14 @@ pub fn tags_update_live_entries(mut s: AppState, path: str, next_tags: Vec<str>)
         s.list_cols.colmeta_inflight_gen = 0u64
         s.list_cols.colmeta_inflight_paths.clear()
     }
+    if s.cloud.meta_inflight_gen != 0u64 && s.cloud.meta_paths.contains(path) {
+        s.cloud.meta_gen += 1u64
+        s.cloud.meta_inflight_gen = 0u64
+        s.cloud.meta_paths.clear()
+        if s.cloud.native_ready && s.cloud.meta_pane_idx < s.panes.len() {
+            s.cloud.pending_meta_start = .Some(s.cloud.meta_pane_idx)
+        }
+    }
     if !s.search.tag_cache_name.is_empty() || !s.search.tag_cache_entries.is_empty() {
         s.search.tag_cache_name = ""
         s.search.tag_cache_entries.clear()

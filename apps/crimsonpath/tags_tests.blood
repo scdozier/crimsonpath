@@ -512,3 +512,199 @@ test "w3 tags: dir_cache, search tag_cache, disk-only removal, inspector pills, 
         assert run_layout_audit(s).is_empty()
     }
 }
+
+priv fn tags_test_finder_info_bytes(b8: u8, b9: u8) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(32u64)
+    out[8u64] = b8
+    out[9u64] = b9
+    out
+}
+
+priv fn tags_test_set_xattr_bytes(path: str, name: str, data: Vec<u8>) needs { CpSafeSave } {
+    let pb = std.bytes.of_str(path)
+    let nb = std.bytes.of_str(name)
+    assert CpSafeSave.set_xattr(pb.view_of(), nb.view_of(), data.view_of()) == 0
+}
+
+priv fn tags_test_get_xattr_bytes(path: str, name: str) -> Option<Vec<u8>> needs { CpSafeSave } {
+    let pb = std.bytes.of_str(path)
+    let nb = std.bytes.of_str(name)
+    let buf = std.Vec.zeroed_u8(4096u64)
+    let got = CpSafeSave.get_xattr(pb.view_of(), nb.view_of(), mut buf.view_of_mut())
+    if got < 0 { return .None }
+    .Some(buf.slice(0u64, got.to_u64()))
+}
+
+test "w3 tags: popover x pill and checked suggestion row remove FinderInfo-only Red tag cleanly" {
+    provide { std.sys.Host, CpTags, CpSafeSave } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_pop_rm")?
+        defer { tmp.close_quiet() }
+        let data_dir = tmp.path()
+        let f_pill = "${data_dir}/crimson_pill.png"
+        let f_row = "${data_dir}/crimson_row.png"
+        let prof_dir = "${data_dir}/prof"
+        std.sys.Fs.make_dir_all(prof_dir)?
+        std.sys.write_text(f_pill, "fake png a\n")?
+        std.sys.write_text(f_row, "fake png b\n")?
+
+        // Seed legacy FinderInfo Red label (byte 9 = 0x0C, color 6) with NO _kMDItemUserTags xattr
+        tags_test_set_xattr_bytes(f_pill, "com.apple.FinderInfo", tags_test_finder_info_bytes(0u8, 0x0cu8))
+        tags_test_set_xattr_bytes(f_row, "com.apple.FinderInfo", tags_test_finder_info_bytes(0u8, 0x0cu8))
+        assert tags_test_read_nsurl_str(f_pill) == "Red"
+        assert tags_test_read_raw_str(f_pill).contains("Red\t6")
+        assert tags_test_read_nsurl_str(f_row) == "Red"
+
+        let db = "${prof_dir}/prof.db"
+        let s = open_app_state(db, data_dir, 1_767_000_000_000_000_000i64, true)
+        let cmds = ui.Cmds.new<AppMsg>()
+        let sess = ui.Session.open<AppMsg>(2048u64, 1280.0, 900.0)
+        defer { sess.scene.close() }
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        let panel_id = ui.Id.root()
+            .child("cp_root")
+            .child("tags_popover_root")
+            .child("placement")
+            .child("tags_popover_panel")
+
+        // 1. Click the '×' directly on the applied 'Red' tag pill
+        update(mut s, .Tag(.OpenPopover { paths: [f_pill.clone()], x: 420.0, y: 180.0 }), mut cmds)
+        assert tags_hydrate_pending_from_disk(mut s)
+        assert tags_vec_contains_ci(tags_known_on_path(s, f_pill), "Red")
+
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let pill_ax_id = panel_id.child("applied_wrap").child("ap_row_0").child("apill_0_0").child("ax")
+        let .Some(axr) = sess.scene.rect_of(pill_ax_id) else { assert false; return }
+        let _ = sess.scene.input_with(mut s, .Down { x: axr.x + axr.w * 0.5, y: axr.y + axr.h * 0.5 }, draw_app, tags_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: axr.x + axr.w * 0.5, y: axr.y + axr.h * 0.5 }, draw_app, tags_test_on)
+        tags_flush_disk_ops(mut s)
+
+        assert s.tag_ui.popover_open
+        assert !tags_vec_contains_ci(tags_known_on_path(s, f_pill), "Red")
+        assert tags_test_read_nsurl_str(f_pill).is_empty()
+        assert tags_test_read_raw_str(f_pill).is_empty()
+        assert tags_test_get_xattr_bytes(f_pill, "com.apple.FinderInfo").is_none()
+
+        // Re-hydrating from disk must NOT resurrect Red
+        tags_queue_hydrate(mut s, [f_pill.clone()])
+        assert !tags_hydrate_pending_from_disk(mut s)
+        assert !tags_vec_contains_ci(tags_known_on_path(s, f_pill), "Red")
+
+        // 2. Click the checked 'Red' row inside tag_suggestions scroll container
+        update(mut s, .Tag(.OpenPopover { paths: [f_row.clone()], x: 420.0, y: 180.0 }), mut cmds)
+        assert tags_hydrate_pending_from_disk(mut s)
+        assert tags_vec_contains_ci(tags_known_on_path(s, f_row), "Red")
+
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let sugg0_id = panel_id.child("tag_suggestions").child("sugg_0")
+        let .Some(sr) = sess.scene.rect_of(sugg0_id) else { assert false; return }
+        assert sess.scene.rect_of(sugg0_id.child("smark")).is_some()
+        let _ = sess.scene.input_with(mut s, .Down { x: sr.x + sr.w * 0.5, y: sr.y + sr.h * 0.5 }, draw_app, tags_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: sr.x + sr.w * 0.5, y: sr.y + sr.h * 0.5 }, draw_app, tags_test_on)
+        tags_flush_disk_ops(mut s)
+
+        assert s.tag_ui.popover_open
+        assert !tags_vec_contains_ci(tags_known_on_path(s, f_row), "Red")
+        assert tags_test_read_nsurl_str(f_row).is_empty()
+        assert tags_test_read_raw_str(f_row).is_empty()
+        assert tags_test_get_xattr_bytes(f_row, "com.apple.FinderInfo").is_none()
+
+        // Re-rendered popover has no applied pill and no checkmark on Red row
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        assert sess.scene.rect_of(panel_id.child("applied_wrap")).is_none()
+        assert sess.scene.rect_of(sugg0_id.child("smark")).is_none()
+
+        // Clicking Red row again re-applies Red (and writes FinderInfo 0x0C), then clicking its checkmark removes it again
+        let .Some(sr2) = sess.scene.rect_of(sugg0_id) else { assert false; return }
+        let _ = sess.scene.input_with(mut s, .Down { x: sr2.x + sr2.w * 0.5, y: sr2.y + sr2.h * 0.5 }, draw_app, tags_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: sr2.x + sr2.w * 0.5, y: sr2.y + sr2.h * 0.5 }, draw_app, tags_test_on)
+        tags_flush_disk_ops(mut s)
+        assert tags_test_read_nsurl_str(f_row) == "Red"
+
+        sess.scene.invalidate()
+        let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+        let .Some(cmr) = sess.scene.rect_of(sugg0_id.child("smark")) else { assert false; return }
+        let _ = sess.scene.input_with(mut s, .Down { x: cmr.x + cmr.w * 0.5, y: cmr.y + cmr.h * 0.5 }, draw_app, tags_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: cmr.x + cmr.w * 0.5, y: cmr.y + cmr.h * 0.5 }, draw_app, tags_test_on)
+        tags_flush_disk_ops(mut s)
+        assert tags_test_read_nsurl_str(f_row).is_empty()
+
+        // Clicking outside popover closes it
+        let _ = sess.scene.input_with(mut s, .Down { x: 40.0, y: 120.0 }, draw_app, tags_test_on)
+        let _ = sess.scene.input_with(mut s, .Up { x: 40.0, y: 120.0 }, draw_app, tags_test_on)
+        assert !s.tag_ui.popover_open
+    }
+}
+
+test "w3 tags: FinderInfo preserves unrelated flags, syncs remaining tag color, and handles empty _kMDItemUserTags" {
+    provide { std.sys.Host, CpTags, CpSafeSave } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_finfo_sync")?
+        defer { tmp.close_quiet() }
+        let dir = tmp.path()
+
+        // A: FinderInfo with BOTH kHasCustomIcon (byte 8 = 0x04) and Red label (byte 9 = 0x0C)
+        let fa = "${dir}/custom_icon.txt"
+        std.sys.write_text(fa, "a\n")?
+        tags_test_set_xattr_bytes(fa, "com.apple.FinderInfo", tags_test_finder_info_bytes(0x04u8, 0x0cu8))
+        assert tags_test_read_nsurl_str(fa) == "Red"
+
+        let fab = std.bytes.of_str(fa)
+        assert CpTags.apply_op(fab.view_of(), std.bytes.of_str("").view_of(), std.bytes.of_str("Red").view_of()) > 0
+        assert tags_test_read_nsurl_str(fa).is_empty()
+        let .Some(fa_got) = tags_test_get_xattr_bytes(fa, "com.apple.FinderInfo") else { assert false; return }
+        assert fa_got.len() == 32u64
+        assert fa_got[8u64] == 0x04u8
+        assert fa_got[9u64] == 0x00u8
+
+        // B: Red + Blue -> removing Red syncs FinderInfo to Blue (0x08), removing Blue clears FinderInfo
+        let fb = "${dir}/multi.txt"
+        std.sys.write_text(fb, "b\n")?
+        let fbb = std.bytes.of_str(fb)
+        assert CpTags.write_raw(fbb.view_of(), std.bytes.of_str("Blue\t4\nRed\t6\n").view_of()) > 0
+        let .Some(fb_pre) = tags_test_get_xattr_bytes(fb, "com.apple.FinderInfo") else { assert false; return }
+        assert fb_pre[9u64] == 0x0cu8
+        assert CpTags.apply_op(fbb.view_of(), std.bytes.of_str("").view_of(), std.bytes.of_str("Red").view_of()) > 0
+        assert tags_test_read_nsurl_str(fb) == "Blue"
+        let .Some(fb_mid) = tags_test_get_xattr_bytes(fb, "com.apple.FinderInfo") else { assert false; return }
+        assert fb_mid[9u64] == 0x08u8
+        assert CpTags.apply_op(fbb.view_of(), std.bytes.of_str("").view_of(), std.bytes.of_str("Blue").view_of()) > 0
+        assert tags_test_read_nsurl_str(fb).is_empty()
+        assert tags_test_get_xattr_bytes(fb, "com.apple.FinderInfo").is_none()
+
+        // C: Red + untinted Notes -> removing Red clears FinderInfo so removing Notes never resurrects Red
+        let fc = "${dir}/untinted.txt"
+        std.sys.write_text(fc, "c\n")?
+        let fcb = std.bytes.of_str(fc)
+        assert CpTags.write_raw(fcb.view_of(), std.bytes.of_str("Red\t6\nNotes\t0\n").view_of()) > 0
+        assert CpTags.apply_op(fcb.view_of(), std.bytes.of_str("").view_of(), std.bytes.of_str("Red").view_of()) > 0
+        assert tags_test_read_nsurl_str(fc) == "Notes"
+        assert tags_test_get_xattr_bytes(fc, "com.apple.FinderInfo").is_none()
+        assert CpTags.apply_op(fcb.view_of(), std.bytes.of_str("").view_of(), std.bytes.of_str("Notes").view_of()) > 0
+        assert tags_test_read_nsurl_str(fc).is_empty()
+
+        // D: Empty binary plist array () in _kMDItemUserTags + FinderInfo Red (0x0C)
+        let fd = "${dir}/empty_plist.txt"
+        std.sys.write_text(fd, "d\n")?
+        let empty_bplist: Vec<u8> = [
+            0x62u8, 0x70u8, 0x6cu8, 0x69u8, 0x73u8, 0x74u8, 0x30u8, 0x30u8,
+            0xa0u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x09u8,
+        ]
+        tags_test_set_xattr_bytes(fd, "com.apple.metadata:_kMDItemUserTags", empty_bplist)
+        tags_test_set_xattr_bytes(fd, "com.apple.FinderInfo", tags_test_finder_info_bytes(0u8, 0x0cu8))
+        assert tags_test_read_nsurl_str(fd) == "Red"
+        assert tags_test_read_raw_str(fd).contains("Red\t6")
+        let fdb = std.bytes.of_str(fd)
+        assert CpTags.apply_op(fdb.view_of(), std.bytes.of_str("").view_of(), std.bytes.of_str("Red").view_of()) > 0
+        assert tags_test_read_nsurl_str(fd).is_empty()
+        assert tags_test_read_raw_str(fd).is_empty()
+        assert tags_test_get_xattr_bytes(fd, "com.apple.FinderInfo").is_none()
+    }
+}

@@ -244,20 +244,56 @@ static NSArray<NSDictionary *> *getinfo_read_tags(NSString *path) {
     return out;
 }
 
+static BOOL getinfo_sync_finder_info_label(const char *cpath, int32_t labelColor) {
+    int32_t clamped = (labelColor >= 1 && labelColor <= 7) ? labelColor : 0;
+    uint8_t info[32];
+    memset(info, 0, sizeof(info));
+    ssize_t got = getxattr(cpath, kGetInfoFinderInfoXattr, info, sizeof(info), 0, XATTR_NOFOLLOW);
+    if (got < 0) {
+        if (errno == ENOATTR || errno == ENOENT) {
+            if (clamped == 0) return YES;
+            info[9] = (uint8_t)((clamped & 0x7) << 1);
+            int wrc = setxattr(cpath, kGetInfoFinderInfoXattr, info, sizeof(info), 0, XATTR_NOFOLLOW);
+            return (wrc == 0 || errno == ENOTSUP || errno == EOPNOTSUPP);
+        }
+        return (errno == ENOTSUP || errno == EOPNOTSUPP);
+    }
+    uint8_t prev_b9 = info[9];
+    uint8_t next_b9 = (uint8_t)((prev_b9 & ~0x0Eu) | (uint8_t)((clamped & 0x7) << 1));
+    info[9] = next_b9;
+    BOOL allZero = YES;
+    for (size_t i = 0; i < sizeof(info); i++) {
+        if (info[i] != 0) {
+            allZero = NO;
+            break;
+        }
+    }
+    if (allZero) {
+        int rrc = removexattr(cpath, kGetInfoFinderInfoXattr, XATTR_NOFOLLOW);
+        return (rrc == 0 || errno == ENOATTR || errno == ENOENT || errno == ENOTSUP || errno == EOPNOTSUPP);
+    }
+    if (got == (ssize_t)sizeof(info) && prev_b9 == next_b9) return YES;
+    int wrc = setxattr(cpath, kGetInfoFinderInfoXattr, info, sizeof(info), 0, XATTR_NOFOLLOW);
+    return (wrc == 0 || errno == ENOTSUP || errno == EOPNOTSUPP);
+}
+
 static BOOL getinfo_write_tags(NSString *path, NSArray<NSDictionary *> *tags) {
     if (path == nil || path.length == 0) return NO;
     const char *cpath = path.fileSystemRepresentation;
     if (cpath == NULL) return NO;
     if (tags.count == 0) {
         int rc = removexattr(cpath, kGetInfoTagsXattr, XATTR_NOFOLLOW);
-        return (rc == 0 || errno == ENOATTR || errno == ENOENT);
+        if (rc != 0 && errno != ENOATTR && errno != ENOENT) return NO;
+        return getinfo_sync_finder_info_label(cpath, 0);
     }
     NSMutableArray<NSString *> *plist = [NSMutableArray arrayWithCapacity:tags.count];
+    int32_t lastColor = 0;
     for (NSDictionary *t in tags) {
         NSString *name = [t[@"name"] isKindOfClass:[NSString class]] ? t[@"name"] : @"";
         int32_t c = [t[@"color"] intValue];
         if (name.length == 0) continue;
         if (c >= 1 && c <= 7) {
+            lastColor = c;
             [plist addObject:[NSString stringWithFormat:@"%@\n%d", name, c]];
         } else {
             [plist addObject:name];
@@ -265,11 +301,13 @@ static BOOL getinfo_write_tags(NSString *path, NSArray<NSDictionary *> *tags) {
     }
     if (plist.count == 0) {
         int rc = removexattr(cpath, kGetInfoTagsXattr, XATTR_NOFOLLOW);
-        return (rc == 0 || errno == ENOATTR || errno == ENOENT);
+        if (rc != 0 && errno != ENOATTR && errno != ENOENT) return NO;
+        return getinfo_sync_finder_info_label(cpath, 0);
     }
     NSData *bin = [NSPropertyListSerialization dataWithPropertyList:plist format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
     if (bin == nil || bin.length == 0) return NO;
-    return setxattr(cpath, kGetInfoTagsXattr, bin.bytes, bin.length, 0, XATTR_NOFOLLOW) == 0;
+    if (setxattr(cpath, kGetInfoTagsXattr, bin.bytes, bin.length, 0, XATTR_NOFOLLOW) != 0) return NO;
+    return getinfo_sync_finder_info_label(cpath, lastColor);
 }
 
 static NSString *getinfo_read_comment(NSString *path) {

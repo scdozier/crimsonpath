@@ -1452,6 +1452,52 @@ int32_t cp_macos_read_tags(
     }
 }
 
+static int32_t macos_default_tag_color(NSString *name) {
+    if (name == nil) return 0;
+    if ([name caseInsensitiveCompare:@"Gray"] == NSOrderedSame ||
+        [name caseInsensitiveCompare:@"Grey"] == NSOrderedSame) return 1;
+    if ([name caseInsensitiveCompare:@"Green"] == NSOrderedSame) return 2;
+    if ([name caseInsensitiveCompare:@"Purple"] == NSOrderedSame) return 3;
+    if ([name caseInsensitiveCompare:@"Blue"] == NSOrderedSame) return 4;
+    if ([name caseInsensitiveCompare:@"Yellow"] == NSOrderedSame) return 5;
+    if ([name caseInsensitiveCompare:@"Red"] == NSOrderedSame) return 6;
+    if ([name caseInsensitiveCompare:@"Orange"] == NSOrderedSame) return 7;
+    return 0;
+}
+
+static BOOL macos_sync_finder_info_label(const char *cpath, int32_t labelColor) {
+    int32_t clamped = (labelColor >= 1 && labelColor <= 7) ? labelColor : 0;
+    uint8_t info[32];
+    memset(info, 0, sizeof(info));
+    ssize_t got = getxattr(cpath, "com.apple.FinderInfo", info, sizeof(info), 0, XATTR_NOFOLLOW);
+    if (got < 0) {
+        if (errno == ENOATTR || errno == ENOENT) {
+            if (clamped == 0) return YES;
+            info[9] = (uint8_t)((clamped & 0x7) << 1);
+            int wrc = setxattr(cpath, "com.apple.FinderInfo", info, sizeof(info), 0, XATTR_NOFOLLOW);
+            return (wrc == 0 || errno == ENOTSUP || errno == EOPNOTSUPP);
+        }
+        return (errno == ENOTSUP || errno == EOPNOTSUPP);
+    }
+    uint8_t prev_b9 = info[9];
+    uint8_t next_b9 = (uint8_t)((prev_b9 & ~0x0Eu) | (uint8_t)((clamped & 0x7) << 1));
+    info[9] = next_b9;
+    BOOL allZero = YES;
+    for (size_t i = 0; i < sizeof(info); i++) {
+        if (info[i] != 0) {
+            allZero = NO;
+            break;
+        }
+    }
+    if (allZero) {
+        int rrc = removexattr(cpath, "com.apple.FinderInfo", XATTR_NOFOLLOW);
+        return (rrc == 0 || errno == ENOATTR || errno == ENOENT || errno == ENOTSUP || errno == EOPNOTSUPP);
+    }
+    if (got == (ssize_t)sizeof(info) && prev_b9 == next_b9) return YES;
+    int wrc = setxattr(cpath, "com.apple.FinderInfo", info, sizeof(info), 0, XATTR_NOFOLLOW);
+    return (wrc == 0 || errno == ENOTSUP || errno == EOPNOTSUPP);
+}
+
 int32_t cp_macos_set_tags(
     const uint8_t *path_bytes,
     size_t         path_len,
@@ -1469,17 +1515,27 @@ int32_t cp_macos_set_tags(
         }
         NSString *raw = nsstring_from_bytes(tags_bytes, tags_len);
         NSMutableArray<NSString *> *list = [NSMutableArray array];
+        int32_t lastColor = 0;
         if (raw != nil && [raw length] > 0) {
             for (NSString *part in [raw componentsSeparatedByString:@","]) {
                 NSString *trimmed = [part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
                 if ([trimmed length] > 0) {
-                    [list addObject:trimmed];
+                    int32_t col = macos_default_tag_color(trimmed);
+                    if (col >= 1 && col <= 7) {
+                        lastColor = col;
+                        [list addObject:[NSString stringWithFormat:@"%@\n%d", trimmed, col]];
+                    } else {
+                        [list addObject:trimmed];
+                    }
                 }
             }
         }
         if ([list count] == 0) {
             int rc = removexattr(cpath, "com.apple.metadata:_kMDItemUserTags", XATTR_NOFOLLOW);
-            return (rc == 0 || errno == ENOATTR || errno == ENOENT) ? 1 : -3;
+            if (rc != 0 && errno != ENOATTR && errno != ENOENT) {
+                return -3;
+            }
+            return macos_sync_finder_info_label(cpath, 0) ? 1 : -3;
         }
         NSData *bplist = [NSPropertyListSerialization dataWithPropertyList:list
                                                                     format:NSPropertyListBinaryFormat_v1_0
@@ -1489,7 +1545,10 @@ int32_t cp_macos_set_tags(
             return -3;
         }
         int rc = setxattr(cpath, "com.apple.metadata:_kMDItemUserTags", bplist.bytes, bplist.length, 0, XATTR_NOFOLLOW);
-        return (rc == 0) ? 1 : -3;
+        if (rc != 0) {
+            return -3;
+        }
+        return macos_sync_finder_info_label(cpath, lastColor) ? 1 : -3;
     }
 }
 

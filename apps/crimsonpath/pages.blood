@@ -1132,7 +1132,13 @@ pub fn pages_draw_installed_view(s: AppState, mut v: ui.View<AppMsg>) {
                     }
                     v.on_input { move ev =>
                         match ev.kind {
-                            .Wheel { dy, .. } => .Send(.Pages(.ScrollPackages(dy)))
+                            .Wheel { dy, .. } => {
+                                if (dy < 0.0 && sy <= 0.0) || (dy > 0.0 && sy >= max_scroll) {
+                                    .Pass
+                                } else {
+                                    .Send(.Pages(.ScrollPackages(dy)))
+                                }
+                            }
                             _ => .Pass
                         }
                     }

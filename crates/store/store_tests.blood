@@ -419,3 +419,17 @@ test "open_fast reuses initialized db for settings and tags without schema DDL" 
         }
     }
 }
+
+test "open_fast fails without creating an empty schemaless database for missing paths" {
+    provide { std.sys.MemFs } {
+        let missing = "/data/crimsonpath/missing/crimsonpath.db"
+        match try CrimsonStore.open_fast(missing) {
+            .Ok(st) => {
+                CrimsonStore.close(move st)
+                assert false
+            }
+            .Err(_) => ()
+        }
+        assert !std.sys.Fs.exists(missing)?
+    }
+}

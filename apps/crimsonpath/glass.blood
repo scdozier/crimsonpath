@@ -288,13 +288,12 @@ pub fn sync_glass_for_window(mut s: AppState) needs { CpGlass } {
     let glass_sig = "${cg_wid}|${dark_i}|${app_mode_i}|${focused_i}|${sb_w.to_i64()}|${sb_hidden}|${is_folder}|${is_dl}|${dl_space_i}|${can_back}|${can_fwd}|${view_mode}|${sort_key}|${sort_asc}|${pop_open}|${has_sel}|${modal_i}|${s.win_w.to_i64()}x${s.win_h.to_i64()}|${title_str}|${filter_txt}|${sel_joined}|${tags_csv}|${term_lbl}|${ed_lbl}"
 
     if glass_sig != s.last_glass_sig {
-        s.last_glass_sig = glass_sig
         let title_b = std.bytes.of_str(title_str)
         let filter_b = std.bytes.of_str(filter_txt)
         let sel_b = std.bytes.of_str(sel_joined)
         let tags_b = std.bytes.of_str(tags_csv)
         let _ = CpGlass.set_appearance_mode(app_mode_i)
-        let _ = CpGlass.sync_window(
+        let synced = CpGlass.sync_window(
             cg_wid,
             dark_i,
             sb_w,
@@ -318,6 +317,9 @@ pub fn sync_glass_for_window(mut s: AppState) needs { CpGlass } {
         let term_b = std.bytes.of_str(term_lbl)
         let ed_b = std.bytes.of_str(ed_lbl)
         let _ = CpGlass.set_dev_tooltips(cg_wid, term_b.view_of(), ed_b.view_of())
+        if synced != 0 {
+            s.last_glass_sig = glass_sig
+        }
     }
     tags_sync_toolbar(mut s, cg_wid)
 

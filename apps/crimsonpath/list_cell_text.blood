@@ -15,11 +15,12 @@ pub fn list_date_to_width_with_cached<M>(
     if ts_ns <= 0i64 {
         return ListCellText { text: if measure(mut ctx, "--") <= width { "--" } else { "" } }
     }
-    if !cached_full.is_empty() && measure(mut ctx, cached_full.clone()) <= width {
+    let has_cached = !cached_full.is_empty() && cached_full != "--"
+    if has_cached && measure(mut ctx, cached_full.clone()) <= width {
         return ListCellText { text: cached_full.clone() }
     }
     let ts_off = tz.offset_at(ts_ns)
-    let full = if !cached_full.is_empty() {
+    let full = if has_cached {
         cached_full.clone()
     } else {
         let now_off = if now_ns > 0i64 { tz.offset_at(now_ns) } else { ts_off }
@@ -29,8 +30,8 @@ pub fn list_date_to_width_with_cached<M>(
         }
         formatted
     }
-    let is_today = full.starts_with("Today ")
-    let is_yesterday = !is_today && full.starts_with("Yesterday ")
+    let is_today = full.starts_with("Today ") || full.starts_with("Today,")
+    let is_yesterday = !is_today && (full.starts_with("Yesterday ") || full.starts_with("Yesterday,"))
     let day = if is_today {
         "Today"
     } else if is_yesterday {
@@ -39,7 +40,7 @@ pub fn list_date_to_width_with_cached<M>(
         cp.core.format_date_ns_with_offset(ts_ns, ts_off)
     }
     if measure(mut ctx, day.clone()) <= width {
-        let absolute = if cached_full.is_empty() && !is_today && !is_yesterday {
+        let absolute = if !has_cached && !is_today && !is_yesterday {
             full
         } else {
             cp.core.format_finder_date_ns_with_offset(ts_ns, 0i64, ts_off, ts_off)
@@ -63,7 +64,7 @@ pub fn list_date_to_width_with_cached<M>(
             ""
         }
     }
-    let absolute = if cached_full.is_empty() && !is_today && !is_yesterday {
+    let absolute = if !has_cached && !is_today && !is_yesterday {
         full
     } else {
         cp.core.format_finder_date_ns_with_offset(ts_ns, 0i64, ts_off, ts_off)

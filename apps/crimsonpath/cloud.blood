@@ -20,6 +20,7 @@ pub const CLOUD_WAKE_COLMETA: i32 = 256
 extern service CpCloud {
     fn init() -> i32 = "cp_cloud_init"
     fn poll_wake() -> i32 = "cp_cloud_poll_wake"
+    fn rearm_wake(bits: i32) -> i32 = "cp_cloud_rearm_wake"
     fn is_dataless(path: [u8]) -> i32 = "cp_cloud_is_dataless"
 
     fn list_start(gen: u64, dir: [u8], show_hidden: i32) -> i32 = "cp_cloud_list_start"
@@ -214,7 +215,6 @@ pub struct CloudRuntime {
     pub meta_inflight_gen: u64 = 0u64
     pub meta_pane_idx: u64 = 0u64
     pub meta_paths: Vec<str> = []
-    pub meta_received_max: u64 = 0u64
     pub pending_meta_start: Option<u64> = .None
 
     pub thumb_gen: u64 = 0u64
@@ -500,6 +500,9 @@ pub fn cloud_upload_image_bounded(
 }
 
 pub fn cloud_invalidate_path_icons(mut s: AppState, paths: Vec<str>) {
+    if !paths.is_empty() {
+        s.cloud.last_art_scan_sig = ""
+    }
     for p in paths {
         let ik = "cicon:${p}"
         let tk = "thumb:${p}"
@@ -512,6 +515,7 @@ pub fn cloud_invalidate_path_icons(mut s: AppState, paths: Vec<str>) {
 }
 
 pub fn cloud_invalidate_all_custom_icons(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    s.cloud.last_art_scan_sig = ""
     for key in s.image_ids.keys() {
         if key.starts_with("cicon:") {
             if s.image_ids.remove(key.clone()) is .Some(id) {
@@ -1282,12 +1286,16 @@ pub fn flush_cloud_runtime(
     if s.cloud.list_inflight_gen != 0u64 && (wake & CLOUD_WAKE_LIST) != 0 {
         let lbuf = std.Vec.zeroed_u8(65536u64)
         let loops: u64 = 0u64
+        let list_more_pending = false
         while loops < 16u64 {
             loops += 1u64
             let out_gen: u64 = 0u64
             let out_more: i32 = 0
             let rc = CpCloud.list_poll(mut out_gen, mut out_more, mut lbuf.view_of_mut())
-            if rc == 0 { break }
+            if rc == 0 {
+                list_more_pending = false
+                break
+            }
             if out_gen != s.cloud.list_inflight_gen { continue }
             let target_dir = s.cloud.list_target_dir.clone()
             let pane_idx = s.cloud.list_pane_idx
@@ -1304,8 +1312,13 @@ pub fn flush_cloud_runtime(
                 let done_entries = std.mem.take(mut s.cloud.list_accum)
                 finalize_async_dir_list(mut s, pane_idx, target_dir, move done_entries)
                 visual = true
+                list_more_pending = false
                 break
             }
+            list_more_pending = true
+        }
+        if list_more_pending && s.cloud.list_inflight_gen != 0u64 {
+            let _ = CpCloud.rearm_wake(CLOUD_WAKE_LIST)
         }
     }
 
@@ -1333,7 +1346,6 @@ pub fn flush_cloud_runtime(
             s.cloud.meta_inflight_gen = s.cloud.meta_gen
             s.cloud.meta_pane_idx = pane_idx
             s.cloud.meta_paths = paths.clone()
-            s.cloud.meta_received_max = 0u64
             let joined = std.text.join(paths, "\n")
             let pb = std.bytes.of_str(joined)
             let is_cd = if is_cloud_location(s.panes[pane_idx].path) { 1 } else { 0 }
@@ -1346,10 +1358,12 @@ pub fn flush_cloud_runtime(
         let mbuf = std.Vec.zeroed_u8(65536u64)
         let meta_done = false
         let meta_pidx = s.cloud.meta_pane_idx
+        let meta_batches: u64 = 0u64
         for _ in 0u64..4u64 {
             let out_gen: u64 = 0u64
             let rc = CpCloud.meta_poll(mut out_gen, mut mbuf.view_of_mut())
             if rc == 0 { break }
+            meta_batches += 1u64
             if out_gen != s.cloud.meta_inflight_gen { continue }
             if rc < 0 {
                 s.cloud.meta_inflight_gen = 0u64
@@ -1368,9 +1382,6 @@ pub fn flush_cloud_runtime(
                 let ei_opt: Option<u64> = try std.num.parse_u64(cols[0])
                 let .Some(ei) = ei_opt else { continue }
                 if ei >= s.cloud.meta_paths.len() { continue }
-                if ei + 1u64 > s.cloud.meta_received_max {
-                    s.cloud.meta_received_max = ei + 1u64
-                }
                 let target_path = s.cloud.meta_paths[ei]
                 // Find entry (usually at index ei, fallback scan if sorted/changed)
                 let match_ix: Option<u64> = if ei < s.panes[pidx].entries.len() && s.panes[pidx].entries[ei].path == target_path {
@@ -1459,6 +1470,8 @@ pub fn flush_cloud_runtime(
         // Snapshot enriched direct entries once metadata completes, not after each batch.
         if meta_done && meta_pidx < s.panes.len() {
             cloud_dir_cache_store(mut s, s.panes[meta_pidx].path, s.settings.show_hidden, s.panes[meta_pidx].entries)
+        } else if meta_batches >= 4u64 && s.cloud.meta_inflight_gen != 0u64 {
+            let _ = CpCloud.rearm_wake(CLOUD_WAKE_META)
         }
     }
 
@@ -1586,24 +1599,127 @@ pub fn flush_cloud_runtime(
         }
     }
 
-    // 9b. Share a frame budget across visible panes only, with the active pane first,
+    // 9b. Share a frame budget across visible panes only, skipping unchanged idle turns,
     // bounded by live cache room so we never evict-and-reload live visible images.
     if s.active_tab == .Folder {
-        let (entry_room, byte_room) = mem_live_image_room(s)
-        if entry_room > 0u64 || byte_room >= 16384u64 {
-            let icon_budget: u64 = 12u64
-            let thumb_budget: u64 = 12u64
-            let visible_panes = active_pane_count(s)
-            let active = s.active_pane_idx
-            if active < visible_panes {
-                queue_visible_async_thumbs_and_icons(mut s, active, mut icon_budget, mut thumb_budget, mut entry_room, mut byte_room)
-            }
-            for pi in 0u64..visible_panes {
-                if pi != s.active_pane_idx {
-                    queue_visible_async_thumbs_and_icons(mut s, pi, mut icon_budget, mut thumb_budget, mut entry_room, mut byte_room)
+        let visible_panes = active_pane_count(s)
+        let art_sig = std.bytes.Bytes.with_capacity(256u64)
+        art_sig.push_u64(visible_panes)
+        art_sig.push_byte(':')
+        art_sig.push_u64(s.active_pane_idx)
+        art_sig.push_byte(':')
+        art_sig.push_i64(s.win_w.to_i64())
+        art_sig.push_byte('x')
+        art_sig.push_i64(s.win_h.to_i64())
+        art_sig.push_byte(':')
+        art_sig.push_i64((mem_clamp_backing_scale(s.win_scale) * 100.0).to_i64())
+        art_sig.push_byte(':')
+        art_sig.push_str(match s.settings.icon_scale { .Small => "S", .Medium => "M", .Large => "L" })
+        art_sig.push_byte(':')
+        art_sig.push_str(cp.core.LayoutKind.label(s.layout_kind))
+        art_sig.push_byte(':')
+        art_sig.push_i64(s.mem_cache.pressure_level.to_i64())
+        art_sig.push_byte(':')
+        art_sig.push_u64(s.image_ids.len())
+        art_sig.push_byte(':')
+        art_sig.push_u64(s.image_failed.len())
+        art_sig.push_byte(':')
+        art_sig.push_u64(s.cloud.thumbs_requested.len() + s.cloud.icons_requested.len())
+        if s.inspector_open {
+            art_sig.push_str("|I:")
+            art_sig.push_str(s.inspector_path)
+            art_sig.push_byte(':')
+            art_sig.push_str(if s.cloud.inspector_preview_key.is_empty() && s.inspector_text.is_empty() { "1" } else { "0" })
+            if s.active_pane_idx < s.panes.len() {
+                let sel = s.panes[s.active_pane_idx].selected_paths
+                art_sig.push_byte(':')
+                art_sig.push_u64(sel.len())
+                let cap = std.num.min(2u64, sel.len())
+                for si in 0u64..cap {
+                    art_sig.push_byte(',')
+                    art_sig.push_str(sel[si])
                 }
             }
-            queue_inspector_icons_if_needed(mut s, mut icon_budget, mut entry_room, mut byte_room)
+        }
+        for pi in 0u64..visible_panes {
+            let p = s.panes[pi]
+            art_sig.push_byte('|')
+            art_sig.push_str(p.path)
+            art_sig.push_byte(':')
+            art_sig.push_str(cp.core.ViewMode.label(p.view_mode))
+            art_sig.push_byte(':')
+            art_sig.push_str(cp.core.SortKey.label(p.sort_key))
+            art_sig.push_str(if p.sort_asc { "A" } else { "D" })
+            art_sig.push_byte(':')
+            art_sig.push_u64(p.entries.len())
+            art_sig.push_byte(':')
+            art_sig.push_u64(p.expanded_dirs.len())
+            art_sig.push_byte(':')
+            art_sig.push_i64(p.scroll_y.to_i64())
+            art_sig.push_byte(':')
+            art_sig.push_str(p.filter_text)
+        }
+        let sig_str = art_sig.to_str() ?? ""
+        if sig_str != s.cloud.last_art_scan_sig || visual {
+            let (entry_room, byte_room) = mem_live_image_room(s)
+            if entry_room > 0u64 || byte_room >= 16384u64 {
+                let icon_budget: u64 = 12u64
+                let thumb_budget: u64 = 12u64
+                let active = s.active_pane_idx
+                if active < visible_panes {
+                    queue_visible_async_thumbs_and_icons(mut s, active, mut icon_budget, mut thumb_budget, mut entry_room, mut byte_room)
+                }
+                for pi in 0u64..visible_panes {
+                    if pi != s.active_pane_idx {
+                        queue_visible_async_thumbs_and_icons(mut s, pi, mut icon_budget, mut thumb_budget, mut entry_room, mut byte_room)
+                    }
+                }
+                queue_inspector_icons_if_needed(mut s, mut icon_budget, mut entry_room, mut byte_room)
+                // Only cache scan signature once nothing needed queueing so settled idle turns skip scanning.
+                if icon_budget == 12u64 && thumb_budget == 12u64 {
+                    s.cloud.last_art_scan_sig = sig_str
+                } else {
+                    s.cloud.last_art_scan_sig = ""
+                }
+            } else {
+                s.cloud.last_art_scan_sig = sig_str
+            }
+        }
+    } else if s.active_tab is .Workspace(wid) {
+        if workspace_by_id(s, wid) is .Some(ws) {
+            let (entry_room, byte_room) = mem_live_image_room(s)
+            let scale = mem_clamp_backing_scale(s.win_scale)
+            let desired_thumb = mem_bucket_pixel_dim(120.0 * scale, MEM_THUMB_MAX_DIM)
+            let thumb_budget: u64 = 12u64
+            for item in ws.items {
+                if thumb_budget == 0u64 { break }
+                if !item.is_dir && item.category == .Image && item.path.starts_with("/") {
+                    let tkey = "thumb:${item.path}"
+                    if s.image_failed.contains_str(tkey) { continue }
+                    let pending_px = cloud_pending_thumb_px(s, tkey)
+                    if pending_px >= desired_thumb || cloud_cached_thumb_satisfies(s, tkey, desired_thumb) { continue }
+                    let has_slot = pending_px > 0u32 || s.image_ids.contains_str(tkey)
+                    let pending_bytes = if pending_px > 0u32 { mem_estimate_image_bytes(pending_px, pending_px) } else { 0u64 }
+                    let reserved = std.num.max(pending_bytes, cloud_current_key_bytes(s, tkey))
+                    let req_bytes = mem_estimate_image_bytes(desired_thumb, desired_thumb)
+                    let extra_bytes = if req_bytes > reserved { req_bytes - reserved } else { 0u64 }
+                    if (!has_slot && entry_room == 0u64) || byte_room < extra_bytes { continue }
+                    let kb = std.bytes.of_str(tkey)
+                    let pb = std.bytes.of_str(item.path)
+                    let id = s.cloud.thumb_request_seq + 1u64
+                    if CpCloud.thumb_request(s.cloud.thumb_gen, id, kb.view_of(), pb.view_of(), desired_thumb, scale) > 0 {
+                        s.cloud.thumb_request_seq = id
+                        let requests = s.cloud.thumbs_requested.remove(tkey) ?? []
+                        requests.push((id, desired_thumb))
+                        s.cloud.thumbs_requested.insert(tkey, requests)
+                        thumb_budget -= 1u64
+                        if !has_slot { entry_room -= 1u64 }
+                        byte_room -= extra_bytes
+                    } else {
+                        thumb_budget = 0u64
+                    }
+                }
+            }
         }
     }
 

@@ -409,6 +409,7 @@ pub fn list_cols_toggle_column(mut s: AppState, col: ListColId) needs { std.sys.
     // If a lazy column was just enabled, trigger fresh lazy scheduling on next flush
     if ListColId.lazy_bit(col) != 0u32 {
         s.list_cols.colmeta_inflight_gen = 0u64
+        s.list_cols.colmeta_last_scan_sig = ""
     }
 }
 
@@ -553,6 +554,7 @@ pub fn list_cols_on_memory_pressure(mut s: AppState, aggressive: bool) {
             }
         }
         s.list_cols.meta_order = kept
+        s.list_cols.colmeta_last_scan_sig = ""
     }
 }
 
@@ -1266,17 +1268,29 @@ priv fn lc_parse_i64(raw: str) -> i64 {
 // ---------- Native Runtime Flush (called from flush_cloud_runtime) ----------
 
 priv fn list_cols_scan_sig(s: AppState, mask: u32) -> str {
-    let out = std.bytes.Bytes.with_capacity(96u64)
+    let out = std.bytes.Bytes.with_capacity(160u64)
     out.push_u64(mask.to_u64())
     out.push_byte('|')
     out.push_u64(s.active_pane_idx)
+    out.push_byte(':')
+    out.push_i64(s.win_w.to_i64())
+    out.push_byte('x')
+    out.push_i64(s.win_h.to_i64())
+    out.push_str(if s.inspector_open { "I" } else { "i" })
     let cnt = active_pane_count(s)
     for pi in 0u64..cnt {
         let p = s.panes[pi]
         out.push_byte('|')
         out.push_str(p.path)
         out.push_byte(':')
+        out.push_str(cp.core.ViewMode.label(p.view_mode))
+        out.push_byte(':')
+        out.push_str(cp.core.SortKey.label(p.sort_key))
+        out.push_str(if p.sort_asc { "A" } else { "D" })
+        out.push_byte(':')
         out.push_u64(p.entries.len())
+        out.push_byte(':')
+        out.push_u64(p.expanded_dirs.len())
         out.push_byte(':')
         out.push_i64(p.scroll_y.to_i64())
         out.push_byte(':')
@@ -1315,12 +1329,16 @@ pub fn list_cols_flush_runtime_with_wake(mut s: AppState, now_ns: i64, wake: i32
     if s.list_cols.expand_inflight_gen != 0u64 && (wake & CLOUD_WAKE_EXPAND) != 0 {
         let ebuf = std.Vec.zeroed_u8(65536u64)
         let loops: u64 = 0u64
+        let expand_more_pending = false
         while loops < 16u64 {
             loops += 1u64
             let out_gen: u64 = 0u64
             let out_more: i32 = 0
             let rc = CpCloud.expand_poll(mut out_gen, mut out_more, mut ebuf.view_of_mut())
-            if rc == 0 { break }
+            if rc == 0 {
+                expand_more_pending = false
+                break
+            }
             if out_gen != s.list_cols.expand_inflight_gen { continue }
             let target_dir = s.list_cols.expand_target_path.clone()
             let pane_idx = s.list_cols.expand_pane_idx
@@ -1334,8 +1352,13 @@ pub fn list_cols_flush_runtime_with_wake(mut s: AppState, now_ns: i64, wake: i32
                 let done_kids = std.mem.take(mut s.list_cols.expand_accum)
                 list_cols_splice_expanded_children(mut s, pane_idx, target_dir, move done_kids)
                 visual = true
+                expand_more_pending = false
                 break
             }
+            expand_more_pending = true
+        }
+        if expand_more_pending && s.list_cols.expand_inflight_gen != 0u64 {
+            let _ = CpCloud.rearm_wake(CLOUD_WAKE_EXPAND)
         }
     }
 
@@ -1346,7 +1369,6 @@ pub fn list_cols_flush_runtime_with_wake(mut s: AppState, now_ns: i64, wake: i32
         if visible_lazy != 0u32 {
             let scan_sig = list_cols_scan_sig(s, visible_lazy)
             if scan_sig != s.list_cols.colmeta_last_scan_sig {
-                s.list_cols.colmeta_last_scan_sig = scan_sig
                 let (needed_paths, needed_mask) = list_cols_collect_needed_lazy_paths(s, active_pi)
                 if needed_paths.len() < 96u64 {
                     let vis_panes = active_pane_count(s)
@@ -1361,6 +1383,8 @@ pub fn list_cols_flush_runtime_with_wake(mut s: AppState, now_ns: i64, wake: i32
                     }
                 }
                 if needed_mask != 0u32 && !needed_paths.is_empty() {
+                    let saturated = needed_paths.len() >= 96u64
+                    s.list_cols.colmeta_last_scan_sig = if saturated { "" } else { scan_sig }
                     s.list_cols.colmeta_gen += 1u64
                     s.list_cols.colmeta_inflight_gen = s.list_cols.colmeta_gen
                     s.list_cols.colmeta_inflight_mask = needed_mask
@@ -1373,6 +1397,8 @@ pub fn list_cols_flush_runtime_with_wake(mut s: AppState, now_ns: i64, wake: i32
                     let joined = std.text.join(needed_paths, "\n")
                     let pb = std.bytes.of_str(joined)
                     let _ = CpCloud.colmeta_start(s.list_cols.colmeta_gen, needed_mask, pb.view_of())
+                } else {
+                    s.list_cols.colmeta_last_scan_sig = scan_sig
                 }
             }
         }
@@ -1384,10 +1410,12 @@ pub fn list_cols_flush_runtime_with_wake(mut s: AppState, now_ns: i64, wake: i32
         let received_any = false
         let colmeta_done = false
         let highest_idx: u64 = 0u64
+        let colmeta_batches: u64 = 0u64
         for _ in 0u64..4u64 {
             let out_gen: u64 = 0u64
             let rc = CpCloud.colmeta_poll(mut out_gen, mut cbuf.view_of_mut())
             if rc == 0 { break }
+            colmeta_batches += 1u64
             if out_gen != s.list_cols.colmeta_inflight_gen { continue }
             if rc < 0 {
                 colmeta_done = true
@@ -1455,6 +1483,8 @@ pub fn list_cols_flush_runtime_with_wake(mut s: AppState, now_ns: i64, wake: i32
         if colmeta_done || (received_any && highest_idx >= s.list_cols.colmeta_inflight_paths.len()) {
             s.list_cols.colmeta_inflight_gen = 0u64
             s.list_cols.colmeta_inflight_paths.clear()
+        } else if colmeta_batches >= 4u64 && s.list_cols.colmeta_inflight_gen != 0u64 {
+            let _ = CpCloud.rearm_wake(CLOUD_WAKE_COLMETA)
         }
     }
 

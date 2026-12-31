@@ -481,10 +481,6 @@ static int views_compute_folder_stats(
                 if (fstatat(dirfd(dp), name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
                     continue;
                 }
-                // Prune massive dev/build trees when walking subdirectories
-                if (views_is_heavy_build_dir_name(name)) {
-                    continue;
-                }
 
                 BOOL visibleHere = (showHidden != 0) || !isHidden;
 
@@ -510,6 +506,10 @@ static int views_compute_folder_stats(
                     }
                     // Never descend into TCC-guarded library bundles or .Trash
                     if (views_is_tcc_package_name(name)) {
+                        continue;
+                    }
+                    // Prune massive dev/build trees when walking subdirectories
+                    if (views_is_heavy_build_dir_name(name)) {
                         continue;
                     }
 

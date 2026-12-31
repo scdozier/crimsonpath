@@ -1306,16 +1306,17 @@ pub fn ai_drain_worker(
 ) -> bool {
     let changed = false
     if s.ai_scan_pending {
-        s.ai_scan_pending = false
-        let _ = req_sink.try_send(AiBgReq {
+        if req_sink.try_send(AiBgReq {
             gen: s.ai_scan_gen,
             home: s.home_dir.clone(),
             workspaces: s.workspaces.clone(),
             favorites: s.settings.favorites.clone(),
             period: s.ai_snapshot.period,
             now_ns: s.now_ns,
-        })
-        changed = true
+        }) is .Ok(_) {
+            s.ai_scan_pending = false
+            changed = true
+        }
     }
     loop {
         match res_ch.try_recv() {
@@ -3225,10 +3226,12 @@ pub fn flush_pending_macos_ops(
     if s.settings_dirty_due_ns > 0i64 && now_ns >= s.settings_dirty_due_ns {
         s.settings_dirty_due_ns = 0i64
         persist_settings(s)
+        any_visual_update = true
     }
     if s.session_dirty_due_ns > 0i64 && now_ns >= s.session_dirty_due_ns {
         s.session_dirty_due_ns = 0i64
         session_save(mut s)
+        any_visual_update = true
     }
 
     let md_now = s.active_tab == .MarkdownDoc

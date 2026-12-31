@@ -1069,22 +1069,36 @@ pub fn context_collect_hit_rects(s: AppState, scene: ui.Scene<AppMsg>) -> Vec<Co
 }
 
 priv fn context_window_sig(s: AppState) -> str {
-    let out = std.bytes.Bytes.with_capacity(128u64)
+    let out = std.bytes.Bytes.with_capacity(256u64)
     out.push_i64(s.win_w.to_i64())
     out.push_byte('x')
     out.push_i64(s.win_h.to_i64())
     out.push_byte('|')
     out.push_i64(s.sidebar_w.to_i64())
     out.push_str(if s.settings.sidebar_hidden { "H" } else { "V" })
-    out.push_u64(s.settings.favorites.len())
+    out.push_str(if s.settings.show_hidden { "1" } else { "0" })
+    out.push_str(match s.settings.icon_scale { .Small => "S", .Medium => "M", .Large => "L" })
+    out.push_i64((s.settings.text_scale * 100.0).to_i64())
+    for fav in s.settings.favorites {
+        out.push_byte(',')
+        out.push_str(fav)
+    }
     out.push_byte(':')
     out.push_u64(s.settings.collapsed_sections.len())
     out.push_byte(':')
-    out.push_u64(s.workspaces.len())
+    for ws in s.workspaces {
+        out.push_u64(ws.id)
+        out.push_byte(',')
+    }
     out.push_byte(':')
     out.push_u64(s.places.volumes.len())
     out.push_byte('|')
     out.push_u64(active_tab_uid(s))
+    if find_window_idx(s, s.win_mgr.active_win) is .Some(wi) {
+        out.push_byte(':')
+        out.push_u64(s.win_mgr.windows[wi].tabs.len())
+    }
+    out.push_str(if s.win_mgr.always_show_tab_bar { "T" } else { "t" })
     out.push_str(if s.active_tab == .Folder { "F" } else { "O" })
     out.push_str(cp.core.LayoutKind.label(s.layout_kind))
     out.push_i64((s.splitter_ratio * 100.0).to_i64())
@@ -1098,6 +1112,9 @@ priv fn context_window_sig(s: AppState) -> str {
         out.push_byte(':')
         out.push_str(cp.core.ViewMode.label(p.view_mode))
         out.push_byte(':')
+        out.push_str(cp.core.SortKey.label(p.sort_key))
+        out.push_str(if p.sort_asc { "A" } else { "D" })
+        out.push_byte(':')
         out.push_u64(p.entries.len())
         out.push_byte(':')
         out.push_i64(p.scroll_y.to_i64())
@@ -1107,6 +1124,21 @@ priv fn context_window_sig(s: AppState) -> str {
         out.push_u64(p.expanded_dirs.len())
         out.push_byte(':')
         out.push_u64(p.collapsed_groups.len())
+        let vis = browser_pane_visible_indices(s, pi)
+        out.push_byte(':')
+        out.push_u64(vis.len())
+        if !vis.is_empty() {
+            let first_i = vis[0u64]
+            let last_i = vis[vis.len() - 1u64]
+            if first_i < p.entries.len() {
+                out.push_byte(':')
+                out.push_str(p.entries[first_i].path)
+            }
+            if last_i < p.entries.len() && last_i != first_i {
+                out.push_byte(':')
+                out.push_str(p.entries[last_i].path)
+            }
+        }
     }
     out.to_str() ?? ""
 }

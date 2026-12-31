@@ -831,8 +831,17 @@ pub fn editor_discard_draft_unchecked(mut s: AppState) needs { std.sys.Fs } {
 
 // ---------- Core Open / Edit / Save with Full Data-Loss Guards ----------
 
+priv fn editor_first_diff_byte(a: str, b: str) -> u64 {
+    let lim = std.num.min(a.len(), b.len())
+    let i: u64 = 0u64
+    while i < lim && a.byte(i) == b.byte(i) {
+        i += 1u64
+    }
+    i
+}
+
 pub fn editor_set_text_edited(mut s: AppState, move next_text: str) needs { std.sys.Fs } {
-    s.editor.lex_edit_hint_byte = .Some(s.md_cursor)
+    s.editor.lex_edit_hint_byte = .Some(editor_first_diff_byte(s.md_text, next_text))
     s.md_text = move next_text
     s.md_dirty = if s.editor.is_draft { !s.md_text.is_empty() } else { s.md_text != s.md_saved_text }
     s.md_doc_rev += 1u64
@@ -1501,7 +1510,8 @@ pub fn update_editor_msg(mut s: AppState, move msg: EditorMsg) needs { std.sys.F
         }
         .PreviewScroll(dy) => {
             if std.f32.is_finite(dy) {
-                s.editor.preview_scroll_y = std.num.max(0.0, s.editor.preview_scroll_y + dy)
+                let max_scroll = md_preview_max_scroll(s)
+                s.editor.preview_scroll_y = std.num.clamp(s.editor.preview_scroll_y + dy, 0.0, max_scroll)
             }
         }
         .ToggleTree => {
@@ -1527,12 +1537,14 @@ pub fn update_editor_msg(mut s: AppState, move msg: EditorMsg) needs { std.sys.F
     }
 }
 
-pub fn flush_editor_macos_ops(mut s: AppState) -> bool needs { std.sys.Fs, CpMacOs, CpSafeSave } {
+pub fn flush_editor_macos_ops(mut s: AppState) -> bool needs { std.sys.Fs, std.sys.Clock, CpMacOs, CpSafeSave } {
     let updated = false
 
-    if s.editor.is_draft && s.editor.draft_autosave_due_ns > 0i64 && s.now_ns >= s.editor.draft_autosave_due_ns {
+    let now_ns = std.time.wall_ns()
+    if s.editor.is_draft && s.editor.draft_autosave_due_ns > 0i64 && now_ns >= s.editor.draft_autosave_due_ns {
         s.editor.draft_autosave_due_ns = 0i64
         editor_autosave_draft(s)
+        updated = true
     }
 
     if editor_flush_pending_safe_save(mut s) {

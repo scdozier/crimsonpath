@@ -279,6 +279,23 @@ priv fn md_preview_draw_properties(s: AppState, doc: MdParsedDoc, col_w: f32, mu
     }
 }
 
+pub fn md_preview_max_scroll(s: AppState) -> f32 {
+    if !s.editor.parsed_md_valid || s.editor.parsed_md_doc.blocks.len() <= 40u64 {
+        return 0.0
+    }
+    let doc = s.editor.parsed_md_doc
+    let col_w = md_lane_width(s)
+    let total_h: f32 = 0.0
+    if !doc.props.is_empty() {
+        total_h += if s.md_props_expanded { 46.0 + doc.props.len().to_f32() * 24.0 } else { 46.0 }
+    }
+    for i in 0u64..doc.blocks.len() {
+        total_h += md_estimate_block_height(doc.blocks[i], col_w)
+    }
+    let vh = std.num.max(160.0, editor_viewport_height(s))
+    std.num.max(0.0, total_h - vh)
+}
+
 priv fn md_preview(s: AppState, doc: MdParsedDoc, mut v: ui.View<AppMsg>) {
     let surface = v.style(ui.Style { bg: .Some(s.theme.canvas_bg) })
     let col_w = md_lane_width(s)

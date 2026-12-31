@@ -454,9 +454,9 @@ int32_t cp_macos_memory_init(void) {
             int32_t aggressive = (level >= 2) ? 1 : 0;
             cp_macos_clear_bundle_size_cache(aggressive);
             cp_views_trim_cache(aggressive);
-            cp_md_trim_caches(aggressive);
             cp_cloud_on_memory_pressure();
             dispatch_async(dispatch_get_main_queue(), ^{
+                cp_md_trim_caches(aggressive);
                 purge_all_idle_back_surfaces();
             });
             malloc_zone_pressure_relief(NULL, 0);

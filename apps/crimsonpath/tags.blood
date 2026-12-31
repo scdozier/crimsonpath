@@ -492,6 +492,7 @@ priv fn tags_read_disk(path: str) -> Option<Vec<str>> needs { CpTags } {
 priv fn tags_reconcile_on_path(mut s: AppState, path: str, disk: Option<Vec<str>>) needs { std.sys.Fs } {
     let .Some(names) = disk else { return }
     store_set_tags(s.db_path, path, names)
+    s.db_tags_cache = .None
     tags_update_live_entries(mut s, path, names)
 }
 
@@ -664,6 +665,7 @@ pub fn tags_update_live_entries(mut s: AppState, path: str, next_tags: Vec<str>)
     updated.tags = next_tags.clone()
     list_cols_meta_put(mut s, path, move updated)
     let _ = s.list_cols.colmeta_requested_mask.remove(path)
+    s.list_cols.colmeta_last_scan_sig = ""
     if s.list_cols.colmeta_inflight_gen != 0u64 {
         s.list_cols.colmeta_gen += 1u64
         s.list_cols.colmeta_inflight_gen = 0u64

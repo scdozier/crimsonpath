@@ -157,4 +157,8 @@ test "list_date_to_width_with_cached reuses preformatted date when wide and degr
     let medium = list_date_to_width_with_cached(ts, "Today at 9:20 AM", now, tz, 8.0, mut dummy, scalar_test_width)
     assert medium.text == "Today"
     assert !medium.tooltip.is_empty()
+
+    // Placeholder "--" must not suppress formatting when a real timestamp is present.
+    let placeholder = list_date_to_width_with_cached(ts, "--", now, tz, 40.0, mut dummy, scalar_test_width)
+    assert placeholder.text != "--" && !placeholder.text.is_empty()
 }

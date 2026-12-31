@@ -952,20 +952,32 @@ pub fn drag_prune_closed_window(mut s: AppState, cg_wid: i32) {
 }
 
 priv fn drag_window_state_sig(s: AppState, wi: u64) -> str {
-    let out = std.bytes.Bytes.with_capacity(160u64)
+    let out = std.bytes.Bytes.with_capacity(256u64)
     out.push_i64(s.win_w.to_i64())
     out.push_byte('x')
     out.push_i64(s.win_h.to_i64())
     out.push_byte('|')
     out.push_i64(s.sidebar_w.to_i64())
     out.push_str(if s.settings.sidebar_hidden { "H" } else { "V" })
-    out.push_u64(s.settings.favorites.len())
+    out.push_str(if s.settings.show_hidden { "1" } else { "0" })
+    out.push_str(match s.settings.icon_scale { .Small => "S", .Medium => "M", .Large => "L" })
+    out.push_i64((s.settings.text_scale * 100.0).to_i64())
+    for fav in s.settings.favorites {
+        out.push_byte(',')
+        out.push_str(fav)
+    }
     out.push_byte(':')
     out.push_u64(s.settings.collapsed_sections.len())
     out.push_byte(':')
-    out.push_u64(s.places.volumes.len())
+    for vol in s.places.volumes {
+        out.push_str(vol.path)
+        out.push_byte(',')
+    }
     out.push_byte(':')
-    out.push_u64(s.places.cloud_drives.len())
+    for cd in s.places.cloud_drives {
+        out.push_str(cd.path)
+        out.push_byte(',')
+    }
     out.push_byte('|')
     out.push_u64(active_tab_uid(s))
     out.push_byte(':')
@@ -988,6 +1000,9 @@ priv fn drag_window_state_sig(s: AppState, wi: u64) -> str {
         out.push_byte(':')
         out.push_str(cp.core.ViewMode.label(p.view_mode))
         out.push_byte(':')
+        out.push_str(cp.core.SortKey.label(p.sort_key))
+        out.push_str(if p.sort_asc { "A" } else { "D" })
+        out.push_byte(':')
         out.push_u64(p.entries.len())
         out.push_byte(':')
         out.push_i64(p.scroll_y.to_i64())
@@ -998,6 +1013,21 @@ priv fn drag_window_state_sig(s: AppState, wi: u64) -> str {
         out.push_u64(p.expanded_dirs.len())
         out.push_byte(':')
         out.push_u64(p.collapsed_groups.len())
+        let vis = browser_pane_visible_indices(s, pi)
+        out.push_byte(':')
+        out.push_u64(vis.len())
+        if !vis.is_empty() {
+            let first_i = vis[0u64]
+            let last_i = vis[vis.len() - 1u64]
+            if first_i < p.entries.len() {
+                out.push_byte(':')
+                out.push_str(p.entries[first_i].path)
+            }
+            if last_i < p.entries.len() && last_i != first_i {
+                out.push_byte(':')
+                out.push_str(p.entries[last_i].path)
+            }
+        }
     }
     out.to_str() ?? ""
 }
@@ -1025,7 +1055,9 @@ pub fn drag_sync_all_windows(mut state: AppState, mut r: ui.app.Runner<WinId, Ap
         if move leased is .Some(lw) {
             let payload = drag_collect_window_targets(state, lw.session.scene)
             r.restore_slot(slot, move lw)
-            state.drag.last_state_sig.insert(cg_wid, state_sig)
+            if !payload.is_empty() || state.active_tab != .Folder {
+                state.drag.last_state_sig.insert(cg_wid, state_sig)
+            }
             let prev = state.drag.last_synced_sig.lookup(cg_wid) ?? ""
             if prev != payload {
                 let bytes = std.bytes.of_str(payload)

@@ -986,3 +986,23 @@ test "active_pane_selected fast path and expanded-dir deduplication stay exact" 
     assert deduped.contains("/tmp/root/other.txt")
     assert !deduped.contains("/tmp/root/dir/child.txt")
 }
+
+test "image eviction skips other windows mdimg textures without starving active cache eviction" {
+    let s = AppState { win_w: 1360.0, win_h: 860.0 }
+    ensure_win_mgr_init(mut s)
+    let other_wid: WinId = .Window(42u64)
+    let other_key = "mdimg:${other_wid}:/tmp/other.png"
+    let local_key = "thumb:/tmp/local.png"
+    s.image_ids.insert(other_key.clone(), ui.ImageId { raw: 1u32 })
+    s.mem_cache.entry_bytes.insert(other_key.clone(), 4u64 * 1024u64 * 1024u64)
+    s.mem_cache.lru_order.insert(other_key.clone(), 1u64)
+    s.image_ids.insert(local_key.clone(), ui.ImageId { raw: 2u32 })
+    s.mem_cache.entry_bytes.insert(local_key.clone(), 4u64 * 1024u64 * 1024u64)
+    s.mem_cache.lru_order.insert(local_key.clone(), 2u64)
+    s.mem_cache.total_bytes = 8u64 * 1024u64 * 1024u64
+
+    let live: Map<str, bool> = Map.new()
+    let victims = mem_select_eviction_keys(s, live, 1, false)
+    assert !victims.contains(other_key)
+    assert victims.contains(local_key)
+}

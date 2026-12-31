@@ -511,6 +511,13 @@ int32_t cp_cloud_poll_wake(void) {
     return (int32_t)atomic_exchange(&g_wake_bits, 0u);
 }
 
+int32_t cp_cloud_rearm_wake(int32_t bits) {
+    if (bits > 0) {
+        cloud_signal_wake((uint32_t)bits);
+    }
+    return 1;
+}
+
 int32_t cp_cloud_is_dataless(const uint8_t *path_bytes, size_t path_len) {
     @autoreleasepool {
         NSString *path = cloud_nsstr(path_bytes, path_len);
@@ -528,7 +535,7 @@ static BOOL cloud_enumerate_dir_tsv(
     BOOL             wantHidden,
     _Atomic uint64_t *gen_atomic,
     uint64_t         gen,
-    NSMutableString *out,
+    NSMutableData   *out,
     BOOL            *outCanceled
 ) {
     if (outCanceled != NULL) *outCanceled = NO;
@@ -560,6 +567,7 @@ static BOOL cloud_enumerate_dir_tsv(
 
         char full[PATH_MAX];
         char nm_stack[PATH_MAX];
+        char lineBuf[PATH_MAX + 128];
         int iter = 0;
         BOOL gotAny = NO;
         BOOL canceled = NO;
@@ -742,15 +750,18 @@ static BOOL cloud_enumerate_dir_tsv(
                                | (is_hidden ? 4u : 0u)
                                | (is_dataless ? 8u : 0u);
 
-                NSString *nsName = [[NSString alloc] initWithBytes:nm_cstr length:nm_len encoding:NSUTF8StringEncoding];
-                if (nsName == nil) continue;
-                [out appendFormat:@"%u\t%llu\t%lld\t%lld\t%lld\t%@\n",
+                if (nm_len > (size_t)INT_MAX) continue;
+                int ln = snprintf(lineBuf, sizeof(lineBuf), "%u\t%llu\t%lld\t%lld\t%lld\t%.*s\n",
                     flags,
                     (unsigned long long)size_bytes,
                     (long long)mtime_ns,
                     (long long)birth_ns,
                     (long long)added_ns,
-                    nsName];
+                    (int)nm_len,
+                    nm_cstr);
+                if (ln > 0 && (size_t)ln < sizeof(lineBuf)) {
+                    [out appendBytes:lineBuf length:(size_t)ln];
+                }
             }
             if (canceled) break;
         }
@@ -771,6 +782,7 @@ static BOOL cloud_enumerate_dir_tsv(
     }
 
     char full[PATH_MAX];
+    char lineBuf[PATH_MAX + 128];
     struct dirent *de = NULL;
     int iter = 0;
     BOOL canceled = NO;
@@ -784,6 +796,7 @@ static BOOL cloud_enumerate_dir_tsv(
         if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) {
             continue;
         }
+        if (strchr(nm, '\n') != NULL || strchr(nm, '\t') != NULL) continue;
         int n = snprintf(full, sizeof(full), "%s/%s", cdir, nm);
         if (n <= 0 || (size_t)n >= sizeof(full)) continue;
 
@@ -817,16 +830,16 @@ static BOOL cloud_enumerate_dir_tsv(
                        | (is_hidden ? 4u : 0u)
                        | (is_dataless ? 8u : 0u);
 
-        NSString *nsName = [NSString stringWithUTF8String:nm];
-        if (nsName == nil) continue;
-        if ([nsName containsString:@"\n"] || [nsName containsString:@"\t"]) continue;
-        [out appendFormat:@"%u\t%llu\t%lld\t%lld\t%lld\t%@\n",
+        int ln = snprintf(lineBuf, sizeof(lineBuf), "%u\t%llu\t%lld\t%lld\t%lld\t%s\n",
             flags,
             (unsigned long long)size_bytes,
             (long long)mtime_ns,
             (long long)birth_ns,
             (long long)added_ns,
-            nsName];
+            nm);
+        if (ln > 0 && (size_t)ln < sizeof(lineBuf)) {
+            [out appendBytes:lineBuf length:(size_t)ln];
+        }
     }
     closedir(d);
 
@@ -849,7 +862,7 @@ int32_t cp_cloud_list_start(uint64_t gen, const uint8_t *dir_bytes, size_t dir_l
                 const char *cdir = [dirCopy fileSystemRepresentation];
                 if (cdir == NULL) return;
 
-                NSMutableString *out = [NSMutableString stringWithCapacity:8192u];
+                NSMutableData *out = [NSMutableData dataWithCapacity:8192u];
                 BOOL canceled = NO;
                 if (!cloud_enumerate_dir_tsv(cdir, wantHidden, &g_list_gen, gen, out, &canceled)) {
                     pthread_mutex_lock(&g_list_lock);
@@ -1311,12 +1324,16 @@ int32_t cp_cloud_watch_ubiquitous(const uint8_t *dir_bytes, size_t dir_len) {
                 NSMetadataQuery *oldQ = g_md_query;
                 g_md_query = nil;
                 g_md_scope_dir = want ? dirCopy : nil;
+                BOOL hadActive = (g_agg_active != 0u);
                 if (!want) {
                     g_agg_active = 0u;
                     g_agg_pct = 0u;
                     [g_live_updates removeAllObjects];
                 }
                 pthread_mutex_unlock(&g_live_lock);
+                if (!want && hadActive) {
+                    cloud_signal_wake(CLOUD_WAKE_LIVE_STATUS);
+                }
 
                 if (oldQ != nil) {
                     [[NSNotificationCenter defaultCenter] removeObserver:g_query_observer name:nil object:oldQ];
@@ -1376,7 +1393,11 @@ int32_t cp_cloud_poll_live_status(uint8_t *out_buf, size_t out_cap) {
             [joined appendBytes:"\n" length:1];
             [g_live_updates removeObjectAtIndex:0];
         }
+        BOOL hasMore = (g_live_updates.count > 0);
         pthread_mutex_unlock(&g_live_lock);
+        if (hasMore) {
+            cloud_signal_wake(CLOUD_WAKE_LIVE_STATUS);
+        }
         if (joined.length == 0 || joined.length > out_cap) return 0;
         memcpy(out_buf, joined.bytes, joined.length);
         return (int32_t)joined.length;
@@ -2468,7 +2489,7 @@ int32_t cp_cloud_expand_start(uint64_t gen, const uint8_t *dir_bytes, size_t dir
                 const char *cdir = [dirCopy fileSystemRepresentation];
                 if (cdir == NULL) return;
 
-                NSMutableString *out = [NSMutableString stringWithCapacity:4096u];
+                NSMutableData *out = [NSMutableData dataWithCapacity:4096u];
                 BOOL canceled = NO;
                 if (!cloud_enumerate_dir_tsv(cdir, wantHidden, &g_expand_gen, gen, out, &canceled)) {
                     pthread_mutex_lock(&g_expand_lock);

@@ -276,7 +276,7 @@ pub struct AppState {
     pub last_glass_sig: str = ""
     pub last_ctx_sig: Map<WinId, str> = Map.new()
     pub last_rename_visible: bool = false
-    pub last_drop_targets_win_count: u64 = 0u64
+    pub last_drop_targets_sig: str = ""
     pub last_md_active: bool = false
     pub last_tabs_menu_swap: i32 = -1
     pub last_tabs_menu_layout: i32 = -1

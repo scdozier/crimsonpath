@@ -379,7 +379,12 @@ pub fn update_settings_window_msg(mut s: AppState, move msg: SettingsWindowMsg) 
             s.settings_win.pending_select_tab = .Some(clamped)
         }
         .ClearCaches => {
-            mem_on_pressure(mut s, 2)
+            mem_on_pressure(mut s, 1)
+            list_cols_on_memory_pressure(mut s, true)
+            s.cloud.dir_cache.clear()
+            s.image_failed = Map.new()
+            s.db_tags_cache = .None
+            s.mem_cache.needs_native_trim_aggressive = true
             push_toast(mut s, "Cleared thumbnail & icon caches", false)
             s.win_mgr.dirty_all_windows = true
         }
@@ -635,10 +640,10 @@ pub fn settings_window_sync_native(
         s.settings_win.cg_wid = wid
         s.settings_win.last_sync_json = json
         s.settings_win.needs_sync = false
-    } else if s.settings_open && s.settings_win.needs_sync {
-        s.settings_win.needs_sync = false
+    } else if s.settings_open {
         let json = settings_build_native_json(s)
-        if json != s.settings_win.last_sync_json {
+        if s.settings_win.needs_sync || json != s.settings_win.last_sync_json {
+            s.settings_win.needs_sync = false
             let jb = std.bytes.of_str(json)
             let wid = CpSettings.sync(jb.view_of())
             s.settings_win.cg_wid = wid

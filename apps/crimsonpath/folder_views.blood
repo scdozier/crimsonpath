@@ -259,10 +259,13 @@ priv fn folder_views_pane_needs_stats(s: AppState, pane: PaneState, size_col_vis
 }
 
 priv fn folder_views_scan_sig(s: AppState, size_col_visible: bool) -> str {
-    let out = std.bytes.Bytes.with_capacity(128u64)
+    let out = std.bytes.Bytes.with_capacity(160u64)
     out.push_str(if s.active_tab == .Folder { "F" } else { "O" })
     out.push_str(if s.settings.show_hidden { "1" } else { "0" })
     out.push_str(if size_col_visible { "1" } else { "0" })
+    out.push_i64(s.win_w.to_i64())
+    out.push_byte('x')
+    out.push_i64(s.win_h.to_i64())
     let vis_panes = active_pane_count(s)
     out.push_u64(vis_panes)
     for pi in 0u64..vis_panes {
@@ -272,7 +275,12 @@ priv fn folder_views_scan_sig(s: AppState, size_col_visible: bool) -> str {
         out.push_byte(':')
         out.push_str(cp.core.ViewMode.label(p.view_mode))
         out.push_byte(':')
+        out.push_str(cp.core.SortKey.label(p.sort_key))
+        out.push_str(if p.sort_asc { "A" } else { "D" })
+        out.push_byte(':')
         out.push_u64(p.entries.len())
+        out.push_byte(':')
+        out.push_u64(p.expanded_dirs.len())
         out.push_byte(':')
         out.push_i64(p.scroll_y.to_i64())
         out.push_byte(':')
@@ -331,6 +339,9 @@ pub fn flush_folder_views_runtime(mut s: AppState) -> bool needs { CpViews } {
                 }
             }
             if !to_queue.is_empty() {
+                if to_queue.len() >= 64u64 {
+                    s.folder_views.last_scan_sig = ""
+                }
                 let joined = std.text.join(to_queue, "\n")
                 let pb = std.bytes.of_str(joined)
                 let hb = std.bytes.of_str(s.home_dir)

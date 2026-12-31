@@ -2511,7 +2511,7 @@ static void configure_window_materials(NSWindow *win, BOOL dark, CGFloat sidebar
         [(CpGlassObserver *)g_glass_appearance_observer ensureAppKvo];
     }
     if (win == nil || win.contentView == nil) return;
-        NSAppearance *ap = nil;
+    NSAppearance *ap = nil;
     if (g_glass_appearance_mode == 0) {
         if (win.appearance != nil) {
             win.appearance = nil;

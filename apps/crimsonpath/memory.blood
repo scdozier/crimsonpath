@@ -373,9 +373,11 @@ priv fn mem_select_eviction_keys_with_cap(
     pressure: i32,
     evict_non_live: bool,
 ) -> Vec<str> {
+    let active_win = s.win_mgr.active_win
     let evict: Vec<str> = []
     let kept: Vec<(str, u64, u64, bool)> = []
     let rem_bytes: u64 = 0u64
+    let other_win_count: u64 = 0u64
 
     for key in s.image_ids.keys() {
         let is_ring = key.starts_with("ring:")
@@ -383,6 +385,13 @@ priv fn mem_select_eviction_keys_with_cap(
         let is_shared_ext = key.starts_with("icon_ext:")
         let b = s.mem_cache.entry_bytes.lookup(key) ?? 16384u64
         let tick = s.mem_cache.lru_order.lookup(key) ?? 0u64
+
+        // Never select another open window's per-window texture for eviction via the active window's host.
+        if image_key_belongs_to_other_window(key, active_win) {
+            rem_bytes += b
+            other_win_count += 1u64
+            continue
+        }
 
         if evict_non_live && !is_live && (!is_shared_ext || pressure >= 2) {
             evict.push(key.clone())
@@ -392,7 +401,7 @@ priv fn mem_select_eviction_keys_with_cap(
         }
     }
 
-    let rem_count = kept.len()
+    let rem_count = kept.len() + other_win_count
     if rem_bytes <= max_bytes && rem_count <= max_entries {
         return evict
     }
@@ -728,6 +737,7 @@ pub fn mem_on_pressure(mut s: AppState, level: i32) {
         s.db_tags_cache = .None
         s.mem_cache.needs_native_trim_aggressive = true
     }
+    s.cloud.last_art_scan_sig = ""
     s.mem_cache.needs_trim = true
     s.mem_cache.needs_malloc_trim = true
     s.mem_cache.needs_scene_trim = true

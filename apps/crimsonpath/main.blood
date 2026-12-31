@@ -568,12 +568,17 @@ priv fn drain_macos_bridge_events(
 }
 
 priv fn sync_watches(mut s: AppState, mut watched: str) needs { CpMacOs } {
-    let sig_b = std.bytes.Bytes.with_capacity(128u64)
+    let sig_b = std.bytes.Bytes.with_capacity(160u64)
     if s.win_mgr.initialized {
         for w in s.win_mgr.windows {
             if w.id == s.win_mgr.active_win {
                 for p in s.panes {
                     sig_b.push_str(p.path)
+                    sig_b.push_byte(':')
+                    for ed in p.expanded_dirs {
+                        sig_b.push_str(ed)
+                        sig_b.push_byte(',')
+                    }
                     sig_b.push_byte('|')
                 }
             } else if w.active_tab_idx < w.tabs.len() {
@@ -586,6 +591,11 @@ priv fn sync_watches(mut s: AppState, mut watched: str) needs { CpMacOs } {
     } else {
         for p in s.panes {
             sig_b.push_str(p.path)
+            sig_b.push_byte(':')
+            for ed in p.expanded_dirs {
+                sig_b.push_str(ed)
+                sig_b.push_byte(',')
+            }
             sig_b.push_byte('|')
         }
     }
@@ -1034,7 +1044,9 @@ priv fn run_desktop_runner(
             if state.pending_screenshot_path.is_some() {
                 r.invalidate(active_wid)
             }
-            sync_tabs_native_menus(mut state)
+            if tabs_menus_ready {
+                sync_tabs_native_menus(mut state)
+            }
 
             let keep_going = step_multi_window_turn(mut r, mut state, qa_fd, macos_fd, glass_fd, cloud_fd, import_fd)
             if !keep_going {

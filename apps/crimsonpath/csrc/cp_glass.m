@@ -507,6 +507,32 @@ static NSColor *toolbar_selection_color(BOOL dark, BOOL active) {
                 : [NSColor colorWithWhite:0.0 alpha:active ? 0.08 : 0.055];
 }
 
+static const NSInteger kViewModeSegmentCount = 4;
+static const CGFloat kViewModePillInset      = 3.0;
+static const CGFloat kViewModeSegmentWidth   = 44.0;
+static const CGFloat kViewModeCapsuleWidth   = kViewModePillInset * 2.0 + kViewModeSegmentWidth * 4.0; // 182.0
+static const CGFloat kViewModeCompactWidth   = kViewModePillInset * 2.0 + 38.0 * 4.0;                  // 158.0
+static const CGFloat kViewModeIconPointSize  = 16.0;
+
+static NSImageSymbolConfiguration *view_mode_symbol_config(void) {
+    return [NSImageSymbolConfiguration configurationWithPointSize:kViewModeIconPointSize
+                                                           weight:NSFontWeightRegular];
+}
+
+static NSColor *view_mode_pill_color(BOOL dark, BOOL active, BOOL rt, BOOL hc) {
+    CGFloat alpha;
+    if (dark) {
+        if (hc)      alpha = active ? 0.26 : 0.16;
+        else if (rt) alpha = active ? 0.20 : 0.12;
+        else         alpha = active ? 0.16 : 0.095;
+        return [NSColor colorWithWhite:1.0 alpha:alpha];
+    }
+    if (hc)      alpha = active ? 0.18 : 0.11;
+    else if (rt) alpha = active ? 0.13 : 0.08;
+    else         alpha = active ? 0.095 : 0.06;
+    return [NSColor colorWithWhite:0.0 alpha:alpha];
+}
+
 static NSRect toolbar_group_frame(CGFloat width) {
     return NSMakeRect(0, 0, width, kToolbarCapsuleHeight);
 }
@@ -664,6 +690,323 @@ static NSImage *tag_dot_image_for_color(int32_t colorIdx) {
 }
 @end
 
+// Smooth horizontal selected-segment pill rendered behind view-mode icons inside the glass capsule
+@interface CpViewModePillView : NSView
+@end
+
+@implementation CpViewModePillView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layer.cornerCurve = kCACornerCurveContinuous;
+    }
+    return self;
+}
+- (NSView *)hitTest:(NSPoint)point {
+    (void)point;
+    return nil;
+}
+@end
+
+@interface CpViewModeSegmentButton : NSButton
+@property (nonatomic, assign) BOOL hovered;
+@property (nonatomic, assign) BOOL segmentSelected;
+@property (nonatomic, assign) BOOL darkMode;
+@property (nonatomic, assign) BOOL windowActive;
+@property (nonatomic, assign) BOOL reduceTransparency;
+@property (nonatomic, assign) BOOL highContrast;
+@property (nonatomic, strong) NSTrackingArea *hoverArea;
+- (void)refreshVisual;
+@end
+
+@implementation CpViewModeSegmentButton
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.bordered = NO;
+        self.buttonType = NSButtonTypeMomentaryChange;
+        self.imagePosition = NSImageOnly;
+        self.imageScaling = NSImageScaleNone;
+        self.wantsLayer = YES;
+        self.layer.cornerCurve = kCACornerCurveContinuous;
+        self.layer.masksToBounds = YES;
+        self.windowActive = YES;
+        self.accessibilityRole = NSAccessibilityRadioButtonRole;
+    }
+    return self;
+}
+- (void)setFrameSize:(NSSize)newSize {
+    [super setFrameSize:newSize];
+    self.layer.cornerRadius = MIN(newSize.width, newSize.height) * 0.5;
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.hoverArea != nil) {
+        [self removeTrackingArea:self.hoverArea];
+        self.hoverArea = nil;
+    }
+    NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect;
+    self.hoverArea = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
+    [self addTrackingArea:self.hoverArea];
+}
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    [super viewWillMoveToWindow:newWindow];
+    if (newWindow == nil && self.hoverArea != nil) {
+        [self removeTrackingArea:self.hoverArea];
+        self.hoverArea = nil;
+    }
+}
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    if (self.window != nil && !self.window.isKeyWindow) return;
+    self.hovered = YES;
+    [self refreshVisual];
+}
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    self.hovered = NO;
+    [self refreshVisual];
+}
+- (void)highlight:(BOOL)flag {
+    [super highlight:flag];
+    [self refreshVisual];
+}
+- (void)setSegmentSelected:(BOOL)segmentSelected {
+    if (_segmentSelected != segmentSelected) {
+        _segmentSelected = segmentSelected;
+        self.accessibilityValue = @(segmentSelected);
+        [self refreshVisual];
+    }
+}
+- (void)refreshVisual {
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        BOOL active = self.windowActive;
+        if (!active) {
+            self.hovered = NO;
+        }
+        BOOL dark = self.darkMode;
+        BOOL hc = self.highContrast;
+        self.symbolConfiguration = view_mode_symbol_config();
+        self.contentTintColor = active ? NSColor.labelColor : NSColor.secondaryLabelColor;
+        if (self.segmentSelected) {
+            if (active && self.isHighlighted) {
+                self.layer.backgroundColor = [NSColor colorWithWhite:(dark ? 1.0 : 0.0)
+                                                               alpha:(dark ? 0.06 : 0.04)].CGColor;
+            } else {
+                self.layer.backgroundColor = NSColor.clearColor.CGColor;
+            }
+        } else if (active && (self.isHighlighted || self.hovered)) {
+            CGFloat alpha;
+            if (dark) {
+                alpha = self.isHighlighted ? (hc ? 0.20 : 0.14) : (hc ? 0.13 : 0.08);
+            } else {
+                alpha = self.isHighlighted ? (hc ? 0.15 : 0.10) : (hc ? 0.09 : 0.05);
+            }
+            self.layer.backgroundColor = [NSColor colorWithWhite:(dark ? 1.0 : 0.0) alpha:alpha].CGColor;
+        } else {
+            self.layer.backgroundColor = NSColor.clearColor.CGColor;
+        }
+    }];
+}
+@end
+
+@interface CpViewModeBar : NSView
+@property (nonatomic, weak) id target;
+@property (nonatomic, assign) SEL action;
+@property (nonatomic, assign) NSInteger selectedSegment;
+@property (nonatomic, strong) CpViewModePillView *selectedPill;
+@property (nonatomic, strong) NSArray<CpViewModeSegmentButton *> *segmentButtons;
+@property (nonatomic, assign) BOOL darkMode;
+@property (nonatomic, assign) BOOL windowActive;
+@property (nonatomic, assign) BOOL reduceTransparency;
+@property (nonatomic, assign) BOOL highContrast;
+- (void)setSelectedSegment:(NSInteger)segment animated:(BOOL)animated;
+- (void)refreshStylingDark:(BOOL)dark active:(BOOL)active reduceTransparency:(BOOL)rt highContrast:(BOOL)hc;
+- (void)teardown;
+@end
+
+@implementation CpViewModeBar
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.wantsLayer = YES;
+    self.windowActive = YES;
+    self.accessibilityRole = NSAccessibilityRadioGroupRole;
+    self.accessibilityLabel = @"View Modes";
+
+    self.selectedPill = [[CpViewModePillView alloc] initWithFrame:NSZeroRect];
+    [self addSubview:self.selectedPill];
+
+    NSArray<NSString *> *vmSyms = @[
+        @"square.grid.2x2",
+        @"list.bullet",
+        @"square.grid.3x1.below.line.grid.1x2",
+        @"calendar",
+    ];
+    NSArray<NSString *> *vmLabels = @[
+        @"Icons",
+        @"List",
+        @"Group by Kind",
+        @"Group by Date",
+    ];
+    NSArray<NSString *> *vmTips = @[
+        @"Icons (⌘1)",
+        @"List (⌘2)",
+        @"Group by Kind (⌘3)",
+        @"Group by Date (⌘4)",
+    ];
+    NSImageSymbolConfiguration *symCfg = view_mode_symbol_config();
+    NSMutableArray<CpViewModeSegmentButton *> *btns = [NSMutableArray arrayWithCapacity:kViewModeSegmentCount];
+    for (NSInteger i = 0; i < kViewModeSegmentCount; i++) {
+        CpViewModeSegmentButton *btn = [[CpViewModeSegmentButton alloc] initWithFrame:NSZeroRect];
+        btn.tag = i;
+        btn.image = toolbar_symbol_image(vmSyms[i], kViewModeIconPointSize, NSFontWeightRegular, vmLabels[i]);
+        btn.symbolConfiguration = symCfg;
+        btn.toolTip = vmTips[i];
+        btn.accessibilityLabel = vmLabels[i];
+        btn.accessibilityValue = @(i == 0);
+        btn.target = self;
+        btn.action = @selector(onSegmentButtonClicked:);
+        [self addSubview:btn];
+        [btns addObject:btn];
+    }
+    self.segmentButtons = btns;
+    _selectedSegment = 0;
+    [self updateSegmentStates];
+    [self layoutSegmentsAnimated:NO];
+    return self;
+}
+
+- (NSRect)rectForSegment:(NSInteger)idx {
+    CGFloat w = NSWidth(self.bounds);
+    CGFloat h = NSHeight(self.bounds);
+    CGFloat pillH = fmax(1.0, h - 2.0 * kViewModePillInset);
+    CGFloat innerW = fmax(4.0, w - 2.0 * kViewModePillInset);
+    CGFloat segW = innerW / (CGFloat)kViewModeSegmentCount;
+    return NSMakeRect(kViewModePillInset + (CGFloat)idx * segW, kViewModePillInset, segW, pillH);
+}
+
+- (void)updateSegmentStates {
+    for (NSInteger i = 0; i < (NSInteger)self.segmentButtons.count; i++) {
+        self.segmentButtons[i].segmentSelected = (i == self.selectedSegment);
+    }
+}
+
+- (void)layoutSegmentsAnimated:(BOOL)animated {
+    CGFloat w = NSWidth(self.bounds);
+    CGFloat h = NSHeight(self.bounds);
+    if (w <= 0.0 || h <= 0.0) return;
+
+    CGFloat pillH = fmax(1.0, h - 2.0 * kViewModePillInset);
+    CGFloat radius = pillH * 0.5;
+    for (NSInteger i = 0; i < (NSInteger)self.segmentButtons.count; i++) {
+        CpViewModeSegmentButton *btn = self.segmentButtons[i];
+        btn.frame = [self rectForSegment:i];
+        btn.layer.cornerRadius = radius;
+    }
+
+    NSInteger sel = self.selectedSegment;
+    if (sel < 0 || sel >= (NSInteger)self.segmentButtons.count) sel = 0;
+    NSRect pillRect = [self rectForSegment:sel];
+    self.selectedPill.layer.cornerRadius = radius;
+
+    BOOL reduceMotion = [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion];
+    if (animated && !reduceMotion && !self.inLiveResize && !NSIsEmptyRect(self.selectedPill.frame)) {
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.18;
+            ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f];
+            ctx.allowsImplicitAnimation = YES;
+            self.selectedPill.animator.frame = pillRect;
+        } completionHandler:nil];
+    } else {
+        self.selectedPill.frame = pillRect;
+    }
+}
+
+- (void)layout {
+    [super layout];
+    [self layoutSegmentsAnimated:NO];
+}
+
+- (void)setFrameSize:(NSSize)newSize {
+    [super setFrameSize:newSize];
+    if (self.segmentButtons.count > 0) {
+        [self layoutSegmentsAnimated:NO];
+    }
+}
+
+- (void)setSelectedSegment:(NSInteger)segment {
+    [self setSelectedSegment:segment animated:NO];
+}
+
+- (void)setSelectedSegment:(NSInteger)segment animated:(BOOL)animated {
+    if (segment < 0 || segment >= kViewModeSegmentCount) return;
+    BOOL changed = (_selectedSegment != segment);
+    _selectedSegment = segment;
+    [self updateSegmentStates];
+    [self layoutSegmentsAnimated:(animated && changed)];
+}
+
+- (void)onSegmentButtonClicked:(CpViewModeSegmentButton *)sender {
+    NSInteger seg = sender.tag;
+    if (seg < 0 || seg >= kViewModeSegmentCount) return;
+    [self setSelectedSegment:seg animated:YES];
+    id target = self.target;
+    if (target != nil && self.action != NULL && [target respondsToSelector:self.action]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(target, self.action, self);
+    }
+}
+
+- (void)refreshStylingDark:(BOOL)dark active:(BOOL)active reduceTransparency:(BOOL)rt highContrast:(BOOL)hc {
+    self.darkMode = dark;
+    self.windowActive = active;
+    self.reduceTransparency = rt;
+    self.highContrast = hc;
+
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self.selectedPill.layer.backgroundColor = view_mode_pill_color(dark, active, rt, hc).CGColor;
+        if (hc) {
+            self.selectedPill.layer.borderWidth = 1.0;
+            self.selectedPill.layer.borderColor = [[NSColor labelColor] colorWithAlphaComponent:active ? 0.42 : 0.26].CGColor;
+        } else {
+            self.selectedPill.layer.borderWidth = 0.0;
+            self.selectedPill.layer.borderColor = NULL;
+        }
+        for (CpViewModeSegmentButton *btn in self.segmentButtons) {
+            btn.darkMode = dark;
+            btn.windowActive = active;
+            btn.reduceTransparency = rt;
+            btn.highContrast = hc;
+            [btn refreshVisual];
+        }
+    }];
+}
+
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    BOOL dark = [[self.effectiveAppearance bestMatchFromAppearancesWithNames:
+                  @[ NSAppearanceNameDarkAqua, NSAppearanceNameAqua ]] isEqualToString:NSAppearanceNameDarkAqua];
+    [self refreshStylingDark:dark
+                      active:self.windowActive
+          reduceTransparency:glass_reduce_transparency()
+                highContrast:glass_increase_contrast()];
+}
+
+- (void)teardown {
+    self.target = nil;
+    self.action = NULL;
+    for (CpViewModeSegmentButton *btn in self.segmentButtons) {
+        if (btn.hoverArea != nil) {
+            [btn removeTrackingArea:btn.hoverArea];
+            btn.hoverArea = nil;
+        }
+        btn.target = nil;
+        btn.action = NULL;
+    }
+}
+@end
+
 // Custom search field subclass that reports focus/blur and handles Escape cleanly
 @class CpToolbarView;
 @interface CpToolbarSearchField : NSSearchField
@@ -764,8 +1107,8 @@ static NSArray<NSArray<NSString *> *> *toolbar_customization_specs(void) {
 @property (nonatomic, strong) NSTextField *titleLabel;
 
 @property (nonatomic, strong) NSView *viewModeCap;
-@property (nonatomic, strong) NSSegmentedControl *viewModeSeg;
-@property (nonatomic, strong) NSColor *viewModeIconColor;
+@property (nonatomic, strong) CpViewModeBar *viewModeBar;
+@property (nonatomic, assign) BOOL hasSyncedViewMode;
 
 @property (nonatomic, strong) NSView *sortCap;
 @property (nonatomic, strong) CpCapsuleButton *sortBtn;
@@ -1080,30 +1423,11 @@ static NSView *make_hairline_divider(CGFloat x) {
     self.titleLabel.bordered = NO;
     [self.contentRoot addSubview:self.titleLabel];
 
-    // 4. View Modes native NSSegmentedControl (macOS 27 native capsule & selected segment pill)
-    self.viewModeSeg = [[NSSegmentedControl alloc] initWithFrame:toolbar_group_frame(132)];
-    self.viewModeSeg.segmentCount = 4;
-    self.viewModeSeg.trackingMode = NSSegmentSwitchTrackingSelectOne;
-    self.viewModeSeg.segmentStyle = NSSegmentStyleCapsule;
-    self.viewModeSeg.segmentDistribution = NSSegmentDistributionFillEqually;
-    self.viewModeSeg.controlSize = NSControlSizeLarge;
-    // Finder marks the current view in grey, not the accent blue AppKit would use.
-    self.viewModeSeg.selectedSegmentBezelColor = toolbar_selection_color(NO, YES);
-    if (@available(macOS 26.0, *)) {
-        self.viewModeSeg.controlSize = kCpControlSizeExtraLarge;
-        glass_set_border_shape_capsule(self.viewModeSeg);
-    }
-    self.viewModeSeg.target = self;
-    self.viewModeSeg.action = @selector(onViewModeChanged:);
-    NSArray<NSString *> *vmSyms = @[ @"square.grid.2x2", @"list.bullet", @"square.grid.3x1.below.line.grid.1x2", @"calendar" ];
-    NSArray<NSString *> *vmTips = @[ @"Icons (⌘1)", @"List (⌘2)", @"Group by Kind (⌘3)", @"Group by Date (⌘4)" ];
-    for (NSInteger i = 0; i < 4; i++) {
-        [self.viewModeSeg setImage:toolbar_symbol_image(vmSyms[i], 14.5, NSFontWeightMedium, vmTips[i]) forSegment:i];
-        [self.viewModeSeg setWidth:32.0 forSegment:i];
-        [self.viewModeSeg setToolTip:vmTips[i] forSegment:i];
-    }
-    self.viewModeSeg.selectedSegment = 0;
-    self.viewModeCap = self.viewModeSeg;
+    // 4. View Modes Liquid Glass capsule with wide horizontal selected pill
+    self.viewModeBar = [[CpViewModeBar alloc] initWithFrame:toolbar_group_frame(kViewModeCapsuleWidth)];
+    self.viewModeBar.target = self;
+    self.viewModeBar.action = @selector(onViewModeChanged:);
+    self.viewModeCap = wrap_in_capsule(make_native_glass_capsule(), self.viewModeBar);
     [self.contentRoot addSubview:self.viewModeCap];
 
     // 5. Sort / Group (+ contextual Tidy Downloads) glass capsule
@@ -1354,23 +1678,11 @@ static NSView *make_hairline_divider(CGFloat x) {
         self.actionsDivider.layer.backgroundColor = divider.CGColor;
         self.devDivider.layer.backgroundColor = divider.CGColor;
 
-        NSArray<NSView *> *caps = @[ self.sidebarCap, self.navCap, self.sortCap, self.actionsCap, self.devCap, self.dlSpaceCap, self.moreCap, self.searchCap ];
+        NSArray<NSView *> *caps = @[ self.sidebarCap, self.navCap, self.viewModeCap, self.sortCap, self.actionsCap, self.devCap, self.dlSpaceCap, self.moreCap, self.searchCap ];
         for (NSView *cap in caps) {
             style_toolbar_glass(cap, self.darkMode, active, rt, hc);
         }
-        self.viewModeSeg.selectedSegmentBezelColor = toolbar_selection_color(self.darkMode, active);
-        NSColor *iconColor = [(active ? NSColor.labelColor : NSColor.secondaryLabelColor)
-                              colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
-        if (iconColor != nil && ![self.viewModeIconColor isEqual:iconColor]) {
-            self.viewModeIconColor = iconColor;
-            NSImageSymbolConfiguration *ink = [NSImageSymbolConfiguration configurationWithPaletteColors:@[ iconColor ]];
-            for (NSInteger i = 0; i < self.viewModeSeg.segmentCount; i++) {
-                NSImage *img = [[self.viewModeSeg imageForSegment:i] imageWithSymbolConfiguration:ink];
-                if (img == nil) continue;
-                img.template = NO;
-                [self.viewModeSeg setImage:img forSegment:i];
-            }
-        }
+        [self.viewModeBar refreshStylingDark:self.darkMode active:active reduceTransparency:rt highContrast:hc];
         self.searchField.textColor = active ? NSColor.labelColor : NSColor.secondaryLabelColor;
         [self.sidebarBtn refreshVisual];
         [self.backBtn refreshVisual];
@@ -1586,17 +1898,26 @@ static NSView *make_hairline_divider(CGFloat x) {
     CGFloat searchW = searchExpanded ? 220.0 : 154.0;
     if (w < 860.0) searchW = searchExpanded ? 176.0 : 124.0;
 
+    CGFloat otherRightNeed = 0.0;
+    if (showSearch)  otherRightNeed += searchW + gap;
+    if (showMore)    otherRightNeed += 34.0 + gap;
+    if (showDlSpace) otherRightNeed += 34.0 + gap;
+    if (showActions) otherRightNeed += 68.0 + gap;
+    if (showSort)    otherRightNeed += (self.isDownloads ? 70.0 : 36.0) + gap;
+
     // Terminal & Editor capsule drops out first when the window is narrow.
-    CGFloat coreRightNeed = 0.0;
-    if (showSearch)  coreRightNeed += searchW + gap;
-    if (showMore)    coreRightNeed += 34.0 + gap;
-    if (showDlSpace) coreRightNeed += 34.0 + gap;
-    if (showActions) coreRightNeed += 68.0 + gap;
-    if (showSort)    coreRightNeed += (self.isDownloads ? 70.0 : 36.0) + gap;
-    if (showVM)      coreRightNeed += 132.0 + gap;
+    CGFloat coreRightNeed = otherRightNeed + (showVM ? (kViewModeCapsuleWidth + gap) : 0.0);
     CGFloat minTitleReserve = 128.0;
     BOOL showDev = wantDev && ((rightX - coreRightNeed - leftX) >= (minTitleReserve + 68.0 + gap));
     self.devCap.hidden = !showDev;
+
+    CGFloat vmW = 0.0;
+    if (showVM) {
+        CGFloat availForVMAndTitle = rightX - otherRightNeed - (showDev ? (68.0 + gap) : 0.0) - leftX - gap;
+        vmW = (availForVMAndTitle < (kViewModeCapsuleWidth + 80.0))
+            ? kViewModeCompactWidth
+            : kViewModeCapsuleWidth;
+    }
 
     NSRect searchRect = NSZeroRect;
     if (showSearch) {
@@ -1634,10 +1955,8 @@ static NSView *make_hairline_divider(CGFloat x) {
         rightX -= gap;
     }
     if (showVM) {
-        CGFloat vmW = 132.0;
-        CGFloat vmH = capH;
         rightX -= vmW;
-        self.viewModeCap.frame = NSMakeRect(rightX, capY, vmW, vmH);
+        self.viewModeCap.frame = NSMakeRect(rightX, capY, vmW, capH);
         rightX -= gap;
     }
 
@@ -1677,7 +1996,7 @@ static NSView *make_hairline_divider(CGFloat x) {
     if (self.canFwd) glass_enqueue_event(CP_GLASS_EVT_NAV_FWD, 0, 0, self.cgWid);
 }
 
-- (void)onViewModeChanged:(NSSegmentedControl *)sender {
+- (void)onViewModeChanged:(CpViewModeBar *)sender {
     int32_t seg = (int32_t)sender.selectedSegment;
     if (seg >= 0 && seg <= 3) {
         self.viewMode = seg;
@@ -2072,8 +2391,8 @@ static NSView *make_hairline_divider(CGFloat x) {
         b.target = nil;
         b.action = NULL;
     }
-    self.viewModeSeg.target = nil;
-    self.viewModeSeg.action = NULL;
+    [self.viewModeBar teardown];
+    self.viewModeBar = nil;
     if (self.searchField != nil) {
         self.searchField.delegate = nil;
     }
@@ -2445,8 +2764,12 @@ int32_t cp_glass_sync_window(
         tb.dlSpaceBtn.toolTip = tb.dlSpaceOpen ? @"Hide Storage Overview" : @"Show Storage Overview";
         tb.moreBtn.activeSelection = tb.layoutPopoverOpen;
 
-        if (view_mode >= 0 && view_mode <= 3 && tb.viewModeSeg.selectedSegment != view_mode) {
-            tb.viewModeSeg.selectedSegment = view_mode;
+        if (view_mode >= 0 && view_mode <= 3) {
+            BOOL animatePill = tb.hasSyncedViewMode && !tb.viewModeCap.isHidden;
+            if (tb.viewModeBar.selectedSegment != view_mode) {
+                [tb.viewModeBar setSelectedSegment:view_mode animated:animatePill];
+            }
+            tb.hasSyncedViewMode = YES;
         }
         if (![tb.titleText isEqualToString:title]) {
             tb.titleText = title;

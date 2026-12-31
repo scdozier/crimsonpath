@@ -45,6 +45,7 @@ extern service CpSettings {
     fn get_frame(mut out_x: f32, mut out_y: f32, mut out_w: f32, mut out_h: f32) -> i32 = "cp_settings_get_frame"
     fn move_win(x: f32, y: f32) -> i32 = "cp_settings_move"
     fn set_active(active: i32) -> i32 = "cp_settings_set_active"
+    fn has_pending_event() -> i32 = "cp_settings_has_pending_event"
     fn poll_event(mut out_kind: i32, mut out_buf: [u8]) -> i32 = "cp_settings_poll_event"
     fn open_with_app(path: [u8], app: [u8]) -> i32 = "cp_settings_open_with_app"
 }
@@ -379,6 +380,11 @@ pub fn update_settings_window_msg(mut s: AppState, move msg: SettingsWindowMsg) 
         }
         .ClearCaches => {
             mem_on_pressure(mut s, 1)
+            list_cols_on_memory_pressure(mut s, true)
+            s.cloud.dir_cache.clear()
+            s.image_failed = Map.new()
+            s.db_tags_cache = .None
+            s.mem_cache.needs_native_trim_aggressive = true
             push_toast(mut s, "Cleared thumbnail & icon caches", false)
             s.win_mgr.dirty_all_windows = true
         }
@@ -700,7 +706,7 @@ pub fn settings_window_drain_events(
     mut s: AppState,
     mut r: ui.app.Runner<WinId, AppMsg>,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, CpSettings, CpGlass } {
-    if !s.settings_win.native_ready { return }
+    if !s.settings_win.native_ready || CpSettings.has_pending_event() == 0 { return }
     let buf = std.Vec.zeroed_u8(2048u64)
     let kind: i32 = 0
     let any_dirty = false

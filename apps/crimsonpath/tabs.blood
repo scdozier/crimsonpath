@@ -778,13 +778,16 @@ pub fn close_window_by_id(mut s: AppState, wid: WinId) {
         swap_tab_fields(mut s, wi, cur_ti)
         swap_window_chrome_fields(mut s, wi)
     }
+    let closed_cg_wid: i32 = 0
     let removed_opt = try s.win_mgr.windows.remove(wi)
     if removed_opt is .Ok(removed) {
+        closed_cg_wid = removed.cg_wid
         for t in removed.tabs {
             let rec = make_closed_record_from_inactive(t, s.home_dir)
             push_closed_tab(mut s, move rec)
         }
     }
+    mem_on_window_closed(mut s, wid, closed_cg_wid)
 
     if s.win_mgr.windows.is_empty() {
         s.quit_requested = true

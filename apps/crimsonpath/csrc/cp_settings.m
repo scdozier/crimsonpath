@@ -509,7 +509,7 @@ static NSString *settings_app_version_string(void) {
     NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
     NSString *v = [info[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]]
         ? info[@"CFBundleShortVersionString"] : @"";
-    if (v.length == 0) v = @"0.1.1";
+    if (v.length == 0) v = @"0.1.2";
     return [NSString stringWithFormat:@"CrimsonPath %@", v];
 }
 
@@ -2177,6 +2177,17 @@ int32_t cp_settings_set_active(int32_t active) {
         [g_settings_ctrl.window resignKeyWindow];
         return 1;
     }
+}
+
+int32_t cp_settings_has_pending_event(void) {
+    if (g_settings_pipe[0] >= 0) {
+        uint8_t drain[64];
+        while (read(g_settings_pipe[0], drain, sizeof(drain)) > 0) {}
+    }
+    pthread_mutex_lock(&g_settings_lock);
+    int32_t has = (g_settings_head != g_settings_tail) ? 1 : 0;
+    pthread_mutex_unlock(&g_settings_lock);
+    return has;
 }
 
 int32_t cp_settings_poll_event(int32_t *out_kind, uint8_t *out_buf, size_t out_cap) {

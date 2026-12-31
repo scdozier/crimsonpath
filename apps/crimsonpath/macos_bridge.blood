@@ -69,6 +69,8 @@ extern service CpMacOs {
     fn trash_file(path: [u8], mut out_trashed: [u8]) -> i32 = "cp_macos_trash_file"
     fn disk_stats(path: [u8], mut out_total: u64, mut out_free: u64) -> i32 = "cp_macos_disk_stats"
     fn sys_model(mut out_buf: [u8]) -> i32 = "cp_macos_sys_model"
+    fn sys_info(mut out_buf: [u8]) -> i32 = "cp_macos_sys_info"
+    fn md_trim_caches(aggressive: i32) -> i32 = "cp_macos_md_trim_caches"
     fn choose_folder(initial: [u8], mut out_buf: [u8]) -> i32 = "cp_macos_choose_folder"
     fn pdf_thumb(path: [u8], max_dim: u32, mut out_rgba: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "cp_macos_pdf_thumb"
     fn window_metrics(mut out_cg_wid: i32, mut out_close_x: f32, mut out_zoom_right: f32, mut out_max_y: f32) -> i32 = "cp_macos_window_metrics"

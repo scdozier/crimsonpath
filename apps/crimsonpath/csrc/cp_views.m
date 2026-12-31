@@ -37,7 +37,7 @@ enum {
 #define VIEWS_PENDING_MAX         128u
 #define VIEWS_RESULT_RING_CAP     256u
 #define VIEWS_MAX_DEPTH           32u
-#define VIEWS_MAX_ENTRIES_PER_DIR 200000u
+#define VIEWS_MAX_ENTRIES_PER_DIR 40000u
 
 @interface CpViewsCacheEntry : NSObject
 @property (nonatomic, assign) uint64_t bytes;
@@ -146,6 +146,21 @@ static BOOL views_is_tcc_package_name(const char *name) {
     if (views_has_suffix_ci(name, len, ".musiclibrary", 13u)) return YES;
     if (views_has_suffix_ci(name, len, ".tvlibrary", 10u)) return YES;
     return NO;
+}
+
+static BOOL views_is_heavy_build_dir_name(const char *name) {
+    if (name == NULL || name[0] == '\0') return NO;
+    return strcmp(name, "node_modules") == 0
+        || strcmp(name, ".git") == 0
+        || strcmp(name, "target") == 0
+        || strcmp(name, ".build") == 0
+        || strcmp(name, "Pods") == 0
+        || strcmp(name, ".venv") == 0
+        || strcmp(name, "venv") == 0
+        || strcmp(name, "__pycache__") == 0
+        || strcmp(name, "DerivedData") == 0
+        || strcmp(name, ".next") == 0
+        || strcmp(name, ".cache") == 0;
 }
 
 static BOOL views_path_matches_home_tcc(NSString *cleanPath, NSString *homeClean) {
@@ -491,6 +506,10 @@ static int views_compute_folder_stats(
                     }
                     // Never descend into TCC-guarded library bundles or .Trash
                     if (views_is_tcc_package_name(name)) {
+                        continue;
+                    }
+                    // Prune massive dev/build trees when walking subdirectories
+                    if (views_is_heavy_build_dir_name(name)) {
                         continue;
                     }
 

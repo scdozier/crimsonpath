@@ -47,6 +47,21 @@ pub enum EditorPrompt {
     DiskConflict { path: str, title: str, disk_size: u64, disk_mtime_ns: i64 }
 }
 
+pub struct MdCodeLineCache {
+    pub text: str = ""
+    pub spans: Vec<syntax.Span> = []
+}
+
+pub struct MdCodeBlockCache {
+    pub lines: Vec<MdCodeLineCache> = []
+}
+
+pub struct MdSvgMetaCache {
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub labels: Vec<SvgTextLabel> = []
+}
+
 pub struct EditorState {
     // Disk stat captured at load/save time for external modification conflict guard
     pub loaded_mtime_ns: i64 = 0i64
@@ -67,6 +82,7 @@ pub struct EditorState {
     pub draft_path: Option<str> = .None
     pub draft_seq: u64 = 1u64
     pub drafts_dir_override: str = ""
+    pub draft_autosave_due_ns: i64 = 0i64
 
     // Folder tree sidebar (Issue #7)
     pub tree_open: bool = false
@@ -77,6 +93,7 @@ pub struct EditorState {
 
     // Virtualized source editor & cached line index / syntax lexer checkpoints
     pub scroll_y: f32 = 0.0
+    pub preview_scroll_y: f32 = 0.0
     pub cached_doc_rev: u64 = 0u64
     pub cached_text_len: u64 = 0u64
     pub line_starts: Vec<u64> = []
@@ -85,12 +102,15 @@ pub struct EditorState {
     pub read_mins: u64 = 1u64
     pub lex_lang_cached: str = ""
     pub lex_checkpoints: Vec<syntax.Lexer> = []
+    pub lex_edit_hint_byte: Option<u64> = .None
 
-    // Cached Markdown AST to avoid re-parsing or cloning on every scroll/frame
+    // Cached Markdown AST & per-block render artifacts to avoid re-parsing/re-lexing on every frame
     pub parsed_md_rev: u64 = 0u64
     pub parsed_md_len: u64 = 0u64
     pub parsed_md_valid: bool = false
     pub parsed_md_doc: MdParsedDoc = MdParsedDoc {}
+    pub cached_code_blocks: Map<u64, MdCodeBlockCache> = Map.new()
+    pub cached_svg_meta: Map<u64, MdSvgMetaCache> = Map.new()
 
     // Byte-capped compact delta undo stack
     pub undo_entries: Vec<EditorUndoDelta> = []
@@ -121,6 +141,7 @@ pub enum EditorMsg {
     SaveAsTo(str)
     SaveCopyUtf8To(str)
     Scroll(f32)
+    PreviewScroll(f32)
     ToggleTree
     TreeToggleDir(str)
     TreeOpenFile(str)
@@ -265,6 +286,48 @@ priv fn editor_count_words_fast(text: str) -> u64 {
     count
 }
 
+priv fn editor_find_line_for_byte(starts: Vec<u64>, byte_off: u64) -> u64 {
+    if starts.is_empty() { return 0u64 }
+    let lo: u64 = 0u64
+    let hi: u64 = starts.len()
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if starts[mid] <= byte_off {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn editor_rebuild_md_render_caches(mut s: AppState) {
+    let code_map: Map<u64, MdCodeBlockCache> = Map.new()
+    let svg_map: Map<u64, MdSvgMetaCache> = Map.new()
+    let blocks_len = s.editor.parsed_md_doc.blocks.len()
+    for bi in 0u64..blocks_len {
+        match s.editor.parsed_md_doc.blocks[bi] {
+            .CodeBlock { lang, code } => {
+                let lex = syntax.start(lang)
+                let out_lines: Vec<MdCodeLineCache> = []
+                for line in code.split("\n") {
+                    let spans: Vec<syntax.Span> = []
+                    syntax.lex_line(mut lex, line, mut spans)
+                    out_lines.push(MdCodeLineCache { text: line.clone(), spans: move spans })
+                }
+                code_map.insert(bi, MdCodeBlockCache { lines: move out_lines })
+            }
+            .Diagram { svg, .. } | .MathBlock { svg, .. } => {
+                let (w, h, labels) = svg_extract_meta(svg)
+                svg_map.insert(bi, MdSvgMetaCache { w, h, labels: move labels })
+            }
+            _ => ()
+        }
+    }
+    s.editor.cached_code_blocks = move code_map
+    s.editor.cached_svg_meta = move svg_map
+}
+
 pub fn editor_sync_index(mut s: AppState) {
     let n = s.md_text.len()
     let lines_valid = s.editor.cached_doc_rev == s.md_doc_rev
@@ -284,6 +347,12 @@ pub fn editor_sync_index(mut s: AppState) {
         }
         ends.push(n)
 
+        let edit_hint = std.mem.take(mut s.editor.lex_edit_hint_byte)
+        let can_resume = s.editor.lex_lang_cached == s.editor.syntax_lang
+            && !s.editor.syntax_lang.is_empty()
+            && !s.editor.lex_checkpoints.is_empty()
+            && edit_hint.is_some()
+
         s.editor.line_starts = move starts
         s.editor.line_ends = move ends
         s.editor.cached_doc_rev = s.md_doc_rev
@@ -292,14 +361,31 @@ pub fn editor_sync_index(mut s: AppState) {
         s.editor.word_count = wc
         s.editor.read_mins = std.num.max(1u64, (wc + 199u64) / 200u64)
 
-        // Rebuild 128-line syntax lexer checkpoints (64 bytes each; ~5 KB for 10,000 lines).
-        s.editor.lex_checkpoints.clear()
+        // Rebuild 128-line syntax lexer checkpoints incrementally from the edited checkpoint when possible.
         s.editor.lex_lang_cached = s.editor.syntax_lang.clone()
-        if !s.editor.syntax_lang.is_empty() {
-            let lex = syntax.start(s.editor.syntax_lang)
-            let dummy: Vec<syntax.Span> = []
+        if s.editor.syntax_lang.is_empty() {
+            s.editor.lex_checkpoints.clear()
+        } else {
             let line_count = s.editor.line_starts.len()
-            for li in 0u64..line_count {
+            let start_line: u64 = 0u64
+            let lex = syntax.start(s.editor.syntax_lang)
+            if can_resume {
+                let edit_b = edit_hint ?? 0u64
+                let edit_li = editor_find_line_for_byte(s.editor.line_starts, edit_b)
+                let target_cp = edit_li / EDITOR_LEX_STRIDE
+                let keep_cp = std.num.min(target_cp, s.editor.lex_checkpoints.len() - 1u64)
+                lex = s.editor.lex_checkpoints[keep_cp]
+                let kept: Vec<syntax.Lexer> = Vec.with_capacity(line_count / EDITOR_LEX_STRIDE + 1u64)
+                for ci in 0u64..keep_cp {
+                    kept.push(s.editor.lex_checkpoints[ci])
+                }
+                s.editor.lex_checkpoints = move kept
+                start_line = keep_cp * EDITOR_LEX_STRIDE
+            } else {
+                s.editor.lex_checkpoints.clear()
+            }
+            let dummy: Vec<syntax.Span> = []
+            for li in start_line..line_count {
                 if li % EDITOR_LEX_STRIDE == 0u64 {
                     s.editor.lex_checkpoints.push(lex)
                 }
@@ -312,19 +398,22 @@ pub fn editor_sync_index(mut s: AppState) {
         }
     }
 
-    // Refresh cached Markdown AST only for Markdown files when in Preview/Split mode.
+    // Refresh cached Markdown AST and pre-computed block render artifacts once per doc revision.
     if s.editor.is_markdown && s.md_mode != .Edit {
         if !s.editor.parsed_md_valid || s.editor.parsed_md_rev != s.md_doc_rev || s.editor.parsed_md_len != n {
             s.editor.parsed_md_doc = parse_markdown_doc(s.md_text)
             s.editor.parsed_md_valid = true
             s.editor.parsed_md_rev = s.md_doc_rev
             s.editor.parsed_md_len = n
+            editor_rebuild_md_render_caches(mut s)
         }
     } else if !s.editor.is_markdown {
         s.editor.parsed_md_doc = MdParsedDoc {}
         s.editor.parsed_md_valid = false
         s.editor.parsed_md_rev = 0u64
         s.editor.parsed_md_len = 0u64
+        s.editor.cached_code_blocks = Map.new()
+        s.editor.cached_svg_meta = Map.new()
     }
 }
 
@@ -742,20 +831,39 @@ pub fn editor_discard_draft_unchecked(mut s: AppState) needs { std.sys.Fs } {
 
 // ---------- Core Open / Edit / Save with Full Data-Loss Guards ----------
 
+priv fn editor_first_diff_byte(a: str, b: str) -> u64 {
+    let lim = std.num.min(a.len(), b.len())
+    let i: u64 = 0u64
+    while i < lim && a.byte(i) == b.byte(i) {
+        i += 1u64
+    }
+    i
+}
+
 pub fn editor_set_text_edited(mut s: AppState, move next_text: str) needs { std.sys.Fs } {
+    s.editor.lex_edit_hint_byte = .Some(editor_first_diff_byte(s.md_text, next_text))
     s.md_text = move next_text
     s.md_dirty = if s.editor.is_draft { !s.md_text.is_empty() } else { s.md_text != s.md_saved_text }
     s.md_doc_rev += 1u64
+    editor_sync_index(mut s)
     if s.editor.is_markdown {
-        s.md_headings = cp.core.extract_markdown_headings(s.md_text)
+        if s.editor.parsed_md_valid {
+            s.md_headings = s.editor.parsed_md_doc.headings.clone()
+        } else {
+            s.md_headings = cp.core.extract_markdown_headings(s.md_text)
+        }
         queue_markdown_svgs(mut s)
     } else {
         s.md_headings.clear()
     }
-    editor_sync_index(mut s)
     editor_ensure_cursor_visible(mut s)
     if s.editor.is_draft {
-        editor_autosave_draft(s)
+        if s.editor.native_safesave_ready {
+            // Debounce disk autosave on live typing; flushed after 500ms or on tab/quit transitions.
+            s.editor.draft_autosave_due_ns = s.now_ns + 500_000_000i64
+        } else {
+            editor_autosave_draft(s)
+        }
     }
 }
 
@@ -830,7 +938,9 @@ pub fn editor_open_file_unchecked(mut s: AppState, path: str) needs { std.sys.Fs
     s.editor.syntax_lang = lang
     s.editor.is_draft = false
     s.editor.draft_path = .None
+    s.editor.draft_autosave_due_ns = 0i64
     s.editor.scroll_y = 0.0
+    s.editor.preview_scroll_y = 0.0
     s.editor.prompt = .None
     s.editor.pending_after_save = .None
 
@@ -1138,7 +1248,11 @@ pub fn editor_guard_quit(mut s: AppState) -> bool {
 
 priv fn editor_discard_current_edits(mut s: AppState) needs { std.sys.Fs } {
     if s.editor.is_draft {
-        // Keep the auto-saved draft file on disk, just clear dirty flag so navigation can proceed cleanly.
+        // Flush any debounced draft bytes before clearing dirty so no draft keystrokes are lost.
+        if s.editor.draft_autosave_due_ns > 0i64 {
+            s.editor.draft_autosave_due_ns = 0i64
+            editor_autosave_draft(s)
+        }
         s.md_dirty = false
     } else {
         s.md_text = s.md_saved_text.clone()
@@ -1394,6 +1508,12 @@ pub fn update_editor_msg(mut s: AppState, move msg: EditorMsg) needs { std.sys.F
         .Scroll(dy) => {
             editor_scroll_by(mut s, dy)
         }
+        .PreviewScroll(dy) => {
+            if std.f32.is_finite(dy) {
+                let max_scroll = md_preview_max_scroll(s)
+                s.editor.preview_scroll_y = std.num.clamp(s.editor.preview_scroll_y + dy, 0.0, max_scroll)
+            }
+        }
         .ToggleTree => {
             editor_tree_toggle_open(mut s)
         }
@@ -1417,8 +1537,15 @@ pub fn update_editor_msg(mut s: AppState, move msg: EditorMsg) needs { std.sys.F
     }
 }
 
-pub fn flush_editor_macos_ops(mut s: AppState) -> bool needs { std.sys.Fs, CpMacOs, CpSafeSave } {
+pub fn flush_editor_macos_ops(mut s: AppState) -> bool needs { std.sys.Fs, std.sys.Clock, CpMacOs, CpSafeSave } {
     let updated = false
+
+    let now_ns = std.time.wall_ns()
+    if s.editor.is_draft && s.editor.draft_autosave_due_ns > 0i64 && now_ns >= s.editor.draft_autosave_due_ns {
+        s.editor.draft_autosave_due_ns = 0i64
+        editor_autosave_draft(s)
+        updated = true
+    }
 
     if editor_flush_pending_safe_save(mut s) {
         updated = true

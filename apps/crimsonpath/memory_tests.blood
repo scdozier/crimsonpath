@@ -906,3 +906,103 @@ test "bundle size bridge caches incomplete results without applying an exact siz
         assert !apply_ready_bundle_sizes(mut s)
     }
 }
+
+test "memory pressure clears ai_dashboard, dir_cache, inactive editor caches, and closed window metadata" {
+    let s = AppState {
+        win_w: 1360.0,
+        win_h: 860.0,
+        panes: [PaneState { id: 1u64, path: "/tmp/a", entries: make_dummy_entries(4u64, 0u64) }],
+    }
+    ensure_win_mgr_init(mut s)
+    s.ai_dashboard = cp.tools.AiDashboard {
+        agent_cards: [cp.tools.AiAgentCard { id: "claude", name: "Claude Code" }],
+    }
+    s.ai_scanned = true
+    for i in 0u64..8u64 {
+        cloud_dir_cache_store(mut s, "/tmp/cached_${i}", false, make_dummy_entries(2u64, 0u64))
+    }
+    s.list_cols.meta_cache.insert("/tmp/a/photo_0.png", LazyColMeta { version: "1.0", fetched_mask: 8u32 })
+    s.list_cols.meta_order.push("/tmp/a/photo_0.png")
+    s.win_mgr.closed_tabs.push(ClosedTabRecord { path: "/tmp/old" })
+
+    let inactive_tab = BrowserTab {
+        id: 2u64,
+        active_tab: .Folder,
+        panes: [PaneState { id: 1u64, path: "/tmp/b", entries: make_dummy_entries(10u64, 0u64) }],
+        md_open_path: .Some("/tmp/doc.md"),
+        md_text: "# Hello",
+        md_saved_text: "# Hello",
+        editor: EditorState {
+            parsed_md_valid: true,
+            parsed_md_doc: parse_markdown_doc("# Hello"),
+            line_starts: [0u64],
+            line_ends: [7u64],
+        },
+    }
+    s.win_mgr.windows[0u64].tabs.push(move inactive_tab)
+
+    // Simulate a closed second window's per-window image + drag signature cleanup.
+    let closed_wid: WinId = .Window(9u64)
+    let dead_key = "mdimg:${closed_wid}:/tmp/pic.png"
+    s.image_ids.insert(dead_key.clone(), ui.ImageId { raw: 77u32 })
+    s.image_dims.insert(dead_key.clone(), (100u32, 100u32))
+    s.drag.last_synced_sig.insert(909, "T\t...")
+    s.drag.last_state_sig.insert(909, "state")
+    mem_on_window_closed(mut s, closed_wid, 909)
+    assert !s.image_ids.contains_str(dead_key)
+    assert s.drag.last_synced_sig.lookup(909).is_none()
+    assert s.drag.last_state_sig.lookup(909).is_none()
+
+    // Critical pressure clears ai_dashboard, dir_cache, list_cols meta, closed_tabs, and inactive editor caches.
+    mem_on_pressure(mut s, 2)
+    assert s.ai_dashboard.agent_cards.is_empty()
+    assert !s.ai_scanned
+    assert s.cloud.dir_cache.is_empty()
+    assert s.list_cols.meta_cache.is_empty()
+    assert s.win_mgr.closed_tabs.is_empty()
+    assert !s.win_mgr.windows[0u64].tabs[1u64].editor.parsed_md_valid
+    assert s.win_mgr.windows[0u64].tabs[1u64].editor.line_starts.is_empty()
+    assert s.win_mgr.windows[0u64].tabs[1u64].md_text.is_empty()
+    assert s.mem_cache.needs_folder_views_trim
+    assert s.mem_cache.needs_native_trim_aggressive
+}
+
+test "active_pane_selected fast path and expanded-dir deduplication stay exact" {
+    let s = AppState {
+        panes: [PaneState {
+            id: 1u64,
+            path: "/tmp/root",
+            selected_paths: ["/tmp/root/dir", "/tmp/root/dir/child.txt", "/tmp/root/other.txt"],
+        }],
+    }
+    // No expanded dirs -> O(N) direct copy.
+    assert active_pane_selected(s).len() == 3u64
+
+    // With expanded dir -> child under selected parent folder is deduplicated.
+    s.panes[0u64].expanded_dirs = ["/tmp/root/dir"]
+    let deduped = active_pane_selected(s)
+    assert deduped.len() == 2u64
+    assert deduped.contains("/tmp/root/dir")
+    assert deduped.contains("/tmp/root/other.txt")
+    assert !deduped.contains("/tmp/root/dir/child.txt")
+}
+
+test "image eviction skips other windows mdimg textures without starving active cache eviction" {
+    let s = AppState { win_w: 1360.0, win_h: 860.0 }
+    ensure_win_mgr_init(mut s)
+    let other_wid: WinId = .Window(42u64)
+    let other_key = "mdimg:${other_wid}:/tmp/other.png"
+    let local_key = "thumb:/tmp/local.png"
+    s.image_ids.insert(other_key.clone(), ui.ImageId { raw: 1u32 })
+    s.mem_cache.entry_bytes.insert(other_key.clone(), 4u64 * 1024u64 * 1024u64)
+    s.mem_cache.lru_order.insert(other_key.clone(), 1u64)
+    s.image_ids.insert(local_key.clone(), ui.ImageId { raw: 2u32 })
+    s.mem_cache.entry_bytes.insert(local_key.clone(), 4u64 * 1024u64 * 1024u64)
+    s.mem_cache.lru_order.insert(local_key.clone(), 2u64)
+    s.mem_cache.total_bytes = 8u64 * 1024u64 * 1024u64
+
+    let live: Map<str, bool> = Map.new()
+    let victims = mem_select_eviction_keys(s, live, 1, false)
+    assert !victims.contains(other_key)
+    assert victims.contains(local_key)
+}

@@ -278,12 +278,24 @@ void cp_md_trim_caches(int32_t aggressive) {
     if (g_md_anims != nil && (aggressive != 0 || g_md_anims.count > kMdMaxAnims)) {
         [g_md_anims removeAllObjects];
     }
-    if (aggressive != 0 && g_md_web != nil) {
+    if (g_md_web != nil) {
         [g_md_web removeAllObjects];
+    }
+    if (g_md_failed != nil) {
+        @synchronized(g_md_failed) {
+            [g_md_failed removeAllObjects];
+        }
     }
     CGImageRelease(g_md_last_img);
     g_md_last_img = NULL;
     g_md_last_src = nil;
+}
+
+int32_t cp_macos_md_trim_caches(int32_t aggressive) {
+    @autoreleasepool {
+        cp_md_trim_caches(aggressive);
+        return 1;
+    }
 }
 
 // 1: a new frame of an animated picture is ready for md_image_pixels.

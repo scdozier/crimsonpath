@@ -509,13 +509,13 @@ pub fn merged_app_dirs(path: str) -> Vec<str> {
     [clean]
 }
 
-/// Lists and merges multiple directories, deduplicating entries by case-insensitive filename (first directory wins).
-pub fn list_merged_directories(
+priv fn list_merged_directories_impl(
     dirs: Vec<str>,
     show_hidden: bool,
     sort: cp.core.SortKey,
     ascending: bool,
     filter_text: str,
+    count_subitems: bool,
 ) -> Vec<cp.core.FsEntry> needs { std.sys.Fs } {
     let filter_low = cp.core.ascii_lower(filter_text.trim())
     let has_filter = !filter_low.is_empty()
@@ -530,7 +530,7 @@ pub fn list_merged_directories(
         } catch {
             std.sys.IoError { .. } => continue
         }
-        let count_sub = raw.len() <= 200u64
+        let count_sub = count_subitems && raw.len() <= 200u64
         for i in 0u64..raw.len() {
             let de = raw[i]
             let is_hidden = de.hidden || de.name.starts_with(".")
@@ -557,16 +557,29 @@ pub fn list_merged_directories(
     sort_entries_by(move entries, sort, ascending)
 }
 
-pub fn list_directory(
-    dir: str,
+/// Lists and merges multiple directories, deduplicating entries by case-insensitive filename (first directory wins).
+pub fn list_merged_directories(
+    dirs: Vec<str>,
     show_hidden: bool,
     sort: cp.core.SortKey,
     ascending: bool,
     filter_text: str,
 ) -> Vec<cp.core.FsEntry> needs { std.sys.Fs } {
+    list_merged_directories_impl(dirs, show_hidden, sort, ascending, filter_text, true)
+}
+
+priv fn list_directory_impl(
+    dir: str,
+    show_hidden: bool,
+    sort: cp.core.SortKey,
+    ascending: bool,
+    filter_text: str,
+    include_git: bool,
+    count_subitems: bool,
+) -> Vec<cp.core.FsEntry> needs { std.sys.Fs } {
     let merged = merged_app_dirs(dir)
     if merged.len() > 1u64 {
-        return list_merged_directories(merged, show_hidden, sort, ascending, filter_text)
+        return list_merged_directories_impl(merged, show_hidden, sort, ascending, filter_text, count_subitems)
     }
 
     let raw = try {
@@ -577,14 +590,18 @@ pub fn list_directory(
 
     let filter_low = cp.core.ascii_lower(filter_text.trim())
     let has_filter = !filter_low.is_empty()
-    let is_cloud = dir.contains("/Library/Mobile Documents/")
-        || dir.ends_with("/Library/Mobile Documents")
-        || dir.contains("/Library/CloudStorage/")
-        || dir.ends_with("/Library/CloudStorage")
-        || dir.contains("/Dropbox/")
-        || dir.ends_with("/Dropbox")
-    let git_map: Map<str, str> = if is_cloud { Map.new() } else { collect_dir_git_status(dir) }
-    let count_sub = !is_cloud && raw.len() <= 200u64
+    let is_cloud = if include_git || count_subitems {
+        dir.contains("/Library/Mobile Documents/")
+            || dir.ends_with("/Library/Mobile Documents")
+            || dir.contains("/Library/CloudStorage/")
+            || dir.ends_with("/Library/CloudStorage")
+            || dir.contains("/Dropbox/")
+            || dir.ends_with("/Dropbox")
+    } else {
+        false
+    }
+    let git_map: Map<str, str> = if include_git && !is_cloud { collect_dir_git_status(dir) } else { Map.new() }
+    let count_sub = count_subitems && !is_cloud && raw.len() <= 200u64
 
     let entries: Vec<cp.core.FsEntry> = Vec.with_capacity(raw.len())
     for i in 0u64..raw.len() {
@@ -605,6 +622,27 @@ pub fn list_directory(
     }
 
     sort_entries_by(move entries, sort, ascending)
+}
+
+pub fn list_directory(
+    dir: str,
+    show_hidden: bool,
+    sort: cp.core.SortKey,
+    ascending: bool,
+    filter_text: str,
+) -> Vec<cp.core.FsEntry> needs { std.sys.Fs } {
+    list_directory_impl(dir, show_hidden, sort, ascending, filter_text, true, true)
+}
+
+/// Fast non-blocking directory listing without synchronous git diff or subfolder readdir counts.
+pub fn list_directory_fast(
+    dir: str,
+    show_hidden: bool,
+    sort: cp.core.SortKey,
+    ascending: bool,
+    filter_text: str,
+) -> Vec<cp.core.FsEntry> needs { std.sys.Fs } {
+    list_directory_impl(dir, show_hidden, sort, ascending, filter_text, false, false)
 }
 
 priv fn should_skip_recent_dir(name: str) -> bool {

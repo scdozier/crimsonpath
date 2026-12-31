@@ -91,6 +91,7 @@ BOOL cp_updater_verify_sha256(NSString *path, NSString *expected) {
 @end
 
 static int g_pipe[2] = {-1, -1};
+static BOOL g_updater_inited;
 static NSURLSession *g_session;
 static dispatch_queue_t g_worker;
 static void (^g_result)(void);
@@ -104,8 +105,19 @@ static void cp_wake(void) {
     do { n = write(g_pipe[1], &byte, 1); } while (n < 0 && errno == EINTR);
 }
 
+static NSURLSession *cp_ensure_session_locked(void) {
+    if (g_session != nil) return g_session;
+    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    config.HTTPAdditionalHeaders = @{@"User-Agent": @"CrimsonPath-Updater", @"Accept": @"application/vnd.github+json"};
+    config.HTTPShouldSetCookies = NO;
+    config.timeoutIntervalForRequest = 30;
+    config.timeoutIntervalForResource = 600;
+    g_session = [NSURLSession sessionWithConfiguration:config delegate:[CpUpdateRedirects new] delegateQueue:nil];
+    return g_session;
+}
+
 int32_t cp_updater_init(void) {
-    if (g_session) return g_pipe[0];
+    if (g_updater_inited) return g_pipe[0];
     if (pipe(g_pipe) != 0) return -1;
     for (int i = 0; i < 2; ++i) {
         if (fcntl(g_pipe[i], F_SETFL, O_NONBLOCK) != 0 || fcntl(g_pipe[i], F_SETFD, FD_CLOEXEC) != 0) {
@@ -114,17 +126,12 @@ int32_t cp_updater_init(void) {
             return -1;
         }
     }
-    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-    config.HTTPAdditionalHeaders = @{@"User-Agent": @"CrimsonPath-Updater", @"Accept": @"application/vnd.github+json"};
-    config.HTTPShouldSetCookies = NO;
-    config.timeoutIntervalForRequest = 30;
-    config.timeoutIntervalForResource = 600;
-    g_session = [NSURLSession sessionWithConfiguration:config delegate:[CpUpdateRedirects new] delegateQueue:nil];
     g_worker = dispatch_queue_create("com.scdozier.crimsonpath.updater", DISPATCH_QUEUE_SERIAL);
+    g_updater_inited = YES;
     return g_pipe[0];
 }
 
-BOOL cp_updater_enabled(void) { return g_session != nil; }
+BOOL cp_updater_enabled(void) { return g_updater_inited; }
 BOOL cp_updater_automatic(void) { return [NSUserDefaults.standardUserDefaults boolForKey:CPAutoKey]; }
 
 void cp_updater_request_check(void) {
@@ -144,7 +151,8 @@ static void cp_fetch(NSString *url, void (^consume)(NSURL *)) {
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     @synchronized (g_worker) {
         if (g_stopping) return;
-        NSURLSessionDownloadTask *task = [g_session downloadTaskWithURL:[NSURL URLWithString:url]
+        NSURLSession *sess = cp_ensure_session_locked();
+        NSURLSessionDownloadTask *task = [sess downloadTaskWithURL:[NSURL URLWithString:url]
             completionHandler:^(NSURL *file, NSURLResponse *response, NSError *error) {
                 if (!error && file && [(NSHTTPURLResponse *)response statusCode] == 200) consume(file);
                 dispatch_semaphore_signal(done);
@@ -294,7 +302,7 @@ static void cp_check(BOOL manual) {
     g_manual = manual;
     g_busy = YES;
     NSBundle *bundle = NSBundle.mainBundle;
-    NSString *version = cp_string(bundle.infoDictionary[@"CFBundleShortVersionString"]) ?: @"0.1.1";
+    NSString *version = cp_string(bundle.infoDictionary[@"CFBundleShortVersionString"]) ?: @"0.1.2";
     struct stat st;
     NSString *path = bundle.bundlePath;
     g_target = cp_directory(path, &st) ? path.stringByResolvingSymlinksInPath : nil;
@@ -340,7 +348,9 @@ int32_t cp_updater_finish(int32_t authorized, const uint8_t *socket, size_t sock
     if (!cp_updater_enabled()) return 0;
     @synchronized (g_worker) {
         g_stopping = YES;
-        [g_session invalidateAndCancel];
+        if (g_session != nil) {
+            [g_session invalidateAndCancel];
+        }
     }
     dispatch_sync(g_worker, ^{});
     g_result = nil;
@@ -371,6 +381,7 @@ int32_t cp_updater_finish(int32_t authorized, const uint8_t *socket, size_t sock
     g_pipe[0] = g_pipe[1] = -1;
     g_session = nil;
     g_worker = nil;
+    g_updater_inited = NO;
     return 0;
 }
 

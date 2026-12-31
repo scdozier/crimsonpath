@@ -294,6 +294,9 @@ pub fn build_shell(
     if list_cols_has_closing_dirs(s) {
         sh.every("dir_close_settle", std.time.millis(30), .Noop)
     }
+    if s.settings_dirty_due_ns > 0i64 || s.session_dirty_due_ns > 0i64 || s.editor.draft_autosave_due_ns > 0i64 {
+        sh.every("deferred_save", std.time.millis(500), .Noop)
+    }
     if s.places.wake_fd is .Some(plfd) {
         sh.fd(plfd, .Noop)
     }
@@ -564,7 +567,43 @@ priv fn drain_macos_bridge_events(
     }
 }
 
-priv fn sync_watches(s: AppState, mut watched: str) needs { CpMacOs } {
+priv fn sync_watches(mut s: AppState, mut watched: str) needs { CpMacOs } {
+    let sig_b = std.bytes.Bytes.with_capacity(160u64)
+    if s.win_mgr.initialized {
+        for w in s.win_mgr.windows {
+            if w.id == s.win_mgr.active_win {
+                for p in s.panes {
+                    sig_b.push_str(p.path)
+                    sig_b.push_byte(':')
+                    for ed in p.expanded_dirs {
+                        sig_b.push_str(ed)
+                        sig_b.push_byte(',')
+                    }
+                    sig_b.push_byte('|')
+                }
+            } else if w.active_tab_idx < w.tabs.len() {
+                for p in w.tabs[w.active_tab_idx].panes {
+                    sig_b.push_str(p.path)
+                    sig_b.push_byte('|')
+                }
+            }
+        }
+    } else {
+        for p in s.panes {
+            sig_b.push_str(p.path)
+            sig_b.push_byte(':')
+            for ed in p.expanded_dirs {
+                sig_b.push_str(ed)
+                sig_b.push_byte(',')
+            }
+            sig_b.push_byte('|')
+        }
+    }
+    let sig = sig_b.to_str() ?? ""
+    if sig == s.last_watch_sig {
+        return
+    }
+    s.last_watch_sig = sig
     let dirs: Vec<str> = []
     for d in tabs_all_watched_dirs(s) {
         for md in cp.fs.merged_app_dirs(d) {
@@ -839,12 +878,18 @@ priv fn run_desktop_runner(
     let cleanup_res_ch = std.sync.Channel.new<CleanupRes>(12u64)
     let cleanup_res_sink = cleanup_res_ch.sink()
     state.pages.cleanup_worker_active = true
+    let ai_req_ch = std.sync.Channel.new<AiBgReq>(4u64)
+    let ai_req_sink = ai_req_ch.sink()
+    let ai_res_ch = std.sync.Channel.new<AiBgRes>(4u64)
+    let ai_res_sink = ai_res_ch.sink()
+    state.ai_worker_active = true
 
     scope {
         let git_task = fork { devtools_bg_worker(git_req_ch, dt_res_sink_git) }
         let nm_task = fork { devtools_bg_worker(nm_req_ch, dt_res_sink_nm) }
         let pkg_task = fork { pages_pkg_bg_worker(pkg_req_ch, pkg_res_sink) }
         let cleanup_task = fork { cleanup_bg_worker(cleanup_req_ch, cleanup_res_sink) }
+        let ai_task = fork { ai_bg_worker(ai_req_ch, ai_res_sink) }
         defer {
             let _ = CpCleanup.set_active_gen(state.pages.clean_scan_gen + 1000u64)
             std.sync.Sink.close(git_req_sink)
@@ -855,18 +900,23 @@ priv fn run_desktop_runner(
             std.sync.Sink.release(move pkg_req_sink)
             std.sync.Sink.close(cleanup_req_sink)
             std.sync.Sink.release(move cleanup_req_sink)
+            std.sync.Sink.close(ai_req_sink)
+            std.sync.Sink.release(move ai_req_sink)
             // Unblock any worker currently waiting on a full result channel before joining.
             std.sync.Channel.close(dt_res_ch)
             std.sync.Channel.close(pkg_res_ch)
             std.sync.Channel.close(cleanup_res_ch)
+            std.sync.Channel.close(ai_res_ch)
             let _ = std.tasks.Task.join_ok(move git_task)
             let _ = std.tasks.Task.join_ok(move nm_task)
             let _ = std.tasks.Task.join_ok(move pkg_task)
             let _ = std.tasks.Task.join_ok(move cleanup_task)
+            let _ = std.tasks.Task.join_ok(move ai_task)
             std.sync.Sink.release(move dt_res_sink_git)
             std.sync.Sink.release(move dt_res_sink_nm)
             std.sync.Sink.release(move pkg_res_sink)
             std.sync.Sink.release(move cleanup_res_sink)
+            std.sync.Sink.release(move ai_res_sink)
             std.sync.Channel.release(move git_req_ch)
             std.sync.Channel.release(move nm_req_ch)
             std.sync.Channel.release(move dt_res_ch)
@@ -874,20 +924,34 @@ priv fn run_desktop_runner(
             std.sync.Channel.release(move pkg_res_ch)
             std.sync.Channel.release(move cleanup_req_ch)
             std.sync.Channel.release(move cleanup_res_ch)
+            std.sync.Channel.release(move ai_req_ch)
+            std.sync.Channel.release(move ai_res_ch)
         }
 
         let watched = ""
         let boot_turns: u8 = 0
         let mac_sync_done = false
         let reopen_hooked = false
+        let macos_menus_ready = false
+        let dt_menus_ready = false
+        let tabs_menus_ready = false
+        let places_menus_ready = false
 
         while !state.quit_requested {
             let ar_pool = CpMacOs.autorelease_push()
             defer { let _ = CpMacOs.autorelease_pop(ar_pool) }
-            let _ = CpMacOs.ensure_menus()
-            let _ = CpDevtools.ensure_menus()
-            let _ = CpTabs.ensure_menus()
-            let _ = CpPlaces.ensure_menus()
+            if !macos_menus_ready {
+                if CpMacOs.ensure_menus() != 0 { macos_menus_ready = true }
+            }
+            if !dt_menus_ready {
+                if CpDevtools.ensure_menus() != 0 { dt_menus_ready = true }
+            }
+            if !tabs_menus_ready {
+                if CpTabs.ensure_menus() != 0 { tabs_menus_ready = true }
+            }
+            if !places_menus_ready {
+                if CpPlaces.ensure_menus() != 0 { places_menus_ready = true }
+            }
             if !reopen_hooked {
                 if CpMacOs.install_reopen_hook() != 0 {
                     reopen_hooked = true
@@ -895,7 +959,6 @@ priv fn run_desktop_runner(
             }
             drain_macos_bridge_events(mut state, mut r)
             drain_tabs_bridge_events(mut state, mut r)
-            sync_tabs_native_menus(state)
             drain_glass_bridge_events(mut state, mut r)
             settings_window_drain_events(mut state, mut r)
             get_info_drain_events(mut state, mut r)
@@ -909,6 +972,7 @@ priv fn run_desktop_runner(
             let dt_updated = devtools_drain_runtime(mut state, mut r, git_req_sink, nm_req_sink, dt_res_ch)
             let pkg_updated = pages_drain_pkg_worker(mut state, pkg_req_sink, pkg_res_ch)
             let cleanup_updated = cleanup_drain_worker(mut state, cleanup_req_sink, cleanup_res_ch)
+            let ai_updated = ai_drain_worker(mut state, ai_req_sink, ai_res_ch)
             let _ = drag_drain_actions(mut state, mut r, qa_fd, macos_fd, false)
             let (st_after, r_after) = drag_maybe_run_session(move state, move r, qa_fd, macos_fd)
             state = move st_after
@@ -947,7 +1011,7 @@ priv fn run_desktop_runner(
                 break
             }
 
-            sync_watches(state, mut watched)
+            sync_watches(mut state, mut watched)
 
             let active_wid = state.win_mgr.active_win
             let thumbs_before = state.image_ids.len() + state.image_failed.len()
@@ -964,16 +1028,15 @@ priv fn run_desktop_runner(
             let dt_updated_after = devtools_drain_runtime(mut state, mut r, git_req_sink, nm_req_sink, dt_res_ch)
             let pkg_updated_after = pages_drain_pkg_worker(mut state, pkg_req_sink, pkg_res_ch)
             let cleanup_updated_after = cleanup_drain_worker(mut state, cleanup_req_sink, cleanup_res_ch)
+            let ai_updated_after = ai_drain_worker(mut state, ai_req_sink, ai_res_ch)
             sync_glass_for_window(mut state)
-            settings_window_sync_native(mut state)
-            get_info_sync_native(mut state)
             let import_updated = sync_device_import_for_window(mut state)
             if flush_pointer_ops(mut state) {
                 r.invalidate_all()
                 r.wake_now()
             }
             // Nothing ticks while idle, so ask for another turn only when initial boot or updates arrived.
-            if boot_turns < 3 || dt_updated || dt_updated_after || macos_updated || cloud_updated || search_updated || views_updated || places_updated || network_updated || import_updated || copy_updated || pkg_updated || pkg_updated_after || cleanup_updated || cleanup_updated_after || state.image_ids.len() + state.image_failed.len() != thumbs_before {
+            if boot_turns < 3 || dt_updated || dt_updated_after || macos_updated || cloud_updated || search_updated || views_updated || places_updated || network_updated || import_updated || copy_updated || pkg_updated || pkg_updated_after || cleanup_updated || cleanup_updated_after || ai_updated || ai_updated_after || state.image_ids.len() + state.image_failed.len() != thumbs_before {
                 boot_turns = std.num.min(boot_turns + 1, 3)
                 r.invalidate(active_wid)
                 r.wake_now()
@@ -981,7 +1044,9 @@ priv fn run_desktop_runner(
             if state.pending_screenshot_path.is_some() {
                 r.invalidate(active_wid)
             }
-            sync_tabs_native_menus(state)
+            if tabs_menus_ready {
+                sync_tabs_native_menus(mut state)
+            }
 
             let keep_going = step_multi_window_turn(mut r, mut state, qa_fd, macos_fd, glass_fd, cloud_fd, import_fd)
             if !keep_going {
@@ -1025,6 +1090,15 @@ priv fn run_desktop_runner(
                 state.screenshot_seq += 1u64
             }
         }
+        if state.editor.is_draft && state.editor.draft_autosave_due_ns > 0i64 {
+            state.editor.draft_autosave_due_ns = 0i64
+            editor_autosave_draft(state)
+        }
+        if state.settings_dirty_due_ns > 0i64 {
+            state.settings_dirty_due_ns = 0i64
+            persist_settings(state)
+        }
+        state.session_dirty_due_ns = 0i64
         session_save(mut state)
     }
     0u8

@@ -723,3 +723,16 @@ test "ai project discovery and server attribution exclude /tmp and /private/tmp 
         assert servers[6].pid == 107u64 && servers[6].project_path == "/Users/me/proj" && servers[6].project_name == "proj"
     }
 }
+
+test "parse_native_mac_sysinfo formats hardware, memory, os, and uptime without subprocesses" {
+    let raw = "Mac16,1\tApple M4 Max\t68719476736\tmacOS 15.4 (24E248)\tdemo-mac.local\t183900"
+    let info = parse_native_mac_sysinfo(raw, 1_000_000_000_000u64, 400_000_000_000u64)
+    assert info.model_name == "MacBook Pro (Mac16,1)"
+    assert info.chip == "Apple M4 Max"
+    assert info.memory_str == "64 GB"
+    assert info.macos_version == "macOS 15.4 (24E248)"
+    assert info.hostname == "demo-mac.local"
+    assert info.uptime_str == "2 days, 3:05"
+    assert info.disk_total_bytes == 1_000_000_000_000u64
+    assert info.disk_free_bytes == 400_000_000_000u64
+}

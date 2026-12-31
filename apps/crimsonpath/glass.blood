@@ -276,40 +276,51 @@ pub fn sync_glass_for_window(mut s: AppState) needs { CpGlass } {
         }
     }
 
-    let title_b = std.bytes.of_str(current_toolbar_title(s))
-    let filter_b = std.bytes.of_str(filter_txt)
-    let sel_b = std.bytes.of_str(sel_joined)
-    let tags_b = std.bytes.of_str(selected_tags_csv(s))
+    let title_str = current_toolbar_title(s)
+    let tags_csv = selected_tags_csv(s)
     let pop_open: i32 = if s.layout_popover_open { 1 } else { 0 }
     let modal_i: i32 = if any_modal_open(s) { 1 } else { 0 }
     let dl_space_i: i32 = if s.dl_space_panel_open { 1 } else { 0 }
-    let _ = CpGlass.set_appearance_mode(settings_appearance_mode_to_i32(settings_effective_appearance_mode(s)))
+    let app_mode_i = settings_appearance_mode_to_i32(settings_effective_appearance_mode(s))
+    let term_lbl = devtools_terminal_label(s)
+    let ed_lbl = devtools_editor_label(s)
+    let focused_i: i32 = if is_active_window_focused(s) { 1 } else { 0 }
+    let glass_sig = "${cg_wid}|${dark_i}|${app_mode_i}|${focused_i}|${sb_w.to_i64()}|${sb_hidden}|${is_folder}|${is_dl}|${dl_space_i}|${can_back}|${can_fwd}|${view_mode}|${sort_key}|${sort_asc}|${pop_open}|${has_sel}|${modal_i}|${s.win_w.to_i64()}x${s.win_h.to_i64()}|${title_str}|${filter_txt}|${sel_joined}|${tags_csv}|${term_lbl}|${ed_lbl}"
 
-    let _ = CpGlass.sync_window(
-        cg_wid,
-        dark_i,
-        sb_w,
-        sb_hidden,
-        is_folder,
-        is_dl,
-        dl_space_i,
-        can_back,
-        can_fwd,
-        view_mode,
-        sort_key,
-        sort_asc,
-        pop_open,
-        has_sel,
-        modal_i,
-        title_b.view_of(),
-        filter_b.view_of(),
-        sel_b.view_of(),
-        tags_b.view_of(),
-    )
-
-    let term_b = std.bytes.of_str(devtools_terminal_label(s))
-    let ed_b = std.bytes.of_str(devtools_editor_label(s))
-    let _ = CpGlass.set_dev_tooltips(cg_wid, term_b.view_of(), ed_b.view_of())
+    if glass_sig != s.last_glass_sig {
+        let title_b = std.bytes.of_str(title_str)
+        let filter_b = std.bytes.of_str(filter_txt)
+        let sel_b = std.bytes.of_str(sel_joined)
+        let tags_b = std.bytes.of_str(tags_csv)
+        let _ = CpGlass.set_appearance_mode(app_mode_i)
+        let synced = CpGlass.sync_window(
+            cg_wid,
+            dark_i,
+            sb_w,
+            sb_hidden,
+            is_folder,
+            is_dl,
+            dl_space_i,
+            can_back,
+            can_fwd,
+            view_mode,
+            sort_key,
+            sort_asc,
+            pop_open,
+            has_sel,
+            modal_i,
+            title_b.view_of(),
+            filter_b.view_of(),
+            sel_b.view_of(),
+            tags_b.view_of(),
+        )
+        let term_b = std.bytes.of_str(term_lbl)
+        let ed_b = std.bytes.of_str(ed_lbl)
+        let _ = CpGlass.set_dev_tooltips(cg_wid, term_b.view_of(), ed_b.view_of())
+        if synced != 0 {
+            s.last_glass_sig = glass_sig
+        }
+    }
     tags_sync_toolbar(mut s, cg_wid)
 
     if s.pending_focus_search {

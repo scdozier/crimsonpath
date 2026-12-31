@@ -210,6 +210,10 @@ pub struct AppState {
     pub ai_snapshot: cp.core.AiAgentsSnapshot = cp.core.AiAgentsSnapshot {}
     pub ai_dashboard: cp.tools.AiDashboard = cp.tools.AiDashboard {}
     pub ai_scanned: bool = false
+    pub ai_worker_active: bool = false
+    pub ai_scan_pending: bool = false
+    pub ai_scanning: bool = false
+    pub ai_scan_gen: u64 = 0u64
     pub ai_selected_project_idx: Option<u64> = .None
     pub ai_detail_target: str = ""
     pub ai_detail_kind: str = ""
@@ -265,6 +269,18 @@ pub struct AppState {
     pub mac_traffic_lights_ok: bool = false
     pub mac_traffic_zoom_right: f32 = 0.0
     pub mac_traffic_max_y: f32 = 0.0
+    pub db_schema_initialized: bool = false
+    pub db_tags_cache: Option<Map<str, Vec<str>>> = .None
+    pub settings_dirty_due_ns: i64 = 0i64
+    pub session_dirty_due_ns: i64 = 0i64
+    pub last_glass_sig: str = ""
+    pub last_ctx_sig: Map<WinId, str> = Map.new()
+    pub last_rename_visible: bool = false
+    pub last_drop_targets_sig: str = ""
+    pub last_md_active: bool = false
+    pub last_tabs_menu_swap: i32 = -1
+    pub last_tabs_menu_layout: i32 = -1
+    pub last_watch_sig: str = ""
 
     // Undo / Redo & Status Toast & QA flags
     pub undo_stack: Vec<cp.core.UndoRecord> = []

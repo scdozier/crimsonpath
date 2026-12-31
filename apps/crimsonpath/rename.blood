@@ -10,9 +10,13 @@ pub fn rename_sync_native(mut state: AppState, mut r: ui.app.Runner<WinId, AppMs
         ""
     }
     if path.is_empty() {
-        let _ = CpMacOs.rename_hide()
+        if state.last_rename_visible {
+            state.last_rename_visible = false
+            let _ = CpMacOs.rename_hide()
+        }
         return
     }
+    state.last_rename_visible = true
     let wid = state.win_mgr.active_win
     let .Some(wi) = find_window_idx(state, wid) else { return }
     let cg_wid = state.win_mgr.windows[wi].cg_wid

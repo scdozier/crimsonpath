@@ -703,7 +703,14 @@ pub fn msg_affects_session(msg: AppMsg) -> bool {
 
 pub fn tabs_ext_after_update(mut s: AppState, affected: bool) needs { std.sys.Fs } {
     if affected {
-        session_save(mut s)
+        // In live desktop mode, debounce session.json writes by 1s (flushed immediately on quit/close);
+        // keep synchronous writes in headless/unit tests so persistence assertions see immediate state.
+        if s.cloud.native_ready && !s.quit_requested {
+            s.session_dirty_due_ns = s.now_ns + 1_000_000_000i64
+        } else {
+            s.session_dirty_due_ns = 0i64
+            session_save(mut s)
+        }
     }
 }
 
@@ -1176,10 +1183,14 @@ pub fn drain_tabs_bridge_events(
     }
 }
 
-pub fn sync_tabs_native_menus(s: AppState) needs { CpTabs } {
+pub fn sync_tabs_native_menus(mut s: AppState) needs { CpTabs } {
     let can_swap: i32 = if cp.core.LayoutKind.pane_count(s.layout_kind) >= 2u64 && s.panes.len() >= 2u64 { 1 } else { 0 }
     let layout_idx = tabs_layout_index(s.layout_kind)
-    let _ = CpTabs.sync_menus(can_swap, layout_idx)
+    if can_swap != s.last_tabs_menu_swap || layout_idx != s.last_tabs_menu_layout {
+        s.last_tabs_menu_swap = can_swap
+        s.last_tabs_menu_layout = layout_idx
+        let _ = CpTabs.sync_menus(can_swap, layout_idx)
+    }
 }
 
 // ---------- QA Server Actions ----------

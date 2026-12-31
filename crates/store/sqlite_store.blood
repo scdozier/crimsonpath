@@ -93,6 +93,11 @@ priv fn init_schema(mut db: bsqlite.Database, is_disk: bool) needs { std.sys.Fs 
     )?
 }
 
+priv fn init_fast_pragmas(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError } {
+    exec_sql(mut db, "set busy_timeout", "PRAGMA busy_timeout = 5000")?
+    exec_sql(mut db, "set synchronous", "PRAGMA synchronous = NORMAL")?
+}
+
 /// Opens (or creates) the persistent CrimsonPath database at `path`, creating its parent directory first.
 pub fn CrimsonStore.open(path: str) -> CrimsonStore needs { std.sys.Fs } fails { StoreError } {
     let parent = cp.core.path_parent(path)
@@ -103,6 +108,27 @@ pub fn CrimsonStore.open(path: str) -> CrimsonStore needs { std.sys.Fs } fails {
         e => fail sql_err("open $path failed", e)
     }
     let init_res = try { init_schema(mut db, true)? }
+    if init_res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail StoreError { message: e.message.clone() }
+    }
+    CrimsonStore { db }
+}
+
+/// Fast-opens an already-initialized persistent CrimsonPath database at `path`
+/// without `make_dir_all`, persistent WAL setup, or schema DDL checks.
+/// Fails without creating a file when `path` does not already exist as a non-empty database.
+pub fn CrimsonStore.open_fast(path: str) -> CrimsonStore needs { std.sys.Fs } fails { StoreError } {
+    let st = std.sys.Fs.stat(path) catch {
+        e => fail StoreError { message: "open_fast $path failed: ${std.text.show(e.kind)}" }
+    }
+    if st.kind != .File || st.len == 0u64 {
+        fail StoreError { message: "open_fast $path failed: database not initialized" }
+    }
+    let db = bsqlite.Database.open_rw(path) catch {
+        e => fail sql_err("open_fast $path failed", e)
+    }
+    let init_res = try { init_fast_pragmas(mut db)? }
     if init_res is .Err(e) {
         bsqlite.Database.close(move db)
         fail StoreError { message: e.message.clone() }

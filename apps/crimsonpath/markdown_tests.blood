@@ -492,3 +492,96 @@ test "w2 editor: line virtualization renders only visible lines and responds to 
         assert sess.scene.rect_of(ws_id.child("line_100")).is_some()
     }
 }
+
+test "markdown SVG content keys survive prose edits and large preview virtualizes cleanly" {
+    let svg_a = "<svg width='120' height='60'><text x='10' y='20'>Hello</text></svg>"
+    let svg_b = "<svg width='120' height='60'><text x='10' y='20'>World</text></svg>"
+    assert md_svg_content_key(true, svg_a) == md_svg_content_key(true, svg_a)
+    assert md_svg_content_key(true, svg_a) != md_svg_content_key(false, svg_a)
+    assert md_svg_content_key(true, svg_a) != md_svg_content_key(true, svg_b)
+
+    // Build a large >40-block Markdown document with fenced code blocks and verify
+    // cached code tokens + virtualized preview fit in a compact Scene capacity.
+    let body = std.bytes.Bytes.with_capacity(4096u64)
+    body.push_str("# Large Document\n\n")
+    for i in 0u64..80u64 {
+        body.push_str("## Section ${i}\n\nParagraph ${i} with some prose.\n\n")
+    }
+    body.push_str("```rust\nfn main() { let x = 42; }\n```\n")
+    let md_src = body.to_str() ?? ""
+
+    let s = AppState {
+        win_w: 1360.0,
+        win_h: 860.0,
+        active_tab: .MarkdownDoc,
+        md_open_path: .Some("/tmp/large.md"),
+        md_title: "large.md",
+        md_text: md_src,
+        md_mode: .Preview,
+        editor: EditorState { is_markdown: true },
+    }
+    editor_sync_index(mut s)
+    assert s.editor.parsed_md_valid
+    assert s.editor.parsed_md_doc.blocks.len() > 100u64
+    assert !s.editor.cached_code_blocks.is_empty()
+
+    let sess = ui.Session.open<AppMsg>(2048u64, s.win_w, s.win_h)
+    defer { sess.scene.close() }
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    sess.scene.invalidate()
+    let _ = sess.scene.step_outline_with(s, mut shell, text, draw_app)
+    assert shell.quads > 10u64 && shell.quads < 1800u64
+
+    // PreviewScroll must clamp to [0, md_preview_max_scroll] so scrolling past the bottom never builds dead air.
+    let max_s = md_preview_max_scroll(s)
+    assert max_s > 0.0
+    provide { std.sys.Host } {
+        update_editor_msg(mut s, .PreviewScroll(max_s + 5000.0))
+        assert std.f32.abs(s.editor.preview_scroll_y - max_s) < 0.01
+        update_editor_msg(mut s, .PreviewScroll(-max_s - 5000.0))
+        assert s.editor.preview_scroll_y == 0.0
+    }
+}
+
+test "incremental lexer checkpoints stay exact when edits occur earlier than cursor" {
+    provide { std.sys.Host } {
+        let lines = std.bytes.Bytes.with_capacity(4096u64)
+        for i in 0u64..160u64 {
+            lines.push_str("let v_${i} = ${i};\n")
+        }
+        let initial = lines.to_str() ?? ""
+        let s = AppState {
+            active_tab: .MarkdownDoc,
+            md_open_path: .Some("/tmp/demo.rs"),
+            md_text: initial.clone(),
+            md_saved_text: initial.clone(),
+            md_cursor: initial.len(),
+            editor: EditorState { syntax_lang: "rust" },
+        }
+        editor_sync_index(mut s)
+        assert s.editor.lex_checkpoints.len() == 2u64
+
+        // Insert a block comment opener on line 0 while cursor is still at EOF (after checkpoint 1 = line 128).
+        let edited = "/*\n${initial}"
+        editor_set_text_edited(mut s, edited.clone())
+
+        // Compare incremental checkpoint at line 128 against a fresh from-scratch lex.
+        let fresh = AppState {
+            active_tab: .MarkdownDoc,
+            md_open_path: .Some("/tmp/demo.rs"),
+            md_text: edited.clone(),
+            md_saved_text: edited,
+            editor: EditorState { syntax_lang: "rust" },
+        }
+        editor_sync_index(mut fresh)
+        assert s.editor.lex_checkpoints.len() == fresh.editor.lex_checkpoints.len()
+        let cp_inc = s.editor.lex_checkpoints[1u64]
+        let cp_ref = fresh.editor.lex_checkpoints[1u64]
+        let inc_spans: Vec<syntax.Span> = []
+        let ref_spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut cp_inc, "let v_128 = 128;", mut inc_spans)
+        syntax.lex_line(mut cp_ref, "let v_128 = 128;", mut ref_spans)
+        assert inc_spans == ref_spans
+    }
+}

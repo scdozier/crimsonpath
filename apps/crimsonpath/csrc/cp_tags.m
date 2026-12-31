@@ -17,6 +17,7 @@ static const char *kFinderInfoXattr = "com.apple.FinderInfo";
 static int             g_tags_pipe[2]        = { -1, -1 };
 static BOOL            g_tags_inited         = NO;
 static atomic_bool     g_spotlight_started   = false;
+static atomic_bool     g_spotlight_done      = false;
 static pthread_mutex_t g_tags_disc_lock      = PTHREAD_MUTEX_INITIALIZER;
 static NSData         *g_tags_disc_ready     = nil;
 
@@ -519,7 +520,11 @@ int32_t cp_tags_discover_spotlight_start(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
             MDQueryRef q = MDQueryCreate(kCFAllocatorDefault, CFSTR("kMDItemUserTags == \"*\""), NULL, NULL);
-            if (q == NULL) return;
+            if (q == NULL) {
+                atomic_store(&g_spotlight_done, true);
+                tags_signal_pipe();
+                return;
+            }
             MDQuerySetMaxCount(q, 200);
             BOOL ok = MDQueryExecute(q, kMDQuerySynchronous);
             NSMutableArray<NSString *> *found = [NSMutableArray array];
@@ -558,11 +563,25 @@ int32_t cp_tags_discover_spotlight_start(void) {
                 pthread_mutex_lock(&g_tags_disc_lock);
                 g_tags_disc_ready = utf8;
                 pthread_mutex_unlock(&g_tags_disc_lock);
-                tags_signal_pipe();
             }
+            atomic_store(&g_spotlight_done, true);
+            tags_signal_pipe();
         }
     });
     return 1;
+}
+
+/// 0 = still running, 1 = results ready to poll, 2 = completed with no remaining results.
+int32_t cp_tags_discover_spotlight_state(void) {
+    if (g_tags_pipe[0] >= 0) {
+        uint8_t drain[32];
+        while (read(g_tags_pipe[0], drain, sizeof(drain)) > 0) {}
+    }
+    pthread_mutex_lock(&g_tags_disc_lock);
+    BOOL hasData = (g_tags_disc_ready != nil && g_tags_disc_ready.length > 0);
+    pthread_mutex_unlock(&g_tags_disc_lock);
+    if (hasData) return 1;
+    return atomic_load(&g_spotlight_done) ? 2 : 0;
 }
 
 int32_t cp_tags_discover_spotlight_poll(uint8_t *out_buf, size_t out_cap) {

@@ -763,6 +763,18 @@ int32_t cp_import_popup_menu(int32_t cg_wid, float x, float y) {
     }
 }
 
+int32_t cp_import_has_pending(void) {
+    if (g_import_pipe[0] >= 0) {
+        uint8_t drain[64];
+        while (read(g_import_pipe[0], drain, sizeof(drain)) > 0) {
+        }
+    }
+    pthread_mutex_lock(&g_import_lock);
+    int32_t has = (g_import_queue != nil && g_import_queue.count > 0) ? 1 : 0;
+    pthread_mutex_unlock(&g_import_lock);
+    return has;
+}
+
 int32_t cp_import_take_imported(uint8_t *out_buf, size_t out_cap, int32_t *out_cg_wid) {
     @autoreleasepool {
         if (g_import_pipe[0] >= 0) {

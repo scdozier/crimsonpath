@@ -163,42 +163,222 @@ priv fn md_lane_width(s: AppState) -> f32 {
     std.num.max(200.0, std.num.min(680.0, pane_w - 56.0))
 }
 
+@overflow(wrap)
+priv fn md_svg_hash_hex(raw_svg: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..raw_svg.len() {
+        h = (h ^ raw_svg.byte(i).to_u64()) * 1099511628211u64
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift: u64 = 60u64
+    for _ in 0u64..16u64 {
+        let nib = (h >> shift) & 15u64
+        let ch: view str = digits[nib..(nib + 1u64)]
+        out.push(ch)
+        if shift >= 4u64 { shift -= 4u64 }
+    }
+    out
+}
+
+/// Content-addressed GPU texture key for Mermaid/Math SVGs so typing prose does not invalidate unchanged diagrams.
+pub fn md_svg_content_key(dark: bool, raw_svg: str) -> str {
+    let mode = if dark { "d" } else { "l" }
+    "md_svg:${mode}:h:${md_svg_hash_hex(raw_svg)}"
+}
+
+/// Collects live SVG cache keys for the open Markdown document without re-parsing.
+pub fn md_collect_live_svg_keys(s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    if !s.editor.parsed_md_valid {
+        return out
+    }
+    let dark = s.theme.dark
+    let rev = s.md_doc_rev
+    for bi in 0u64..s.editor.parsed_md_doc.blocks.len() {
+        match s.editor.parsed_md_doc.blocks[bi] {
+            .Diagram { svg, .. } | .MathBlock { svg, .. } => {
+                out.push(md_svg_content_key(dark, svg))
+                out.push(md_svg_cache_key(dark, rev, bi))
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn md_estimate_block_height(block: MdBlock, col_w: f32) -> f32 {
+    let chars_per_line = std.num.max(20.0, col_w / 8.2)
+    match block {
+        .Heading { level, plain, .. } => {
+            let lh: f32 = match level { 1u8 => 42.0, 2u8 => 34.0, 3u8 => 28.0, _ => 24.0 }
+            let lines = std.num.max(1.0, (plain.len().to_f32() / (chars_per_line * 0.65)) + 0.99)
+            lines * lh + 11.0
+        }
+        .Paragraph { spans } => {
+            let total_chars: u64 = 0u64
+            for sp in spans { total_chars += sp.text.len() }
+            let lines = std.num.max(1.0, (total_chars.to_f32() / chars_per_line) + 0.99)
+            lines * 22.0 + 11.0
+        }
+        .BulletItem { spans, .. } | .OrderedItem { spans, .. } | .TaskItem { spans, .. } | .FootnoteDef { spans, .. } => {
+            let total_chars: u64 = 0u64
+            for sp in spans { total_chars += sp.text.len() }
+            let lines = std.num.max(1.0, (total_chars.to_f32() / std.num.max(16.0, chars_per_line - 6.0)) + 0.99)
+            lines * 22.0 + 11.0
+        }
+        .Quote { spans } => {
+            let total_chars: u64 = 0u64
+            for sp in spans { total_chars += sp.text.len() }
+            let lines = std.num.max(1.0, (total_chars.to_f32() / chars_per_line) + 0.99)
+            lines * 21.0 + 32.0
+        }
+        .Alert { body_lines, .. } => 44.0 + body_lines.len().to_f32() * 24.0
+        .CodeBlock { code, .. } => {
+            let n_lines: u64 = 1u64
+            for i in 0u64..code.len() { if code.byte(i) == '\n' { n_lines += 1u64 } }
+            46.0 + n_lines.to_f32() * 19.0 + 11.0
+        }
+        .Diagram { .. } => 280.0
+        .MathBlock { .. } => 96.0
+        .Table { rows, .. } => 36.0 + rows.len().to_f32() * 34.0 + 11.0
+        .Rule => 14.0
+        .Images { items } => std.num.max(120.0, items.len().to_f32() * 180.0)
+    }
+}
+
+priv fn md_preview_draw_properties(s: AppState, doc: MdParsedDoc, col_w: f32, mut v: ui.View<AppMsg>) {
+    if doc.props.is_empty() { return }
+    let max_k = 0u64
+    let max_v = 0u64
+    for p in doc.props {
+        if p.key.len() > max_k { max_k = p.key.len() }
+        if p.value.len() > max_v { max_v = p.value.len() }
+    }
+    let key_w = std.num.clamp(max_k.to_f32() * 7.5 + 16.0, 56.0, 124.0)
+    let prop_card_w = std.num.min(col_w, std.num.max(260.0, key_w + max_v.to_f32() * 7.8 + 42.0))
+    let card = v.style(ui.Style { bg: .Some(s.theme.card_bg), corners: .Squircle, radius: 9.0, border: .Some(chrome_soft_divider(s.theme)), border_w: 1.0 })
+    let label = md_type(s, mut v, 12.0, ui.FACE_MEDIUM, s.theme.text_muted)
+    let value = md_type(s, mut v, 13.0, ui.FACE_REGULAR, s.theme.text)
+    v.col("properties", ui.Box { style: card, w: ui.Sizing.fixed(prop_card_w), gap: 3.0, pad: ui.Insets.all(9.0) }) { mut v =>
+        let tog_st = v.style(ui.Style { hover_bg: .Some(s.theme.card_hover), radius: 6.0 })
+        v.row("toggle", ui.Box { style: tog_st, h: ui.Sizing.fixed(24.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            v.on_click(.MdToggleProps)
+            icon_view_weighted(mut v, "chev", if s.md_props_expanded { .ChevronDown } else { .ChevronRight }, 13.0, 10.5, ui.FACE_SEMIBOLD, s.theme.text_secondary)
+            chrome_text_cap(mut v, "lbl", "Properties", ui.Sizing.fill(), s.theme.text_secondary, 12.0, ui.FACE_MEDIUM)
+        }
+        if s.md_props_expanded {
+            for i in 0u64..doc.props.len() {
+                let prop = doc.props[i]
+                v.grid("prop_${i}", ui.Box { gap: 8.0, pad: ui.Insets.xy(prop.depth.to_f32() * 8.0, 2.0) }, [ui.GridTrack.Fixed { pt: key_w }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+                    v.text_box("key", prop.key, ui.Sizing.fill(), ui.Sizing.hug(), label)
+                    v.text_box("value", prop.value, ui.Sizing.fill(), ui.Sizing.hug(), value)
+                }
+            }
+        }
+    }
+}
+
+pub fn md_preview_max_scroll(s: AppState) -> f32 {
+    if !s.editor.parsed_md_valid || s.editor.parsed_md_doc.blocks.len() <= 40u64 {
+        return 0.0
+    }
+    let doc = s.editor.parsed_md_doc
+    let col_w = md_lane_width(s)
+    let total_h: f32 = 0.0
+    if !doc.props.is_empty() {
+        total_h += if s.md_props_expanded { 46.0 + doc.props.len().to_f32() * 24.0 } else { 46.0 }
+    }
+    for i in 0u64..doc.blocks.len() {
+        total_h += md_estimate_block_height(doc.blocks[i], col_w)
+    }
+    let vh = std.num.max(160.0, editor_viewport_height(s))
+    std.num.max(0.0, total_h - vh)
+}
+
 priv fn md_preview(s: AppState, doc: MdParsedDoc, mut v: ui.View<AppMsg>) {
     let surface = v.style(ui.Style { bg: .Some(s.theme.canvas_bg) })
     let col_w = md_lane_width(s)
+    // Virtualize large documents (>40 blocks) so huge Markdown files emit only visible blocks per frame.
+    if doc.blocks.len() > 40u64 {
+        let has_props = !doc.props.is_empty()
+        let total_items = doc.blocks.len() + (if has_props { 1u64 } else { 0u64 })
+        let heights: Vec<f32> = Vec.with_capacity(total_items)
+        let total_h: f32 = 0.0
+        if has_props {
+            let ph: f32 = if s.md_props_expanded { 46.0 + doc.props.len().to_f32() * 24.0 } else { 46.0 }
+            heights.push(ph)
+            total_h += ph
+        }
+        for i in 0u64..doc.blocks.len() {
+            let bh = md_estimate_block_height(doc.blocks[i], col_w)
+            heights.push(bh)
+            total_h += bh
+        }
+        let vh = std.num.max(160.0, editor_viewport_height(s))
+        let max_scroll = std.num.max(0.0, total_h - vh)
+        let sy = std.num.clamp(if std.f32.is_finite(s.editor.preview_scroll_y) { s.editor.preview_scroll_y } else { 0.0 }, 0.0, max_scroll)
+        let overscan: f32 = 480.0
+        let first_y = std.num.max(0.0, sy - overscan)
+        let end_y = sy + vh + overscan
+        let first: u64 = 0u64
+        let anchor: u64 = 0u64
+        let anchor_top: f32 = 0.0
+        let end: u64 = total_items
+        let found_first = false
+        let found_anchor = false
+        let y: f32 = 0.0
+        for i in 0u64..total_items {
+            let rh = heights[i]
+            let next_y = y + rh
+            if !found_first && next_y > first_y {
+                first = i
+                found_first = true
+            }
+            if !found_anchor && next_y > sy {
+                anchor = i
+                anchor_top = y - sy
+                found_anchor = true
+            }
+            if y >= end_y {
+                end = i
+                break
+            }
+            y = next_y
+        }
+        if !found_first { first = total_items - 1u64 }
+        if !found_anchor { anchor = total_items - 1u64; anchor_top = 0.0 }
+        if end <= first { end = std.num.min(total_items, first + 1u64) }
+        if anchor < first { anchor = first }
+        if anchor >= end { anchor = end - 1u64 }
+        let at = ui.ListAt { first, end, anchor, top: anchor_top, sticky: .None, count: total_items }
+        v.list("md_preview", ui.Box { style: surface, h: ui.Sizing.fill(), pad: ui.Insets.xy(28.0, 20.0) }, at) { mut v =>
+            for ri in first..end {
+                if has_props && ri == 0u64 {
+                    v.col("center_props", ui.Box { w: ui.Sizing.fill(), align: .Center, pad: ui.Insets { bottom: 11.0, top: 0.0, left: 0.0, right: 0.0, specified: true } }) { mut v =>
+                        v.col("props_lane", ui.Box { w: ui.Sizing.fixed(col_w) }) { mut v => md_preview_draw_properties(s, doc, col_w, mut v) }
+                    }
+                } else {
+                    let bi = if has_props { ri - 1u64 } else { ri }
+                    let centered = bi < doc.centered.len() && doc.centered[bi]
+                    v.col("center_blk_${bi}", ui.Box { w: ui.Sizing.fill(), align: .Center, pad: ui.Insets { bottom: 11.0, top: 0.0, left: 0.0, right: 0.0, specified: true } }) { mut v =>
+                        v.col("block_${bi}", ui.Box { w: ui.Sizing.fixed(col_w) }) { mut v => md_block(s, doc.blocks[bi], bi, mut v, centered, col_w) }
+                    }
+                }
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Wheel { dy, .. } => .Send(.Editor(.PreviewScroll(dy)))
+                _ => .Pass
+            }
+        }
+        return
+    }
     v.scroll("md_preview", ui.Box { style: surface, h: ui.Sizing.fill(), pad: ui.Insets.xy(28.0, 20.0) }) { mut v =>
         v.col("center_lane", ui.Box { w: ui.Sizing.fill(), align: .Center }) { mut v =>
             v.col("document", ui.Box { w: ui.Sizing.fixed(col_w), gap: 11.0 }) { mut v =>
-                if !doc.props.is_empty() {
-                    let max_k = 0u64
-                    let max_v = 0u64
-                    for p in doc.props {
-                        if p.key.len() > max_k { max_k = p.key.len() }
-                        if p.value.len() > max_v { max_v = p.value.len() }
-                    }
-                    let key_w = std.num.clamp(max_k.to_f32() * 7.5 + 16.0, 56.0, 124.0)
-                    let prop_card_w = std.num.min(col_w, std.num.max(260.0, key_w + max_v.to_f32() * 7.8 + 42.0))
-                    let card = v.style(ui.Style { bg: .Some(s.theme.card_bg), corners: .Squircle, radius: 9.0, border: .Some(chrome_soft_divider(s.theme)), border_w: 1.0 })
-                    let label = md_type(s, mut v, 12.0, ui.FACE_MEDIUM, s.theme.text_muted)
-                    let value = md_type(s, mut v, 13.0, ui.FACE_REGULAR, s.theme.text)
-                    v.col("properties", ui.Box { style: card, w: ui.Sizing.fixed(prop_card_w), gap: 3.0, pad: ui.Insets.all(9.0) }) { mut v =>
-                        let tog_st = v.style(ui.Style { hover_bg: .Some(s.theme.card_hover), radius: 6.0 })
-                        v.row("toggle", ui.Box { style: tog_st, h: ui.Sizing.fixed(24.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-                            v.on_click(.MdToggleProps)
-                            icon_view_weighted(mut v, "chev", if s.md_props_expanded { .ChevronDown } else { .ChevronRight }, 13.0, 10.5, ui.FACE_SEMIBOLD, s.theme.text_secondary)
-                            chrome_text_cap(mut v, "lbl", "Properties", ui.Sizing.fill(), s.theme.text_secondary, 12.0, ui.FACE_MEDIUM)
-                        }
-                        if s.md_props_expanded {
-                            for i in 0u64..doc.props.len() {
-                                let prop = doc.props[i]
-                                v.grid("prop_${i}", ui.Box { gap: 8.0, pad: ui.Insets.xy(prop.depth.to_f32() * 8.0, 2.0) }, [ui.GridTrack.Fixed { pt: key_w }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
-                                    v.text_box("key", prop.key, ui.Sizing.fill(), ui.Sizing.hug(), label)
-                                    v.text_box("value", prop.value, ui.Sizing.fill(), ui.Sizing.hug(), value)
-                                }
-                            }
-                        }
-                    }
-                }
+                md_preview_draw_properties(s, doc, col_w, mut v)
                 for i in 0u64..doc.blocks.len() {
                     let centered = i < doc.centered.len() && doc.centered[i]
                     v.col("block_${i}", ui.Box {}) { mut v => md_block(s, doc.blocks[i], i, mut v, centered, col_w) }
@@ -273,7 +453,7 @@ priv fn md_block(s: AppState, block: MdBlock, block_idx: u64, mut v: ui.View<App
             }
             md_callout(s, mut v, kind, body_lines, ink, bg, width)
         }
-        .CodeBlock { lang, code } => md_code(s, mut v, lang, code),
+        .CodeBlock { lang, code } => md_code_cached(s, mut v, block_idx, lang, code),
         .Diagram { source, svg } => md_svg(s, mut v, block_idx, "mermaid", source, svg),
         .MathBlock { source, svg } => md_svg(s, mut v, block_idx, "math", source, svg),
         .Table { alignments, header, rows } => {
@@ -333,6 +513,35 @@ priv fn md_tone(t: Theme, tone: syntax.Tone) -> ui.Color {
         .Operator | .Parameter | .Variable => t.text_secondary,
         .Plain | .Space => t.text,
     }
+}
+
+priv fn md_code_cached(s: AppState, mut v: ui.View<AppMsg>, block_idx: u64, lang: str, code: str) {
+    if s.editor.cached_code_blocks.get_view(block_idx) is .Some(cached) {
+        let card = v.style(ui.Style { bg: .Some(s.theme.code_bg), radius: 9.0, clip_children: true })
+        let badge = md_chip(s, mut v, s.theme.card_alt_bg, s.theme.text_secondary)
+        let gutter = md_type(s, mut v, 11.0, ui.FACE_MONO, s.theme.text_muted)
+        let plain_st = md_type(s, mut v, 12.0, ui.FACE_MONO, s.theme.text)
+        v.col("code", ui.Box { style: card, gap: 3.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            v.text("language", if lang.is_empty() { "Text" } else { lang.clone() }, badge)
+            for li in 0u64..cached.lines.len() {
+                let cl = cached.lines[li]
+                v.row("line_${li}", ui.Box { gap: 0.0 }) { mut v =>
+                    v.text_box("number", "${li + 1u64}", ui.Sizing.fixed(36.0), ui.Sizing.hug(), gutter)
+                    if cl.spans.is_empty() {
+                        v.text("plain", cl.text, plain_st)
+                    } else {
+                        for i in 0u64..cl.spans.len() {
+                            let span = cl.spans[i]
+                            let st = md_type(s, mut v, 12.0, ui.FACE_MONO, md_tone(s.theme, span.tone))
+                            v.text("token_${i}", cl.text[span.start..span.end], st)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+    md_code(s, mut v, lang, code)
 }
 
 priv fn md_code(s: AppState, mut v: ui.View<AppMsg>, lang: str, code: str) {
@@ -513,13 +722,20 @@ pub fn svg_extract_meta(raw_svg: str) -> (f32, f32, Vec<SvgTextLabel>) {
 }
 
 priv fn md_svg(s: AppState, mut v: ui.View<AppMsg>, block_idx: u64, lang: str, source: str, raw_svg: str) {
-    let key = md_svg_cache_key(s.theme.dark, s.md_doc_rev, block_idx)
+    let content_key = md_svg_content_key(s.theme.dark, raw_svg)
+    let key = if s.image_ids.contains_str(content_key) {
+        content_key
+    } else {
+        md_svg_cache_key(s.theme.dark, s.md_doc_rev, block_idx)
+    }
     let is_math = lang == "math"
-    let (svg_w, svg_h, labels) = svg_extract_meta(raw_svg)
-    let has_img = s.image_ids.lookup(key).is_some() && s.image_dims.lookup(key).is_some()
+    let (svg_w, svg_h, labels) = match s.editor.cached_svg_meta.get_view(block_idx) {
+        .Some(meta) => (meta.w, meta.h, meta.labels.clone())
+        .None => svg_extract_meta(raw_svg)
+    }
     let max_w = md_lane_width(s) - (if is_math { 40.0 } else { 0.0 })
     if svg_w <= 0.0 || svg_h <= 0.0 {
-        if !md_cached_image(s, mut v, key, max_w, 460.0) { md_code(s, mut v, lang, source) }
+        if !md_cached_image(s, mut v, key, max_w, 460.0) { md_code_cached(s, mut v, block_idx, lang, source) }
         return
     }
     let scale_cap = if is_math { 1.25 } else { 1.0 }

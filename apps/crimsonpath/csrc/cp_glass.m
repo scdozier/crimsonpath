@@ -1092,6 +1092,23 @@ static NSArray<NSArray<NSString *> *> *toolbar_customization_specs(void) {
 @property (nonatomic, copy) NSSet<NSString *> *activeTags;
 @property (nonatomic, copy) NSArray<NSDictionary *> *tagDefs;
 @property (nonatomic, strong) NSMutableSet<NSString *> *hiddenItems;
+@property (nonatomic, assign) BOOL styledOnce;
+@property (nonatomic, assign) BOOL styledDark;
+@property (nonatomic, assign) BOOL styledActive;
+@property (nonatomic, assign) BOOL styledRT;
+@property (nonatomic, assign) BOOL styledHC;
+@property (nonatomic, assign) BOOL matStyledOnce;
+@property (nonatomic, assign) BOOL matDark;
+@property (nonatomic, assign) BOOL matActive;
+@property (nonatomic, assign) BOOL matRT;
+@property (nonatomic, assign) BOOL matHC;
+@property (nonatomic, assign) CGFloat matSidebarW;
+@property (nonatomic, assign) BOOL matSidebarHidden;
+@property (nonatomic, assign) NSRect matContentBounds;
+@property (nonatomic, copy) NSString *lastSelStr;
+@property (nonatomic, copy) NSString *lastTagStr;
+@property (nonatomic, copy) NSString *lastTermLabel;
+@property (nonatomic, copy) NSString *lastEdLabel;
 
 @property (nonatomic, strong) NSView *glassContainer;
 @property (nonatomic, strong) NSView *contentRoot;
@@ -1662,12 +1679,30 @@ static NSView *make_hairline_divider(CGFloat x) {
     [self.customizePopover showRelativeToRect:anchor.bounds ofView:anchor preferredEdge:NSRectEdgeMaxY];
 }
 
+- (void)refreshStylingIfNeeded {
+    BOOL rt = glass_reduce_transparency();
+    BOOL hc = glass_increase_contrast();
+    if (self.styledOnce
+        && self.styledDark == self.darkMode
+        && self.styledActive == self.windowActive
+        && self.styledRT == rt
+        && self.styledHC == hc) {
+        return;
+    }
+    [self refreshStyling];
+}
+
 - (void)refreshStyling {
     NSAppearance *ap = self.effectiveAppearance;
     [ap performAsCurrentDrawingAppearance:^{
         BOOL rt = glass_reduce_transparency();
         BOOL hc = glass_increase_contrast();
         BOOL active = self.windowActive;
+        self.styledOnce = YES;
+        self.styledDark = self.darkMode;
+        self.styledActive = active;
+        self.styledRT = rt;
+        self.styledHC = hc;
 
         self.titleLabel.textColor = self.darkMode || hc
             ? (active ? NSColor.labelColor : NSColor.secondaryLabelColor)
@@ -2490,6 +2525,23 @@ static void configure_window_materials(NSWindow *win, BOOL dark, CGFloat sidebar
     }
 
     NSView *root = win.contentView;
+    BOOL effectiveDark = [[ap bestMatchFromAppearancesWithNames:
+                           @[ NSAppearanceNameDarkAqua, NSAppearanceNameAqua ]] isEqualToString:NSAppearanceNameDarkAqua];
+    BOOL keyWin = win.isKeyWindow;
+    BOOL rt = glass_reduce_transparency();
+    BOOL hc = glass_increase_contrast();
+    CpToolbarView *cachedTb = (g_window_toolbars != nil) ? (CpToolbarView *)[g_window_toolbars objectForKey:win] : nil;
+    if (cachedTb != nil && cachedTb.matStyledOnce
+        && cachedTb.matDark == effectiveDark
+        && cachedTb.matActive == keyWin
+        && cachedTb.matRT == rt
+        && cachedTb.matHC == hc
+        && fabs(cachedTb.matSidebarW - sidebarW) < 0.25
+        && cachedTb.matSidebarHidden == sidebarHidden
+        && NSEqualRects(cachedTb.matContentBounds, root.bounds)) {
+        return;
+    }
+
     NSVisualEffectView *vev = glass_find_sidebar_vev(root);
     if (vev != nil) {
         // Inherit modern Aqua/DarkAqua (nil appearance) instead of legacy VibrantLight/VibrantDark
@@ -2515,8 +2567,6 @@ static void configure_window_materials(NSWindow *win, BOOL dark, CGFloat sidebar
         vev.hidden = sidebarHidden || wantW <= 0.5;
 
         // Lighten the native material over dark windows without flattening its backdrop.
-        BOOL effectiveDark = [[ap bestMatchFromAppearancesWithNames:
-                               @[ NSAppearanceNameDarkAqua, NSAppearanceNameAqua ]] isEqualToString:NSAppearanceNameDarkAqua];
         NSView *tint = glass_find_sidebar_light_tint(vev);
         if (effectiveDark) {
             if (tint != nil) {
@@ -2537,8 +2587,7 @@ static void configure_window_materials(NSWindow *win, BOOL dark, CGFloat sidebar
             tint.hidden = vev.hidden;
             if (!tint.hidden) {
                 [ap performAsCurrentDrawingAppearance:^{
-                    CGFloat alpha = glass_reduce_transparency() ? 1.0
-                        : glass_increase_contrast() ? 0.84 : win.isKeyWindow ? 0.66 : 0.74;
+                    CGFloat alpha = rt ? 1.0 : hc ? 0.84 : keyWin ? 0.66 : 0.74;
                     NSColor *frost = [NSColor.windowBackgroundColor blendedColorWithFraction:0.8
                                                                                      ofColor:NSColor.textBackgroundColor];
                     tint.layer.backgroundColor = [frost colorWithAlphaComponent:alpha].CGColor;
@@ -2555,9 +2604,17 @@ static void configure_window_materials(NSWindow *win, BOOL dark, CGFloat sidebar
         if (!NSEqualRects(cbg.frame, wantCbg)) {
             cbg.frame = wantCbg;
         }
-        BOOL effectiveDark = [[ap bestMatchFromAppearancesWithNames:
-                               @[ NSAppearanceNameDarkAqua, NSAppearanceNameAqua ]] isEqualToString:NSAppearanceNameDarkAqua];
         cbg.layer.backgroundColor = [NSColor colorWithWhite:effectiveDark ? 30.0 / 255.0 : 1.0 alpha:1.0].CGColor;
+    }
+    if (cachedTb != nil) {
+        cachedTb.matStyledOnce = YES;
+        cachedTb.matDark = effectiveDark;
+        cachedTb.matActive = keyWin;
+        cachedTb.matRT = rt;
+        cachedTb.matHC = hc;
+        cachedTb.matSidebarW = sidebarW;
+        cachedTb.matSidebarHidden = sidebarHidden;
+        cachedTb.matContentBounds = root.bounds;
     }
 }
 
@@ -2775,11 +2832,17 @@ int32_t cp_glass_sync_window(
             tb.titleText = title;
             tb.titleLabel.stringValue = title;
         }
-        tb.selectedPaths = (selStr.length > 0) ? [selStr componentsSeparatedByString:@"\n"] : @[];
-        if (tagStr.length > 0) {
-            tb.activeTags = [NSSet setWithArray:[tagStr componentsSeparatedByString:@","]];
-        } else {
-            tb.activeTags = [NSSet set];
+        if (tb.lastSelStr == nil || ![tb.lastSelStr isEqualToString:selStr]) {
+            tb.lastSelStr = selStr;
+            tb.selectedPaths = (selStr.length > 0) ? [selStr componentsSeparatedByString:@"\n"] : @[];
+        }
+        if (tb.lastTagStr == nil || ![tb.lastTagStr isEqualToString:tagStr]) {
+            tb.lastTagStr = tagStr;
+            if (tagStr.length > 0) {
+                tb.activeTags = [NSSet setWithArray:[tagStr componentsSeparatedByString:@","]];
+            } else {
+                tb.activeTags = [NSSet set];
+            }
         }
 
         // Only push filter text back into NSSearchField when it isn't actively being edited
@@ -2790,7 +2853,7 @@ int32_t cp_glass_sync_window(
             layoutDirty = YES;
         }
 
-        [tb refreshStyling];
+        [tb refreshStylingIfNeeded];
         if (layoutDirty) {
             [tb layoutToolbarAnimated:NO];
         }
@@ -2870,6 +2933,12 @@ int32_t cp_glass_set_dev_tooltips(
             : @"Editor";
         if (term.length == 0) term = @"Terminal";
         if (ed.length == 0) ed = @"Editor";
+        if (tb.lastTermLabel != nil && [tb.lastTermLabel isEqualToString:term]
+            && tb.lastEdLabel != nil && [tb.lastEdLabel isEqualToString:ed]) {
+            return 1;
+        }
+        tb.lastTermLabel = term;
+        tb.lastEdLabel = ed;
         tb.termBtn.toolTip = [NSString stringWithFormat:@"Open in %@ (⌥⇧⌘T)", term];
         tb.termBtn.accessibilityLabel = [NSString stringWithFormat:@"Open in %@", term];
         tb.editorBtn.toolTip = [NSString stringWithFormat:@"Open in %@ (⌥⇧⌘E)", ed];

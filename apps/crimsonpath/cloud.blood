@@ -20,6 +20,7 @@ pub const CLOUD_WAKE_COLMETA: i32 = 256
 extern service CpCloud {
     fn init() -> i32 = "cp_cloud_init"
     fn poll_wake() -> i32 = "cp_cloud_poll_wake"
+    fn rearm_wake(bits: i32) -> i32 = "cp_cloud_rearm_wake"
     fn is_dataless(path: [u8]) -> i32 = "cp_cloud_is_dataless"
 
     fn list_start(gen: u64, dir: [u8], show_hidden: i32) -> i32 = "cp_cloud_list_start"
@@ -224,6 +225,7 @@ pub struct CloudRuntime {
     pub icon_gen: u64 = 0u64
     pub icon_gen_synced: u64 = 0u64
     pub icons_requested: Map<str, u32> = Map.new()
+    pub last_art_scan_sig: str = ""
 
     pub inspector_gen: u64 = 0u64
     pub inspector_loading: bool = false
@@ -498,6 +500,9 @@ pub fn cloud_upload_image_bounded(
 }
 
 pub fn cloud_invalidate_path_icons(mut s: AppState, paths: Vec<str>) {
+    if !paths.is_empty() {
+        s.cloud.last_art_scan_sig = ""
+    }
     for p in paths {
         let ik = "cicon:${p}"
         let tk = "thumb:${p}"
@@ -510,6 +515,7 @@ pub fn cloud_invalidate_path_icons(mut s: AppState, paths: Vec<str>) {
 }
 
 pub fn cloud_invalidate_all_custom_icons(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    s.cloud.last_art_scan_sig = ""
     for key in s.image_ids.keys() {
         if key.starts_with("cicon:") {
             if s.image_ids.remove(key.clone()) is .Some(id) {
@@ -887,15 +893,18 @@ priv fn finalize_async_dir_list(mut s: AppState, pane_idx: u64, dir: str, move e
         final_entries = expand_rows(final_entries, s.panes[pane_idx].expanded_dirs, s.settings.show_hidden, s.panes[pane_idx].sort_key, s.panes[pane_idx].sort_asc, 0u64, mut visited)
     }
 
-    // Preserve still-valid selections
+    // Preserve still-valid selections in O(N + S) using a Set
+    let sel_set: Set<str> = Set.new()
+    for old_sel in s.panes[pane_idx].selected_paths {
+        sel_set.insert(old_sel.clone())
+    }
     let next_sel: Vec<str> = []
     let next_anchor: Option<u64> = .None
-    for old_sel in s.panes[pane_idx].selected_paths {
+    if !sel_set.is_empty() {
         for ei in 0u64..final_entries.len() {
-            if final_entries[ei].path == old_sel {
-                next_sel.push(old_sel.clone())
+            if sel_set.contains(final_entries[ei].path) {
+                next_sel.push(final_entries[ei].path.clone())
                 next_anchor = .Some(ei)
-                break
             }
         }
     }
@@ -1273,16 +1282,20 @@ pub fn flush_cloud_runtime(
         let _ = CpCloud.list_start(s.cloud.list_gen, db.view_of(), if show_hidden { 1 } else { 0 })
     }
 
-    // 3. Poll ready async directory listing chunks
-    if s.cloud.list_inflight_gen != 0u64 {
+    // 3. Poll ready async directory listing chunks (only allocate buffer when wake fired)
+    if s.cloud.list_inflight_gen != 0u64 && (wake & CLOUD_WAKE_LIST) != 0 {
         let lbuf = std.Vec.zeroed_u8(65536u64)
         let loops: u64 = 0u64
+        let list_more_pending = false
         while loops < 16u64 {
             loops += 1u64
             let out_gen: u64 = 0u64
             let out_more: i32 = 0
             let rc = CpCloud.list_poll(mut out_gen, mut out_more, mut lbuf.view_of_mut())
-            if rc == 0 { break }
+            if rc == 0 {
+                list_more_pending = false
+                break
+            }
             if out_gen != s.cloud.list_inflight_gen { continue }
             let target_dir = s.cloud.list_target_dir.clone()
             let pane_idx = s.cloud.list_pane_idx
@@ -1299,18 +1312,36 @@ pub fn flush_cloud_runtime(
                 let done_entries = std.mem.take(mut s.cloud.list_accum)
                 finalize_async_dir_list(mut s, pane_idx, target_dir, move done_entries)
                 visual = true
+                list_more_pending = false
                 break
             }
+            list_more_pending = true
+        }
+        if list_more_pending && s.cloud.list_inflight_gen != 0u64 {
+            let _ = CpCloud.rearm_wake(CLOUD_WAKE_LIST)
         }
     }
 
-    // 4. Start pending Phase 2 async metadata + iCloud status enrichment
+    // 4. Start pending Phase 2 async metadata + iCloud status enrichment (visible rows prioritized first!)
     if std.mem.take(mut s.cloud.pending_meta_start) is .Some(pane_idx) {
         if pane_idx < s.panes.len() && !s.panes[pane_idx].entries.is_empty() {
-            let cap = std.num.min(s.panes[pane_idx].entries.len(), 512u64)
+            let total = s.panes[pane_idx].entries.len()
+            let cap = std.num.min(total, 512u64)
             let paths: Vec<str> = Vec.with_capacity(cap)
-            for i in 0u64..cap {
-                paths.push(s.panes[pane_idx].entries[i].path.clone())
+            let added: Set<u64> = Set.new()
+            let vis = browser_pane_visible_indices(s, pane_idx)
+            for ei in vis {
+                if paths.len() >= cap { break }
+                if ei < total && !added.contains(ei) {
+                    added.insert(ei)
+                    paths.push(s.panes[pane_idx].entries[ei].path.clone())
+                }
+            }
+            for i in 0u64..total {
+                if paths.len() >= cap { break }
+                if !added.contains(i) {
+                    paths.push(s.panes[pane_idx].entries[i].path.clone())
+                }
             }
             s.cloud.meta_inflight_gen = s.cloud.meta_gen
             s.cloud.meta_pane_idx = pane_idx
@@ -1322,15 +1353,17 @@ pub fn flush_cloud_runtime(
         }
     }
 
-    // 5. Poll Phase 2 async metadata + iCloud status batches (up to 4 batches per frame)
-    if s.cloud.meta_inflight_gen != 0u64 {
+    // 5. Poll Phase 2 async metadata + iCloud status batches (up to 4 batches per frame; only allocate on wake)
+    if s.cloud.meta_inflight_gen != 0u64 && (wake & CLOUD_WAKE_META) != 0 {
         let mbuf = std.Vec.zeroed_u8(65536u64)
         let meta_done = false
         let meta_pidx = s.cloud.meta_pane_idx
+        let meta_batches: u64 = 0u64
         for _ in 0u64..4u64 {
             let out_gen: u64 = 0u64
             let rc = CpCloud.meta_poll(mut out_gen, mut mbuf.view_of_mut())
             if rc == 0 { break }
+            meta_batches += 1u64
             if out_gen != s.cloud.meta_inflight_gen { continue }
             if rc < 0 {
                 s.cloud.meta_inflight_gen = 0u64
@@ -1437,11 +1470,13 @@ pub fn flush_cloud_runtime(
         // Snapshot enriched direct entries once metadata completes, not after each batch.
         if meta_done && meta_pidx < s.panes.len() {
             cloud_dir_cache_store(mut s, s.panes[meta_pidx].path, s.settings.show_hidden, s.panes[meta_pidx].entries)
+        } else if meta_batches >= 4u64 && s.cloud.meta_inflight_gen != 0u64 {
+            let _ = CpCloud.rearm_wake(CLOUD_WAKE_META)
         }
     }
 
-    // 6. Poll live NSMetadataQuery incremental per-item cloud status updates (no full reload!)
-    if !s.cloud.watched_cloud_dir.is_empty() || (wake & CLOUD_WAKE_LIVE_STATUS) != 0 {
+    // 6. Poll live NSMetadataQuery incremental per-item cloud status updates (only allocate on wake)
+    if (wake & CLOUD_WAKE_LIVE_STATUS) != 0 {
         let live_buf = std.Vec.zeroed_u8(16384u64)
         let lrc = CpCloud.poll_live_status(mut live_buf.view_of_mut())
         if lrc > 0 {
@@ -1492,10 +1527,12 @@ pub fn flush_cloud_runtime(
     // 7. Sync native cancellation generations before polling/queuing so stale-gen ring items are purged immediately.
     if s.cloud.thumb_gen != s.cloud.thumb_gen_synced {
         s.cloud.thumb_gen_synced = s.cloud.thumb_gen
+        s.cloud.last_art_scan_sig = ""
         let _ = CpCloud.thumb_cancel(s.cloud.thumb_gen)
     }
     if s.cloud.icon_gen != s.cloud.icon_gen_synced {
         s.cloud.icon_gen_synced = s.cloud.icon_gen
+        s.cloud.last_art_scan_sig = ""
         let _ = CpCloud.icon_cancel(s.cloud.icon_gen)
     }
 
@@ -1523,6 +1560,7 @@ pub fn flush_cloud_runtime(
                 if cloud_apply_thumb_result(mut s, mut sh, out_gen, out_id, key, img_buf.view_of()[..rgba_len], tw, th) {
                     visual = true
                 }
+                s.cloud.last_art_scan_sig = ""
             }
         }
 
@@ -1556,32 +1594,136 @@ pub fn flush_cloud_runtime(
                 } else {
                     s.image_failed.insert(key, true)
                 }
+                s.cloud.last_art_scan_sig = ""
             }
         }
     }
 
-    // 9b. Share a frame budget across visible panes only, with the active pane first,
+    // 9b. Share a frame budget across visible panes only, skipping unchanged idle turns,
     // bounded by live cache room so we never evict-and-reload live visible images.
     if s.active_tab == .Folder {
-        let (entry_room, byte_room) = mem_live_image_room(s)
-        if entry_room > 0u64 || byte_room >= 16384u64 {
-            let icon_budget: u64 = 12u64
-            let thumb_budget: u64 = 12u64
-            let visible_panes = active_pane_count(s)
-            let active = s.active_pane_idx
-            if active < visible_panes {
-                queue_visible_async_thumbs_and_icons(mut s, active, mut icon_budget, mut thumb_budget, mut entry_room, mut byte_room)
-            }
-            for pi in 0u64..visible_panes {
-                if pi != s.active_pane_idx {
-                    queue_visible_async_thumbs_and_icons(mut s, pi, mut icon_budget, mut thumb_budget, mut entry_room, mut byte_room)
+        let visible_panes = active_pane_count(s)
+        let art_sig = std.bytes.Bytes.with_capacity(256u64)
+        art_sig.push_u64(visible_panes)
+        art_sig.push_byte(':')
+        art_sig.push_u64(s.active_pane_idx)
+        art_sig.push_byte(':')
+        art_sig.push_i64(s.win_w.to_i64())
+        art_sig.push_byte('x')
+        art_sig.push_i64(s.win_h.to_i64())
+        art_sig.push_byte(':')
+        art_sig.push_i64((mem_clamp_backing_scale(s.win_scale) * 100.0).to_i64())
+        art_sig.push_byte(':')
+        art_sig.push_str(match s.settings.icon_scale { .Small => "S", .Medium => "M", .Large => "L" })
+        art_sig.push_byte(':')
+        art_sig.push_str(cp.core.LayoutKind.label(s.layout_kind))
+        art_sig.push_byte(':')
+        art_sig.push_i64(s.mem_cache.pressure_level.to_i64())
+        art_sig.push_byte(':')
+        art_sig.push_u64(s.image_ids.len())
+        art_sig.push_byte(':')
+        art_sig.push_u64(s.image_failed.len())
+        art_sig.push_byte(':')
+        art_sig.push_u64(s.cloud.thumbs_requested.len() + s.cloud.icons_requested.len())
+        if s.inspector_open {
+            art_sig.push_str("|I:")
+            art_sig.push_str(s.inspector_path)
+            art_sig.push_byte(':')
+            art_sig.push_str(if s.cloud.inspector_preview_key.is_empty() && s.inspector_text.is_empty() { "1" } else { "0" })
+            if s.active_pane_idx < s.panes.len() {
+                let sel = s.panes[s.active_pane_idx].selected_paths
+                art_sig.push_byte(':')
+                art_sig.push_u64(sel.len())
+                let cap = std.num.min(2u64, sel.len())
+                for si in 0u64..cap {
+                    art_sig.push_byte(',')
+                    art_sig.push_str(sel[si])
                 }
             }
-            queue_inspector_icons_if_needed(mut s, mut icon_budget, mut entry_room, mut byte_room)
+        }
+        for pi in 0u64..visible_panes {
+            let p = s.panes[pi]
+            art_sig.push_byte('|')
+            art_sig.push_str(p.path)
+            art_sig.push_byte(':')
+            art_sig.push_str(cp.core.ViewMode.label(p.view_mode))
+            art_sig.push_byte(':')
+            art_sig.push_str(cp.core.SortKey.label(p.sort_key))
+            art_sig.push_str(if p.sort_asc { "A" } else { "D" })
+            art_sig.push_byte(':')
+            art_sig.push_u64(p.entries.len())
+            art_sig.push_byte(':')
+            art_sig.push_u64(p.expanded_dirs.len())
+            art_sig.push_byte(':')
+            art_sig.push_i64(p.scroll_y.to_i64())
+            art_sig.push_byte(':')
+            art_sig.push_str(p.filter_text)
+        }
+        let sig_str = art_sig.to_str() ?? ""
+        if sig_str != s.cloud.last_art_scan_sig || visual {
+            let (entry_room, byte_room) = mem_live_image_room(s)
+            if entry_room > 0u64 || byte_room >= 16384u64 {
+                let icon_budget: u64 = 12u64
+                let thumb_budget: u64 = 12u64
+                let active = s.active_pane_idx
+                if active < visible_panes {
+                    queue_visible_async_thumbs_and_icons(mut s, active, mut icon_budget, mut thumb_budget, mut entry_room, mut byte_room)
+                }
+                for pi in 0u64..visible_panes {
+                    if pi != s.active_pane_idx {
+                        queue_visible_async_thumbs_and_icons(mut s, pi, mut icon_budget, mut thumb_budget, mut entry_room, mut byte_room)
+                    }
+                }
+                queue_inspector_icons_if_needed(mut s, mut icon_budget, mut entry_room, mut byte_room)
+                // Only cache scan signature once nothing needed queueing so settled idle turns skip scanning.
+                if icon_budget == 12u64 && thumb_budget == 12u64 {
+                    s.cloud.last_art_scan_sig = sig_str
+                } else {
+                    s.cloud.last_art_scan_sig = ""
+                }
+            } else {
+                s.cloud.last_art_scan_sig = sig_str
+            }
+        }
+    } else if s.active_tab is .Workspace(wid) {
+        if workspace_by_id(s, wid) is .Some(ws) {
+            let (entry_room, byte_room) = mem_live_image_room(s)
+            let scale = mem_clamp_backing_scale(s.win_scale)
+            let desired_thumb = mem_bucket_pixel_dim(120.0 * scale, MEM_THUMB_MAX_DIM)
+            let thumb_budget: u64 = 12u64
+            for item in ws.items {
+                if thumb_budget == 0u64 { break }
+                if !item.is_dir && item.category == .Image && item.path.starts_with("/") {
+                    let tkey = "thumb:${item.path}"
+                    if s.image_failed.contains_str(tkey) { continue }
+                    let pending_px = cloud_pending_thumb_px(s, tkey)
+                    if pending_px >= desired_thumb || cloud_cached_thumb_satisfies(s, tkey, desired_thumb) { continue }
+                    let has_slot = pending_px > 0u32 || s.image_ids.contains_str(tkey)
+                    let pending_bytes = if pending_px > 0u32 { mem_estimate_image_bytes(pending_px, pending_px) } else { 0u64 }
+                    let reserved = std.num.max(pending_bytes, cloud_current_key_bytes(s, tkey))
+                    let req_bytes = mem_estimate_image_bytes(desired_thumb, desired_thumb)
+                    let extra_bytes = if req_bytes > reserved { req_bytes - reserved } else { 0u64 }
+                    if (!has_slot && entry_room == 0u64) || byte_room < extra_bytes { continue }
+                    let kb = std.bytes.of_str(tkey)
+                    let pb = std.bytes.of_str(item.path)
+                    let id = s.cloud.thumb_request_seq + 1u64
+                    if CpCloud.thumb_request(s.cloud.thumb_gen, id, kb.view_of(), pb.view_of(), desired_thumb, scale) > 0 {
+                        s.cloud.thumb_request_seq = id
+                        let requests = s.cloud.thumbs_requested.remove(tkey) ?? []
+                        requests.push((id, desired_thumb))
+                        s.cloud.thumbs_requested.insert(tkey, requests)
+                        thumb_budget -= 1u64
+                        if !has_slot { entry_room -= 1u64 }
+                        byte_room -= extra_bytes
+                    } else {
+                        thumb_budget = 0u64
+                    }
+                }
+            }
         }
     }
 
-    // 10. Start & poll async cloud-safe Inspector preview
+    // 10. Start & poll async cloud-safe Inspector preview (only allocate 579 KiB when wake fired!)
     if std.mem.take(mut s.cloud.pending_inspector_req) is .Some((igen, ipath)) {
         if igen == s.cloud.inspector_gen && ipath == s.inspector_path {
             let pb = std.bytes.of_str(ipath)
@@ -1590,7 +1732,7 @@ pub fn flush_cloud_runtime(
             let _ = CpCloud.inspector_request(igen, pb.view_of(), insp_max, scale)
         }
     }
-    if s.cloud.inspector_loading {
+    if s.cloud.inspector_loading && (wake & CLOUD_WAKE_INSPECTOR) != 0 {
         let pbuf = std.Vec.zeroed_u8(384u64 * 384u64 * 4u64 + 1024u64)
         let txt_buf = std.Vec.zeroed_u8(2048u64)
         let out_gen: u64 = 0u64
@@ -1678,12 +1820,12 @@ pub fn flush_cloud_runtime(
         let _ = CpCloud.share_item(pb.view_of(), sx, sy)
     }
 
-    if list_cols_flush_runtime(mut s, std.time.wall_ns()) {
+    if list_cols_flush_runtime_with_wake(mut s, std.time.wall_ns(), wake) {
         visual = true
     }
 
     // Ensure progress rings exist for any active mock transfers in QA/stand-in mode
-    if s.active_pane_idx < s.panes.len() {
+    if s.cloud.mock_mode && s.active_pane_idx < s.panes.len() {
         for ent in s.panes[s.active_pane_idx].entries {
             let cs = cloud_state_for(s, ent.path)
             if cs.status == .Downloading || cs.status == .Uploading {

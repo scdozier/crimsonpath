@@ -13,6 +13,7 @@ pub const QL_SLOT_INSPECTOR: i32 = 1
 extern service CpPreview {
     fn init() -> i32 = "cp_preview_init"
     fn set_qa_mode(enabled: i32) -> i32 = "cp_preview_set_qa_mode"
+    fn has_pending_event() -> i32 = "cp_preview_has_pending_event"
     fn poll_event(mut out_kind: i32, mut out_job_id: i32, mut out_ok: i32, mut out_buf: [u8]) -> i32 = "cp_preview_poll_event"
     fn ql_show(slot: i32, cg_wid: i32, path: [u8], x: f32, y: f32, w: f32, h: f32, dark: i32) -> i32 = "cp_preview_ql_show"
     fn ql_hide(slot: i32) -> i32 = "cp_preview_ql_hide"
@@ -551,7 +552,7 @@ pub fn drain_preview_bridge_events(
     mut s: AppState,
     mut r: ui.app.Runner<WinId, AppMsg>,
 ) needs { std.sys.Fs, std.sys.Clock, CpPreview } {
-    if !s.preview.native_ready { return }
+    if !s.preview.native_ready || CpPreview.has_pending_event() == 0 { return }
     let buf = std.Vec.zeroed_u8(4096u64)
     let kind: i32 = 0
     let job_id: i32 = 0

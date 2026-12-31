@@ -174,7 +174,7 @@ static void enqueue_ipc_path(NSString *path) {
     NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
     NSString *shortVer = [info[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]]
         ? info[@"CFBundleShortVersionString"] : @"";
-    if (shortVer.length == 0) shortVer = @"0.1.1";
+    if (shortVer.length == 0) shortVer = @"0.1.2";
     NSString *buildVer = [info[@"CFBundleVersion"] isKindOfClass:[NSString class]]
         ? info[@"CFBundleVersion"] : @"";
     if (buildVer.length == 0) buildVer = @"1";
@@ -2401,11 +2401,96 @@ void cp_macos_on_window_will_close(NSWindow *win) {
     }
 }
 
+static atomic_int g_reduce_motion_cached = -1;
+static id g_reduce_motion_obs = nil;
+
 int32_t cp_macos_reduce_motion(void) {
+    int cur = atomic_load(&g_reduce_motion_cached);
+    if (cur >= 0) {
+        return (int32_t)cur;
+    }
     @autoreleasepool {
         NSWorkspace *ws = [NSWorkspace sharedWorkspace];
         if (ws == nil) return 0;
-        return [ws accessibilityDisplayShouldReduceMotion] ? 1 : 0;
+        int val = [ws accessibilityDisplayShouldReduceMotion] ? 1 : 0;
+        atomic_store(&g_reduce_motion_cached, val);
+        if (g_reduce_motion_obs == nil) {
+            g_reduce_motion_obs = [[ws notificationCenter]
+                addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *note) {
+                (void)note;
+                NSWorkspace *w = [NSWorkspace sharedWorkspace];
+                atomic_store(&g_reduce_motion_cached, (w != nil && [w accessibilityDisplayShouldReduceMotion]) ? 1 : 0);
+            }];
+        }
+        return (int32_t)val;
+    }
+}
+
+/// Fast in-process hardware/OS/uptime summary (`model\tchip\tmem_bytes\tos_ver\thostname\tuptime_sec`)
+/// replacing 7 synchronous startup subprocesses.
+int32_t cp_macos_sys_info(uint8_t *out_buf, size_t out_cap) {
+    @autoreleasepool {
+        if (out_buf == NULL || out_cap == 0) return -1;
+        char model_buf[256] = { 0 };
+        size_t sz = sizeof(model_buf) - 1;
+        if (sysctlbyname("hw.model", model_buf, &sz, NULL, 0) != 0) {
+            model_buf[0] = '\0';
+        }
+        char chip_buf[256] = { 0 };
+        sz = sizeof(chip_buf) - 1;
+        if (sysctlbyname("machdep.cpu.brand_string", chip_buf, &sz, NULL, 0) != 0) {
+            chip_buf[0] = '\0';
+        }
+        uint64_t mem_bytes = 0u;
+        sz = sizeof(mem_bytes);
+        if (sysctlbyname("hw.memsize", &mem_bytes, &sz, NULL, 0) != 0) {
+            mem_bytes = 0u;
+        }
+        char os_build[64] = { 0 };
+        sz = sizeof(os_build) - 1;
+        if (sysctlbyname("kern.osversion", os_build, &sz, NULL, 0) != 0) {
+            os_build[0] = '\0';
+        }
+        NSOperatingSystemVersion osv = [[NSProcessInfo processInfo] operatingSystemVersion];
+        NSString *osVer = nil;
+        if (osv.majorVersion > 0) {
+            NSString *verNum = (osv.patchVersion > 0)
+                ? [NSString stringWithFormat:@"%ld.%ld.%ld", (long)osv.majorVersion, (long)osv.minorVersion, (long)osv.patchVersion]
+                : [NSString stringWithFormat:@"%ld.%ld", (long)osv.majorVersion, (long)osv.minorVersion];
+            osVer = (os_build[0] != '\0')
+                ? [NSString stringWithFormat:@"macOS %@ (%s)", verNum, os_build]
+                : [NSString stringWithFormat:@"macOS %@", verNum];
+        } else {
+            osVer = @"macOS";
+        }
+        char host_buf[256] = { 0 };
+        if (gethostname(host_buf, sizeof(host_buf) - 1) != 0) {
+            host_buf[0] = '\0';
+        }
+        uint64_t uptime_sec = 0u;
+        struct timeval bt;
+        memset(&bt, 0, sizeof(bt));
+        sz = sizeof(bt);
+        if (sysctlbyname("kern.boottime", &bt, &sz, NULL, 0) == 0 && bt.tv_sec > 0) {
+            time_t now = time(NULL);
+            if (now > bt.tv_sec) {
+                uptime_sec = (uint64_t)(now - bt.tv_sec);
+            }
+        }
+        NSString *joined = [NSString stringWithFormat:@"%s\t%s\t%llu\t%@\t%s\t%llu",
+            model_buf,
+            chip_buf,
+            (unsigned long long)mem_bytes,
+            osVer,
+            host_buf,
+            (unsigned long long)uptime_sec];
+        NSData *utf8 = [joined dataUsingEncoding:NSUTF8StringEncoding];
+        if (utf8 == nil || utf8.length > out_cap) return -2;
+        memcpy(out_buf, utf8.bytes, utf8.length);
+        return (int32_t)utf8.length;
     }
 }
 

@@ -1309,6 +1309,17 @@ int32_t cp_preview_set_qa_mode(int32_t enabled) {
     return 1;
 }
 
+int32_t cp_preview_has_pending_event(void) {
+    if (g_preview_pipe[0] >= 0) {
+        uint8_t drain[64];
+        while (read(g_preview_pipe[0], drain, sizeof(drain)) > 0) {}
+    }
+    pthread_mutex_lock(&g_preview_mu);
+    int32_t has = (g_preview_q_head != g_preview_q_tail) ? 1 : 0;
+    pthread_mutex_unlock(&g_preview_mu);
+    return has;
+}
+
 int32_t cp_preview_poll_event(
     int32_t *out_kind,
     int32_t *out_job_id,

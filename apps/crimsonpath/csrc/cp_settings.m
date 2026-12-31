@@ -509,7 +509,7 @@ static NSString *settings_app_version_string(void) {
     NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
     NSString *v = [info[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]]
         ? info[@"CFBundleShortVersionString"] : @"";
-    if (v.length == 0) v = @"0.1.2";
+    if (v.length == 0) v = @"0.1.3";
     return [NSString stringWithFormat:@"CrimsonPath %@", v];
 }
 

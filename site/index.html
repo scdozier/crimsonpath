@@ -23,6 +23,7 @@
         <ul class="nav-list">
           <li><a href="#features">Features</a></li>
           <li><a href="#how-to">How to</a></li>
+          <li><a href="#benchmarks">Benchmarks</a></li>
           <li><a href="#download">Download</a></li>
         </ul>
       </nav>
@@ -266,6 +267,157 @@
             </figure>
           </li>
         </ol>
+      </div>
+    </section>
+
+    <section id="benchmarks" class="section bench-section" aria-labelledby="benchmarks-heading">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-head-main">
+            <p class="eyebrow"><span class="dot" aria-hidden="true"></span>Measured on CrimsonPath 0.1.3</p>
+            <h2 id="benchmarks-heading">Fast to search, light on memory.</h2>
+          </div>
+          <p class="section-intro">
+            Measured on one Apple M4 Pro Mac (macOS 27.2) next to a 0.1.2 build from the previous commit. Nothing is estimated, and results will differ on other Macs. The scripts in <code>qa/</code> reproduce the search and memory figures.
+          </p>
+        </div>
+
+        <div class="bench-grid">
+          <article class="bench-card bench-card-wide" aria-labelledby="bench-speed-heading">
+            <p class="feature-meta"><span class="feature-index">01</span> / Search speed</p>
+            <h3 id="bench-speed-heading">This Mac search, start to last result</h3>
+            <div class="bench-scroll" role="region" aria-labelledby="bench-speed-heading" tabindex="0">
+              <table class="bench-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Query</th>
+                    <th scope="col" class="bench-ours">CrimsonPath 0.1.3</th>
+                    <th scope="col">CrimsonPath 0.1.2</th>
+                    <th scope="col"><code>mdfind -name</code></th>
+                    <th scope="col"><code>find ~ -iname</code></th>
+                    <th scope="col">Hits</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">Full name of a test file 8 folders deep</th>
+                    <td class="bench-ours">66 ms</td>
+                    <td>146 ms</td>
+                    <td>44 ms</td>
+                    <td>not found in 60 s</td>
+                    <td>1</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">25-character prefix shared by 20 files</th>
+                    <td class="bench-ours">50 ms</td>
+                    <td>227 ms</td>
+                    <td>38 ms</td>
+                    <td>not found in 60 s</td>
+                    <td>20</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>readme</code> (broad)</th>
+                    <td class="bench-ours">68 ms</td>
+                    <td>2.28 s</td>
+                    <td>135 ms for 8,220</td>
+                    <td>over 60 s</td>
+                    <td>500 shown</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="bench-note">
+              Median of three runs after a first run, through the real app. CrimsonPath shows the first 500 results, while <code>mdfind</code> and <code>find</code> list every match. Inside one small folder (about 250 entries) <code>find</code> is quicker: 6 ms, against 26 ms for CrimsonPath's search engine and 37 ms for <code>mdfind -onlyin</code>.
+            </p>
+          </article>
+
+          <article class="bench-card" aria-labelledby="bench-memory-heading">
+            <p class="feature-meta"><span class="feature-index">02</span> / Search memory</p>
+            <h3 id="bench-memory-heading">Footprint around a 500-result search</h3>
+            <div class="bench-scroll" role="region" aria-labelledby="bench-memory-heading" tabindex="0">
+              <table class="bench-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Phase</th>
+                    <th scope="col" class="bench-ours">0.1.3</th>
+                    <th scope="col">0.1.2</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">Settled, before searching</th>
+                    <td class="bench-ours">65.1 MiB</td>
+                    <td>60.0 MiB</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Peak during the first search (brief)</th>
+                    <td class="bench-ours">240.6 MiB</td>
+                    <td>239.3 MiB</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Showing 500 results</th>
+                    <td class="bench-ours">105.9 MiB</td>
+                    <td>106.2 MiB</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">After 11 more searches</th>
+                    <td class="bench-ours">112.2 MiB</td>
+                    <td>122.0 MiB</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">After leaving search</th>
+                    <td class="bench-ours">98.2 MiB</td>
+                    <td>104.3 MiB</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="bench-note">
+              Finder grew by 17.4 MiB, to 381.7 MiB in total, while showing the same search as a saved search.
+            </p>
+          </article>
+
+          <article class="bench-card" aria-labelledby="bench-footprint-heading">
+            <p class="feature-meta"><span class="feature-index">03</span> / Everyday footprint</p>
+            <h3 id="bench-footprint-heading">Browsing a 460-item folder</h3>
+            <div class="bench-scroll" role="region" aria-labelledby="bench-footprint-heading" tabindex="0">
+              <table class="bench-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Settled RAM</th>
+                    <th scope="col" class="bench-ours">CrimsonPath</th>
+                    <th scope="col">Finder</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">1 window, List</th>
+                    <td class="bench-ours">70.8 MiB</td>
+                    <td>367.5 MiB</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">1 window, Icon</th>
+                    <td class="bench-ours">84.5 MiB</td>
+                    <td>384.2 MiB</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">4 windows, List</th>
+                    <td class="bench-ours">207.7 MiB</td>
+                    <td>426.0 MiB</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">4 windows, Icon</th>
+                    <td class="bench-ours">215.8 MiB</td>
+                    <td>406.8 MiB</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="bench-note">
+              0.0% idle CPU with one window. Cold launch to the first window: 585 ms median. The app bundle is 14.2 MiB. Finder's figures cover the whole Finder process, which also runs the desktop.
+            </p>
+          </article>
+        </div>
       </div>
     </section>
 

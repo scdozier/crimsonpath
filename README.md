@@ -4,7 +4,7 @@
 
 # CrimsonPath
 
-CrimsonPath is a native Mac file manager that helps you organize downloads, edit files, and keep track of your coding projects without leaving the file browser.
+A fast, friendly native Mac file manager built to stay light on memory. Organize Downloads, edit Markdown and code, peek inside files, and keep tabs on your coding projects—all without leaving your file browser.
 
 <p align="center">
   <a href="https://scdozier.github.io/crimsonpath/"><b>Website</b></a> &middot;
@@ -19,7 +19,7 @@ CrimsonPath is a native Mac file manager that helps you organize downloads, edit
   <a href="#license">License</a>
 </p>
 
-Built with the [Blood programming language](https://blood-lang.org), CrimsonPath runs natively on Apple silicon without Electron or a webview.
+Forged in the [Blood programming language](https://blood-lang.org), CrimsonPath runs natively on Apple silicon—no Electron, no Chromium, no webview wrapper.
 
 <p align="center">
   <img src="site/assets/browse.png" alt="CrimsonPath Light Mode — List view with Liquid Glass toolbar, Finder tags, Git status badge, and Info inspector" width="100%" />
@@ -35,61 +35,89 @@ Built with the [Blood programming language](https://blood-lang.org), CrimsonPath
 
 **macOS 15+ · Apple silicon (`arm64`)** — **[DMG download (v0.1.0, unsigned preview)](https://github.com/scdozier/crimsonpath/releases/download/v0.1.0/CrimsonPath-0.1.0-macos-arm64-unsigned.dmg)** · [Release notes &amp; checksums](https://github.com/scdozier/crimsonpath/releases/tag/v0.1.0)
 
-### Homebrew (unsigned preview)
+### Homebrew (recommended for preview builds)
 
-Review the [cask](https://github.com/scdozier/homebrew-tap/blob/main/Casks/crimsonpath.rb) first, then tap and install (accept the tap-trust prompt, or run `brew trust --cask scdozier/tap/crimsonpath`):
+Give the [cask](https://github.com/scdozier/homebrew-tap/blob/main/Casks/crimsonpath.rb) a quick look, then tap and install (accept the tap-trust prompt, or run `brew trust --cask scdozier/tap/crimsonpath`):
 
 ```bash
 brew tap scdozier/tap
 brew install --cask scdozier/tap/crimsonpath
 ```
 
-Because `v0.1.0` is an ad-hoc signed preview (not Apple-notarized) and Homebrew applies `com.apple.quarantine` to cask installs, macOS Gatekeeper will block the first launch. After Homebrew finishes (and verifies the DMG SHA-256), allow this verified install using either option:
+Because `v0.1.0` is an ad-hoc signed preview (not Apple-notarized yet) and Homebrew adds `com.apple.quarantine`, macOS Gatekeeper will pause on first launch. Once Homebrew finishes verifying the SHA-256 checksum, let macOS know you trust it:
 
-- **Terminal (before opening):** Verify the bundle signature and clear the quarantine attribute:
+- **Quickest via Terminal:** Verify the signature and clear the quarantine flag:
 
   ```bash
   codesign --verify --deep --strict /Applications/CrimsonPath.app
   xattr -dr com.apple.quarantine /Applications/CrimsonPath.app
   ```
 
-- **System Settings:** Try opening **CrimsonPath.app**, click **Done** (do **not** click **Move to Trash**, which deletes the app) on the `"CrimsonPath" Not Opened` prompt, then open **System Settings → Privacy & Security → Open Anyway**.
+- **Or via System Settings:** Open **CrimsonPath.app**, click **Done** (not **Move to Trash**!) on the `"CrimsonPath" Not Opened` prompt, then head to **System Settings → Privacy & Security → Open Anyway**.
 
-If you prefer not to bypass Gatekeeper for an unnotarized binary, [build from source](#build--test-from-source) below.
+Prefer building from source instead? Jump straight to [Build & Test from Source](#build--test-from-source).
 
 ### Manual DMG install
 
-1. Download the DMG and `SHA256SUMS.txt` from the same release. From that folder, run `shasum -a 256 -c SHA256SUMS.txt`. Stop if verification fails.
-2. Open the DMG, drag **CrimsonPath.app** to **Applications**, then eject the disk image.
-3. Try opening the app. This preview is ad-hoc signed, not notarized. If macOS blocks it and you trust the verified download, click **Done** (not **Move to Trash**), then go to **System Settings → Privacy & Security → Open Anyway**. If you prefer not to make an exception, [build from source](#build--test-from-source) below.
+1. Grab the DMG and `SHA256SUMS.txt` from the same release and verify the checksum with `shasum -a 256 -c SHA256SUMS.txt` (stop if it fails).
+2. Open the DMG, drag **CrimsonPath.app** into **Applications**, and eject the disk image.
+3. Launch the app. Since preview builds are ad-hoc signed, click **Done** (not **Move to Trash**) if Gatekeeper asks, then click **Open Anyway** in **System Settings → Privacy & Security**.
 
-See the [user guide](docs/user-guide.md) for first-run workflows, permissions, and profile data.
+Check out the [user guide](docs/user-guide.md) for shortcuts, workflows, permissions, and profile data details.
 
 ---
 
 ## Features
 
-- **Tidy Downloads.** See which file types take up the most space, jump to the largest items, and filter by category. Preview where files will go before moving them, and undo the moves if you change your mind.
-- **Edit without switching apps.** Open Markdown, code, and plain text in the built-in editor. Preview Markdown alongside the source, jump between headings, and come back to autosaved drafts.
-- **See your AI coding activity in one place.** The **AI Agents** view surfaces local, read-only coding telemetry—sessions, usage, and detected projects—across Augment, Codex, Claude Code, Cursor, Grok, OpenCode, and Gemini. It never sends prompts or manages remote accounts, and asks confirmation before adding a detected project to your profile or stopping a local server.
-- **Save your workspace.** Pin related files and folders together, browse side by side (`⌘D`), copy or move across panes (`F5` / `F6`), and save layouts (`⌥⌘N`). See a repository’s Git status while browsing, or open the current folder in your preferred terminal (`⌥⇧⌘T`) or editor (`⌥⇧⌘E`).
-- **Find space you can reclaim.** Free Up Space shows cleanup candidates such as caches, logs, and old `node_modules` folders. Review what to remove, including optional cleanup for unused Docker or OrbStack data when a daemon is already running (Volumes are protected and container/image removals are permanent).
+- **Tame your Downloads.** See which file types are hogging space, jump right to the biggest culprits, and filter by category. Preview Tidy Downloads moves before anything touches disk—and undo them in one click if you change your mind.
+- **Edit without app-hopping.** Open Markdown, code, and plain text right inside the built-in editor. Split-preview Markdown next to the source, hop between headings, and rely on autosaved drafts.
+- **Keep an eye on your AI coding tools.** The **AI Agents** view shows local, read-only telemetry—sessions, usage, and detected projects—across Augment, Codex, Claude Code, Cursor, Grok, OpenCode, and Gemini. Nothing leaves your machine, and it always asks before adding a project or stopping a local server.
+- **Set up your workspace your way.** Pin favorite files and folders together, go dual-pane (`⌘D`), copy or move across panes (`F5` / `F6`), and save layouts (`⌥⌘N`). Spot Git status badges while browsing, or launch your favorite terminal (`⌥⇧⌘T`) or editor (`⌥⇧⌘E`) right in the current folder.
+- **Reclaim wasted disk space.** **Free Up Space** rounds up cleanup candidates like caches, logs, and forgotten `node_modules` directories—plus optional cleanup for unused Docker or OrbStack data when a daemon is running (Volumes stay protected, and container/image removals are permanent).
 
-Familiar Mac features include **Icons** (`⌘1`), **List** (`⌘2`), **Group by Kind** (`⌘3`), and **Group by Date** (`⌘4`) views, tabs (`⌘T`) and windows (`⌘N`), Quick Look (`Space` or `⌘Y`), Spotlight search by name or contents (`⌘F`), Finder tags, native Get Info (`⌘I`) and the inline **Info** inspector (`⌥⌘I`), and a native Liquid Glass toolbar on supported macOS versions.
+Plus all the Mac staples you expect: **Icons** (`⌘1`), **List** (`⌘2`), **Group by Kind** (`⌘3`), and **Group by Date** (`⌘4`) views, tabs (`⌘T`) and windows (`⌘N`), Quick Look (`Space` or `⌘Y`), Spotlight search by name or contents (`⌘F`), Finder tags, native Get Info (`⌘I`) and the inline **Info** inspector (`⌥⌘I`), and a native Liquid Glass toolbar on supported macOS releases.
 
 ---
 
 ## Benchmarks
 
-Directly observed measurements on Apple silicon (`arm64`) running the same 460-item benchmark directory (`1360x860` windows, no `--qa-port`) via `qa/memory_bench.py`, `footprint -p <pid> -f bytes --noCategories`, and macOS CoreGraphics window timing:
+**Tested on CrimsonPath v0.1.3** (Apple M4 Pro, `arm64`, macOS 27.2). All numbers are real measurements from the built `.app` bundle—results will vary by Mac and disk contents.
 
-| Metric (macOS Apple silicon `arm64`) | CrimsonPath | macOS Finder | Notes |
+### Footprint & launch
+
+Measured on the same 460-item benchmark folder (`1360×860` windows, no `--qa-port`, 10 s settle) using `footprint -p <pid> -f bytes --noCategories`. Finder's totals cover the whole Finder process (which also hosts your desktop and any open Finder windows).
+
+| Metric | CrimsonPath | macOS Finder | Notes |
 | --- | ---: | ---: | --- |
-| **Executable size (stripped `--release`)** | **12.5 MiB** (13,088,128 B) | System | `build/CrimsonPath.app/Contents/MacOS/CrimsonPath` |
-| **App bundle size (`.app`)** | **13.8 MiB** (14,160 KiB) | System | Includes `AppIcon.icns`, `Info.plist`, and notices |
-| **Idle RAM (1 window, settled)** | **74.8 MiB** List · **86.1 MiB** Icon (0.0% idle CPU) | **265.4 MiB** List · **260.6 MiB** Icon (+6.2 MiB window delta) | Peak 208.1–219.5 MiB vs Finder 265.6–280.6 MiB |
-| **Multi-window RAM (4 windows, settled)** | **170.8 MiB** List · **219.0 MiB** Icon | **298.2 MiB** List · **275.9 MiB** Icon (+20.0–38.7 MiB delta) | Measured at 15 s settle (List) / 10 s settle (Icon) |
-| **Cold launch to first window** | **617 ms** median (541–650 ms) | Persistent daemon | Measured across 5 launches without `--qa-port` (`instance.sock` ready in 165 ms) |
+| **Executable size (stripped `--release`)** | **12.8 MiB** (13,374,288 B) | System | `build/CrimsonPath.app/Contents/MacOS/CrimsonPath` |
+| **App bundle size (`.app`)** | **14.2 MiB** (14,544 KiB) | System | Includes `AppIcon.icns`, `Info.plist`, and notices |
+| **RAM, 1 window (settled)** | **70.8 MiB** List · **84.5 MiB** Icon (`0.0%` idle CPU) | **367.5 MiB** List · **384.2 MiB** Icon | Peak `205.0–219.8 MiB` vs Finder `396.2–425.3 MiB` |
+| **RAM, 4 windows (settled)** | **207.7 MiB** List · **215.8 MiB** Icon | **426.0 MiB** List · **406.8 MiB** Icon | Peak `403.3–411.0 MiB` vs Finder `407.0–433.4 MiB` |
+| **Cold launch to first window** | **585 ms** median (`547–658 ms`) | Persistent daemon | 6 launches, timed to first on-screen window (`instance.sock` ready in `102 ms`) |
+
+### Search speed
+
+Wall time from starting a **This Mac** search to the final result, median of 3 warm runs through `CrimsonPath.app`. CrimsonPath caps results at the first 500 matches, while `mdfind` and `find` enumerate every match.
+
+| Query (This Mac) | Hits | CrimsonPath | `mdfind -name` | `find ~ -iname` |
+| --- | ---: | ---: | ---: | ---: |
+| Full name of a test file 8 folders deep | 1 | **66 ms** | 44 ms | not found in 60 s |
+| 25-character prefix shared by 20 files | 20 | **50 ms** | 38 ms | not found in 60 s |
+| `readme` (broad) | 500 shown | **68 ms** (first rows at `34 ms`) | 135 ms (8,220 hits) | over 60 s |
+
+Inside a single small folder (`~250` entries), walking the directory directly with `find` wins at **6 ms**, compared to **26 ms** for CrimsonPath's Spotlight engine and **37 ms** for `mdfind -onlyin`.
+
+### Search memory
+
+Physical memory footprint around a 500-result `readme` search (`footprint`, sampled every 20 ms for peaks).
+
+| Phase | CrimsonPath | macOS Finder |
+| --- | ---: | ---: |
+| **Settled, before searching** | **65.1 MiB** | **364.3 MiB** |
+| **Peak during search** | **240.6 MiB** (brief spike) | **385.4 MiB** (`+21.1 MiB`) |
+| **Showing 500 results (settled)** | **105.9 MiB** | **381.7 MiB** |
+| **After 11 more searches** | **112.2 MiB** (peak `246.9 MiB`) | — |
+| **After closing search** | **98.2 MiB** | — |
 
 ---
 

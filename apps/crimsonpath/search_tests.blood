@@ -273,3 +273,179 @@ test "native CpSearch detects unindexed scopes and executes macOS Spotlight tag 
         let _ = CpSearch.cancel(1u64)
     }
 }
+
+priv fn search_test_chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = [mode.clone(), path.clone()]
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn search_test_predicate(q: str, mode: SearchMatchMode) -> str needs { CpSearch } {
+    let qb = std.bytes.of_str(q)
+    let buf = std.Vec.zeroed_u8(4096u64)
+    let n = CpSearch.query_predicate(qb.view_of(), search_mode_code(mode), mut buf.view_of_mut())
+    assert n > 0
+    std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+}
+
+test "Spotlight denied protected folders explain empty This Mac results instead of a bare No matching items" {
+    assert search_protected_folder_names(0) == ""
+    assert search_protected_folder_names(SEARCH_PROTECTED_DOCUMENTS) == "Documents"
+    assert search_protected_folder_names(SEARCH_PROTECTED_DESKTOP | SEARCH_PROTECTED_DOCUMENTS | SEARCH_PROTECTED_DOWNLOADS) == "Desktop, Documents, Downloads"
+    assert search_protected_notice(SEARCH_PROTECTED_DOCUMENTS).contains("Documents")
+    assert search_protected_notice(SEARCH_PROTECTED_DOCUMENTS).contains("Privacy & Security")
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_search_tcc")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let docs = cp.core.join_path(root, "Documents")
+        std.sys.Fs.make_dir_all(docs)?
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state_with_root(db, root, std.time.wall_ns(), true, .Some(docs.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        update(mut s, .Search(.SubmitToolbarSearch { query: "useRemoteThreadListRu", mode: .Name }), mut cmds)
+        assert s.search_open
+        assert s.panes[0u64].entries.is_empty()
+        assert s.panes[0u64].empty_notice == "No matching items"
+        let base_h = search_bar_reserved_height(s, 0u64)
+
+        // Spotlight reported that it withheld Documents: say why the list is empty and offer settings.
+        s.search.protected_denied = SEARCH_PROTECTED_DOCUMENTS
+        search_apply_hits_to_pane(mut s)
+        assert s.panes[0u64].empty_notice.starts_with("No matching items. ")
+        assert s.panes[0u64].empty_notice.contains("Documents")
+        assert search_bar_reserved_height(s, 0u64) == base_h + 28.0
+        search_test_render(s)
+        s.theme = Theme.light()
+        search_test_render(s)
+        s.theme = Theme.dark()
+
+        // A new query clears the stale denial until native reports again.
+        update(mut s, .Search(.SubmitToolbarSearch { query: "other", mode: .Name }), mut cmds)
+        assert s.search.protected_denied == 0
+        assert s.panes[0u64].empty_notice == "No matching items"
+    }
+}
+
+test "name fallback walk recurses listed directories and only stats matching names" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_search_walk")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let docs = cp.core.join_path(root, "Documents")
+        let deep = cp.core.join_path(docs, "apps/archive/node_modules/@assistant-ui/core")
+        std.sys.Fs.make_dir_all(deep)?
+        let target = cp.core.join_path(deep, "useRemoteThreadListRuntime.switch-error.test.tsx")
+        std.sys.write_text(target, "test")?
+        std.sys.write_text(cp.core.join_path(deep, "unrelated.ts"), "x")?
+        let db = cp.core.join_path(root, "prof.db")
+        let s = open_app_state_with_root(db, root, std.time.wall_ns(), true, .Some(docs.clone()))
+        let cmds = ui.Cmds.new<AppMsg>()
+
+        update(mut s, .Search(.SetScope(.ThisFolder)), mut cmds)
+        for q in ["useRemoteThreadListRu", "useRemoteThreadListRuntime.switch-error.test.tsx", "USEREMOTETHREADLISTRU"] {
+            update(mut s, .Search(.SubmitToolbarSearch { query: q.clone(), mode: .Name }), mut cmds)
+            assert s.panes[0u64].entries.len() == 1u64
+            assert s.panes[0u64].entries[0u64].path == target
+            assert s.panes[0u64].entries[0u64].size_bytes == 4u64
+        }
+        // Filter-only search (no query) still stats every entry for its date and kind.
+        update(mut s, .Search(.ClearQuery), mut cmds)
+        update(mut s, .Search(.SetKind(.Folder)), mut cmds)
+        assert s.panes[0u64].entries.len() >= 5u64
+    }
+}
+
+test "native Spotlight name predicate stays on the indexed display name and probes protected folders" {
+    provide { std.sys.Host, CpSearch } {
+        // Plain tokens never use the computed kMDItemFSName attribute (5x slower per query).
+        let plain = search_test_predicate("useRemoteThreadListRu", .Name)
+        assert plain == "(kMDItemDisplayName == \"*useRemoteThreadListRu*\"cd)"
+        let two = search_test_predicate("remote  thread", .Name)
+        assert two == "(kMDItemDisplayName == \"*remote*\"cd) && (kMDItemDisplayName == \"*thread*\"cd)"
+
+        // Dotted tokens also match hidden-extension display names on the stem before the last dot.
+        let dotted = search_test_predicate("useRemoteThreadListRuntime.switch-error.test.tsx", .Name)
+        assert dotted.contains("(kMDItemDisplayName == \"*useRemoteThreadListRuntime.switch-error.test.tsx*\"cd)")
+        assert dotted.contains("(kMDItemDisplayName == \"*useRemoteThreadListRuntime.switch-error.test\"cd)")
+        assert dotted.contains("kMDItemFSIsExtensionHidden == 1")
+        assert !dotted.contains("kMDItemFSName")
+        let leading = search_test_predicate("x .gitignore", .Name)
+        assert leading.contains("(kMDItemFSName == \"*.gitignore*\"cd)")
+        let escaped = search_test_predicate("a\"b*", .Name)
+        assert escaped == "(kMDItemDisplayName == \"*a\\\"b\\**\"cd)"
+        let contents = search_test_predicate("quartz", .Contents)
+        assert contents == "(kMDItemTextContent == \"*quartz*\"cd)"
+
+        // Protected-folder probe: only folders the scope covers, and unreadable ones are reported.
+        let tmp = std.r#test.TempDir.with_prefix("cp2test_search_probe")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let docs = cp.core.join_path(home, "Documents")
+        std.sys.Fs.make_dir_all(cp.core.join_path(docs, "Projects"))?
+        std.sys.Fs.make_dir_all(cp.core.join_path(home, "Desktop"))?
+        std.sys.Fs.make_dir_all(cp.core.join_path(home, "Music"))?
+        let hb = std.bytes.of_str(home)
+        let root_b = std.bytes.of_str("/")
+        assert CpSearch.probe_protected(hb.view_of(), root_b.view_of(), 1) == 0
+        search_test_chmod("000", docs)?
+        defer {
+            let _: Option<()> = try search_test_chmod("755", docs)
+        }
+        assert CpSearch.probe_protected(hb.view_of(), root_b.view_of(), 1) == SEARCH_PROTECTED_DOCUMENTS
+        assert CpSearch.probe_protected(hb.view_of(), hb.view_of(), 0) == SEARCH_PROTECTED_DOCUMENTS
+        let inside_b = std.bytes.of_str(cp.core.join_path(docs, "Projects"))
+        assert CpSearch.probe_protected(hb.view_of(), inside_b.view_of(), 0) == SEARCH_PROTECTED_DOCUMENTS
+        let music_b = std.bytes.of_str(cp.core.join_path(home, "Music"))
+        assert CpSearch.probe_protected(hb.view_of(), music_b.view_of(), 0) == 0
+        let docs_prefix_b = std.bytes.of_str(cp.core.join_path(home, "Doc"))
+        assert CpSearch.probe_protected(hb.view_of(), docs_prefix_b.view_of(), 0) == 0
+        let empty_b = std.bytes.of_str("")
+        assert CpSearch.probe_protected(empty_b.view_of(), root_b.view_of(), 1) == 0
+    }
+}
+
+test "native whole-Mac Spotlight search finds hidden-extension bundles by their file name" {
+    provide { std.sys.Host, CpSearch } {
+        let _ = CpSearch.init()
+        let gen: u64 = 9_001u64
+        let qb = std.bytes.of_str("Calculator.app")
+        let scope_b = std.bytes.of_str("/")
+        let home_b = std.bytes.of_str("/var/empty")
+        assert CpSearch.start(gen, qb.view_of(), scope_b.view_of(), home_b.view_of(), 1, 0, 0, 0, 0, 0) == 1
+        let buf = std.Vec.zeroed_u8(262_144u64)
+        let done = false
+        let raw = ""
+        for _ in 0u64..1500u64 {
+            let out_gen: u64 = 0u64
+            let gathering: i32 = 1
+            let truncated: i32 = 0
+            let n = CpSearch.poll(mut out_gen, mut gathering, mut truncated, mut buf.view_of_mut())
+            if n != 0 && out_gen == gen {
+                raw = if n > 0 { std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()]) } else { "" }
+                if gathering == 0 {
+                    done = true
+                    break
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let _ = CpSearch.cancel(gen + 1u64)
+        assert done
+        let (hits, _) = search_parse_spotlight_tsv(raw)
+        // Every row matches the file name, even though the display name ("Calculator") hides ".app".
+        for h in hits {
+            assert cp.core.ascii_lower(cp.core.path_basename(h.path_or_url)).contains("calculator.app")
+        }
+        // Hosts with Spotlight indexing turned off (some CI runners) return nothing at all.
+        if !hits.is_empty() && std.sys.Fs.exists("/System/Applications/Calculator.app")? {
+            let found = false
+            for h in hits {
+                if h.path_or_url == "/System/Applications/Calculator.app" { found = true }
+            }
+            assert found
+        }
+    }
+}

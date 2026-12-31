@@ -582,3 +582,13 @@ test "toolbar More menu hover switches submenus clicks actions and defers Import
         assert s.layout_submenu == 0u8
     }
 }
+
+test "toolbar search submit survives the typed-text event taking the shared native text slot" {
+    assert glass_submit_query("useRemoteThreadListRu", 21, "", "") == .Some("useRemoteThreadListRu")
+    // Typed-text event drained first: the submit falls back to the draft it stored.
+    assert glass_submit_query("", -1, "useRemoteThreadListRu ", "") == .Some("useRemoteThreadListRu")
+    // A repeated submit for the query already showing does not restart it.
+    assert glass_submit_query("", -1, "useRemoteThreadListRu", "useRemoteThreadListRu") == .None
+    assert glass_submit_query("", -1, "  ", "") == .None
+    assert glass_submit_query("", 0, "draft", "") == .None
+}

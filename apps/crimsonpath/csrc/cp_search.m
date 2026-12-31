@@ -70,6 +70,13 @@ enum {
     SEARCH_WAKE_TAGS    = 1 << 1,
 };
 
+// Protected-folder bits shared with apps/crimsonpath/search_ui.blood
+enum {
+    SEARCH_PROTECTED_DESKTOP   = 1 << 0,
+    SEARCH_PROTECTED_DOCUMENTS = 1 << 1,
+    SEARCH_PROTECTED_DOWNLOADS = 1 << 2,
+};
+
 static const CFIndex    kSpotlightMaxFetch = 1500;
 static const NSUInteger kSpotlightMaxEmit  = 500u;
 
@@ -90,6 +97,12 @@ static NSString        *g_active_home_dir = nil;
 static BOOL             g_active_is_everywhere = NO;
 static BOOL             g_active_show_hidden = NO;
 static int32_t          g_active_match_mode = SEARCH_MODE_NAME;
+// Rows already built for the active query, keyed by path (NSNull = filtered out). Progress
+// snapshots re-read the whole result set, so only new items are processed.
+static NSMutableDictionary<NSString *, id> *g_active_row_cache = nil;
+
+// Bitmask of TCC-protected home folders (SEARCH_PROTECTED_*) the last search could not read.
+static atomic_int       g_protected_denied = 0;
 
 // Tag query state — protected by g_search_queue only
 static MDQueryRef       g_active_tag_mdq = NULL;
@@ -207,6 +220,92 @@ static BOOL search_is_junk_library_path(NSString *path, NSString *homeDir) {
     return NO;
 }
 
+static BOOL search_scope_covers(NSString *scope, BOOL everywhere, NSString *dir) {
+    if (everywhere || [scope isEqualToString:@"/"]) return YES;
+    if (scope.length == 0) return NO;
+    if ([scope isEqualToString:dir]) return YES;
+    NSString *scopeSlash = [scope hasSuffix:@"/"] ? scope : [scope stringByAppendingString:@"/"];
+    NSString *dirSlash = [dir stringByAppendingString:@"/"];
+    return [dirSlash hasPrefix:scopeSlash] || [scope hasPrefix:dirSlash];
+}
+
+// Spotlight silently drops results inside TCC-protected folders (Desktop, Documents, Downloads)
+// unless this app has been granted access to them. A folder scope prompts for consent because
+// MDQuerySetSearchScope resolves the path, but kMDQueryScopeComputer never touches those folders,
+// so a "This Mac" search came back empty for an app without a grant (every ad-hoc rebuild or
+// update needs a new one). Opening each folder covered by the scope asks macOS for consent
+// before the query runs; the call blocks while the prompt is up. Returns the folders still unreadable.
+//
+// With a cache (search queue only), a folder is opened again only while it reports EPERM/EACCES,
+// which macOS answers immediately, so a grant made later in System Settings is picked up. Any
+// other failure (EINTR after the prompt timed out, for a process that cannot show it) would
+// stall every search for seconds, so it is remembered as denied for the life of the process.
+enum { PROTECTED_RECHECK = 0, PROTECTED_READABLE = 1, PROTECTED_STUCK = 2 };
+static int32_t search_request_protected_access(
+    NSString *home,
+    NSString *scope,
+    BOOL everywhere,
+    NSMutableDictionary<NSString *, NSNumber *> *cache
+) {
+    if (home == nil || home.length == 0) return 0;
+    static NSString *const names[] = { @"Desktop", @"Documents", @"Downloads" };
+    static const int32_t bits[] = { SEARCH_PROTECTED_DESKTOP, SEARCH_PROTECTED_DOCUMENTS, SEARCH_PROTECTED_DOWNLOADS };
+    int32_t denied = 0;
+    for (size_t i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
+        NSString *dir = [home stringByAppendingPathComponent:names[i]];
+        if (!search_scope_covers(scope, everywhere, dir)) continue;
+        NSInteger known = cache[dir].integerValue;
+        if (known == PROTECTED_READABLE) continue;
+        if (known == PROTECTED_STUCK) {
+            denied |= bits[i];
+            continue;
+        }
+        int fd = open(dir.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        int err = (fd >= 0) ? 0 : errno;
+        if (fd >= 0) close(fd);
+        if (err == 0 || err == ENOENT || err == ENOTDIR) {
+            cache[dir] = @(PROTECTED_READABLE);
+        } else if (err == EPERM || err == EACCES) {
+            cache[dir] = @(PROTECTED_RECHECK);
+            denied |= bits[i];
+        } else {
+            cache[dir] = @(PROTECTED_STUCK);
+            denied |= bits[i];
+        }
+    }
+    return denied;
+}
+
+// Outcome of each protected folder probe for this process — g_search_queue only.
+static NSMutableDictionary<NSString *, NSNumber *> *search_protected_cache(void) {
+    static NSMutableDictionary<NSString *, NSNumber *> *cache = nil;
+    if (cache == nil) cache = [NSMutableDictionary dictionary];
+    return cache;
+}
+
+static CFArrayRef search_value_list_attrs(void) {
+    static NSArray *attrs = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        attrs = @[
+            (__bridge id)kMDItemDisplayName,
+            (__bridge id)kMDItemContentType,
+            (__bridge id)kMDItemContentTypeTree,
+            @"kMDItemIsScreenCapture",
+            (__bridge id)kMDItemContentModificationDate,
+            (__bridge id)kMDItemDurationSeconds,
+            @"kMDItemUserTags",
+        ];
+    });
+    return (__bridge CFArrayRef)attrs;
+}
+
+// Prefetched value (see search_value_list_attrs): no per-item round trip to mds.
+static id search_result_value(MDQueryRef mdq, CFIndex idx, CFStringRef attr, Class cls) {
+    id v = (__bridge id)MDQueryGetAttributeValueOfResultAtIndex(mdq, attr, idx);
+    return [v isKindOfClass:cls] ? v : nil;
+}
+
 static NSString *search_escape_md_token(NSString *tok) {
     NSMutableString *out = [NSMutableString stringWithCapacity:tok.length + 8u];
     for (NSUInteger i = 0; i < tok.length; i++) {
@@ -217,6 +316,39 @@ static NSString *search_escape_md_token(NSString *tok) {
         [out appendFormat:@"%C", c];
     }
     return out;
+}
+
+// Name clause for one query token. kMDItemDisplayName is indexed; kMDItemFSName is computed per
+// candidate and makes the whole query ~5x slower. The display name differs from the file name only
+// when the extension is hidden (flagged files and bundles such as Calculator.app), so a token with a
+// dot also matches a display name ending in the part before the last dot on those items. Matches
+// from that branch are confirmed against the file name in search_dotted_tokens_match.
+static NSString *search_name_token_clause(NSString *tok, NSString *esc) {
+    NSRange dot = [tok rangeOfString:@"." options:NSBackwardsSearch];
+    if (dot.location == NSNotFound) {
+        return [NSString stringWithFormat:@"(kMDItemDisplayName == \"*%@*\"cd)", esc];
+    }
+    if (dot.location == 0u) {
+        return [NSString stringWithFormat:
+            @"((kMDItemDisplayName == \"*%@*\"cd) || (kMDItemFSName == \"*%@*\"cd))", esc, esc];
+    }
+    NSString *stemEsc = search_escape_md_token([tok substringToIndex:dot.location]);
+    return [NSString stringWithFormat:
+        @"((kMDItemDisplayName == \"*%@*\"cd) || ((kMDItemDisplayName == \"*%@\"cd) && "
+        @"((kMDItemFSIsExtensionHidden == 1) || (kMDItemContentTypeTree == \"com.apple.package\"))))",
+        esc, stemEsc];
+}
+
+static BOOL search_text_contains(NSString *hay, NSString *needle) {
+    if (hay == nil) return NO;
+    return [hay rangeOfString:needle options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch].location != NSNotFound;
+}
+
+static BOOL search_dotted_tokens_match(NSArray<NSString *> *dottedTokens, NSString *title, NSString *fsName) {
+    for (NSString *tok in dottedTokens) {
+        if (!search_text_contains(title, tok) && !search_text_contains(fsName, tok)) return NO;
+    }
+    return YES;
 }
 
 static NSString *search_build_query_string(
@@ -240,10 +372,7 @@ static NSString *search_build_query_string(
                 // Content search queries Spotlight's text content index ONLY.
                 tokClause = [NSString stringWithFormat:@"(kMDItemTextContent == \"*%@*\"cd)", esc];
             } else {
-                // Name search queries display name and filesystem name ONLY.
-                tokClause = [NSString stringWithFormat:
-                    @"((kMDItemDisplayName == \"*%@*\"cd) || (kMDItemFSName == \"*%@*\"cd))",
-                    esc, esc];
+                tokClause = search_name_token_clause(part, esc);
             }
             [clauses addObject:tokClause];
             added++;
@@ -364,6 +493,144 @@ static NSString *search_format_rows_tsv(NSArray<CpSearchRow *> *rows) {
 
 static void search_stop_active_mdquery_on_queue(void);
 
+// Builds one result row from prefetched metadata, or returns nil when the item is filtered out.
+static CpSearchRow *search_build_result_row(
+    MDQueryRef mdq,
+    CFIndex i,
+    NSString *path,
+    NSString *qLow,
+    NSArray<NSString *> *tokensLow,
+    NSArray<NSString *> *dottedTokens,
+    BOOL wantHidden,
+    BOOL contentMode,
+    NSDateFormatter *df
+) {
+    if (g_active_is_everywhere && search_is_junk_library_path(path, g_active_home_dir)) {
+        return nil;
+    }
+    if (!wantHidden && search_has_hidden_component(path, g_active_scope_dir)) {
+        return nil;
+    }
+
+    // Verify item still exists using lstat (NEVER downloads iCloud/dataless files).
+    struct stat sizeStat;
+    if (lstat(path.fileSystemRepresentation, &sizeStat) != 0) {
+        return nil;
+    }
+
+    NSString *fsName = [path lastPathComponent];
+    NSString *title = search_result_value(mdq, i, kMDItemDisplayName, [NSString class]);
+    if (title.length == 0) {
+        title = fsName;
+    }
+    if (dottedTokens.count > 0 && !search_dotted_tokens_match(dottedTokens, title, fsName)) {
+        return nil;
+    }
+
+    NSString *uti = search_result_value(mdq, i, kMDItemContentType, [NSString class]);
+    NSArray *utiTree = search_result_value(mdq, i, kMDItemContentTypeTree, [NSArray class]);
+    NSNumber *isScreenCapNum = search_result_value(mdq, i, CFSTR("kMDItemIsScreenCapture"), [NSNumber class]);
+    NSDate *modDate = search_result_value(mdq, i, kMDItemContentModificationDate, [NSDate class]);
+    NSNumber *durNum = search_result_value(mdq, i, kMDItemDurationSeconds, [NSNumber class]);
+    NSArray *userTags = search_result_value(mdq, i, CFSTR("kMDItemUserTags"), [NSArray class]);
+
+    BOOL isApp = ([uti isEqualToString:@"com.apple.application-bundle"]
+        || (utiTree != nil && [utiTree containsObject:@"com.apple.application-bundle"])
+        || [[[path pathExtension] lowercaseString] isEqualToString:@"app"]);
+    BOOL isPkg = isApp || (utiTree != nil && [utiTree containsObject:@"com.apple.package"]);
+    BOOL isFolder = (!isPkg && ([uti isEqualToString:@"public.folder"] || (utiTree != nil && [utiTree containsObject:@"public.folder"])));
+    BOOL isPdf = ([uti isEqualToString:@"com.adobe.pdf"] || (utiTree != nil && [utiTree containsObject:@"com.adobe.pdf"]));
+    BOOL isImage = (utiTree != nil && [utiTree containsObject:@"public.image"]);
+    BOOL isVideo = (utiTree != nil && [utiTree containsObject:@"public.movie"]);
+    BOOL isAudio = (utiTree != nil && [utiTree containsObject:@"public.audio"]);
+    BOOL isScreenshot = (isScreenCapNum != nil && [isScreenCapNum boolValue]);
+
+    int32_t kindCode = HIT_KIND_DOCUMENT;
+    if (isFolder) kindCode = HIT_KIND_FOLDER;
+    else if (isImage) kindCode = HIT_KIND_IMAGE;
+    else if (isVideo) kindCode = HIT_KIND_VIDEO;
+    else if (isAudio) kindCode = HIT_KIND_AUDIO;
+
+    uint64_t sizeBytes = (!isFolder && S_ISREG(sizeStat.st_mode)) ? (uint64_t)sizeStat.st_size : 0u;
+    int64_t modifiedNs = 0;
+    NSString *dateStr = @"";
+    if (modDate != nil) {
+        NSTimeInterval sec = [modDate timeIntervalSince1970];
+        if (isfinite(sec) && sec > 0.0) {
+            modifiedNs = (int64_t)(sec * 1e9);
+            dateStr = [df stringFromDate:modDate] ?: @"";
+        }
+    } else if (sizeStat.st_mtimespec.tv_sec > 0) {
+        modifiedNs = (int64_t)sizeStat.st_mtimespec.tv_sec * 1000000000LL + (int64_t)sizeStat.st_mtimespec.tv_nsec;
+        NSDate *fd = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)sizeStat.st_mtimespec.tv_sec];
+        dateStr = [df stringFromDate:fd] ?: @"";
+    }
+    uint64_t durationSecs = 0u;
+    if (durNum != nil) {
+        double ds = [durNum doubleValue];
+        if (isfinite(ds) && ds > 0.0) {
+            durationSecs = (uint64_t)llround(ds);
+            if (durationSecs == 0u) durationSecs = 1u;
+        }
+    }
+
+    NSString *tagsCsv = @"";
+    if ([userTags isKindOfClass:[NSArray class]] && userTags.count > 0) {
+        NSMutableArray<NSString *> *cleanTags = [NSMutableArray arrayWithCapacity:userTags.count];
+        for (id t in userTags) {
+            if ([t isKindOfClass:[NSString class]] && ((NSString *)t).length > 0) {
+                [cleanTags addObject:search_clean_tsv((NSString *)t)];
+            }
+        }
+        if (cleanTags.count > 0) {
+            tagsCsv = [cleanTags componentsJoinedByString:@","];
+        }
+    }
+
+    // Pure Spotlight metadata scoring — NEVER opens or reads files on disk.
+    int64_t score = 1000;
+    int32_t isContentOnly = contentMode ? 1 : 0;
+
+    if (qLow.length > 0 && !contentMode) {
+        NSString *titleLow = [title lowercaseString];
+        if ([titleLow isEqualToString:qLow]) {
+            score = 10000;
+        } else if ([titleLow hasPrefix:qLow]) {
+            score = 7000;
+        } else if ([titleLow containsString:qLow]) {
+            score = 5000;
+        } else {
+            NSUInteger tokHits = 0u;
+            for (NSString *t in tokensLow) {
+                if ([titleLow containsString:t]) tokHits++;
+            }
+            score = 3000 + (int64_t)(tokHits * 250u);
+        }
+    } else {
+        score = modifiedNs / 1000000000LL;
+    }
+
+    CpSearchRow *row = [[CpSearchRow alloc] init];
+    row.kindCode = kindCode;
+    row.score = score;
+    row.modifiedNs = modifiedNs;
+    row.sizeBytes = sizeBytes;
+    row.durationSecs = durationSecs;
+    row.isScreenshot = isScreenshot ? 1 : 0;
+    row.isPdf = isPdf ? 1 : 0;
+    row.isContentOnly = isContentOnly;
+    row.isApp = isApp ? 1 : 0;
+    row.isPackage = isPkg ? 1 : 0;
+    row.matchStart = 0u;
+    row.matchLen = 0u;
+    row.title = search_clean_tsv(title);
+    row.path = search_clean_tsv(path);
+    row.dateStr = search_clean_tsv(dateStr);
+    row.matchLine = @"";
+    row.tagsCsv = tagsCsv;
+    return row;
+}
+
 static void search_snapshot_mdquery_locked(MDQueryRef mdq, uint64_t gen, BOOL finished) {
     if (mdq == NULL) return;
     if (atomic_load(&g_search_gen) != gen) return;
@@ -373,11 +640,16 @@ static void search_snapshot_mdquery_locked(MDQueryRef mdq, uint64_t gen, BOOL fi
     BOOL wantHidden = g_active_show_hidden || [qTrim hasPrefix:@"."];
     BOOL contentMode = (g_active_match_mode == SEARCH_MODE_CONTENTS);
     NSMutableArray<NSString *> *tokensLow = [NSMutableArray array];
+    NSMutableArray<NSString *> *dottedTokens = [NSMutableArray array];
     if (qLow.length > 0) {
         for (NSString *p in [qLow componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
-            if (p.length > 0) [tokensLow addObject:p];
+            if (p.length == 0) continue;
+            [tokensLow addObject:p];
+            if (!contentMode && [p containsString:@"."]) [dottedTokens addObject:p];
         }
     }
+    if (g_active_row_cache == nil) g_active_row_cache = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, id> *rowCache = g_active_row_cache;
 
     MDQueryDisableUpdates(mdq);
     CFIndex total = MDQueryGetResultCount(mdq);
@@ -404,137 +676,13 @@ static void search_snapshot_mdquery_locked(MDQueryRef mdq, uint64_t gen, BOOL fi
             if ([seen containsObject:path]) continue;
             [seen addObject:path];
 
-            if (g_active_is_everywhere && search_is_junk_library_path(path, g_active_home_dir)) {
-                continue;
+            id cached = rowCache[path];
+            if (cached == nil) {
+                cached = search_build_result_row(mdq, i, path, qLow, tokensLow, dottedTokens, wantHidden, contentMode, df) ?: [NSNull null];
+                rowCache[path] = cached;
             }
-            if (!wantHidden && search_has_hidden_component(path, g_active_scope_dir)) {
-                continue;
-            }
-
-            // Verify item still exists using lstat (NEVER downloads iCloud/dataless files).
-            struct stat sizeStat;
-            if (lstat(path.fileSystemRepresentation, &sizeStat) != 0) {
-                continue;
-            }
-
-            id rawTitle = CFBridgingRelease(MDItemCopyAttribute(item, kMDItemDisplayName));
-            NSString *title = [rawTitle isKindOfClass:[NSString class]] ? (NSString *)rawTitle : nil;
-            if (title == nil || title.length == 0) {
-                id rawFsName = CFBridgingRelease(MDItemCopyAttribute(item, kMDItemFSName));
-                title = [rawFsName isKindOfClass:[NSString class]] ? (NSString *)rawFsName : nil;
-            }
-            if (title == nil || title.length == 0) {
-                title = [path lastPathComponent];
-            }
-
-            id rawUti = CFBridgingRelease(MDItemCopyAttribute(item, kMDItemContentType));
-            NSString *uti = [rawUti isKindOfClass:[NSString class]] ? (NSString *)rawUti : nil;
-            id rawUtiTree = CFBridgingRelease(MDItemCopyAttribute(item, kMDItemContentTypeTree));
-            NSArray *utiTree = [rawUtiTree isKindOfClass:[NSArray class]] ? (NSArray *)rawUtiTree : nil;
-            id rawCap = CFBridgingRelease(MDItemCopyAttribute(item, CFSTR("kMDItemIsScreenCapture")));
-            NSNumber *isScreenCapNum = [rawCap isKindOfClass:[NSNumber class]] ? (NSNumber *)rawCap : nil;
-            id rawMod = CFBridgingRelease(MDItemCopyAttribute(item, kMDItemContentModificationDate));
-            NSDate *modDate = [rawMod isKindOfClass:[NSDate class]] ? (NSDate *)rawMod : nil;
-            id rawDur = CFBridgingRelease(MDItemCopyAttribute(item, kMDItemDurationSeconds));
-            NSNumber *durNum = [rawDur isKindOfClass:[NSNumber class]] ? (NSNumber *)rawDur : nil;
-            id rawTags = CFBridgingRelease(MDItemCopyAttribute(item, CFSTR("kMDItemUserTags")));
-            NSArray *userTags = [rawTags isKindOfClass:[NSArray class]] ? (NSArray *)rawTags : nil;
-
-            BOOL isApp = ([uti isEqualToString:@"com.apple.application-bundle"]
-                || (utiTree != nil && [utiTree containsObject:@"com.apple.application-bundle"])
-                || [[[path pathExtension] lowercaseString] isEqualToString:@"app"]);
-            BOOL isPkg = isApp || (utiTree != nil && [utiTree containsObject:@"com.apple.package"]);
-            BOOL isFolder = (!isPkg && ([uti isEqualToString:@"public.folder"] || (utiTree != nil && [utiTree containsObject:@"public.folder"])));
-            BOOL isPdf = ([uti isEqualToString:@"com.adobe.pdf"] || (utiTree != nil && [utiTree containsObject:@"com.adobe.pdf"]));
-            BOOL isImage = (utiTree != nil && [utiTree containsObject:@"public.image"]);
-            BOOL isVideo = (utiTree != nil && [utiTree containsObject:@"public.movie"]);
-            BOOL isAudio = (utiTree != nil && [utiTree containsObject:@"public.audio"]);
-            BOOL isScreenshot = (isScreenCapNum != nil && [isScreenCapNum boolValue]);
-
-            int32_t kindCode = HIT_KIND_DOCUMENT;
-            if (isFolder) kindCode = HIT_KIND_FOLDER;
-            else if (isImage) kindCode = HIT_KIND_IMAGE;
-            else if (isVideo) kindCode = HIT_KIND_VIDEO;
-            else if (isAudio) kindCode = HIT_KIND_AUDIO;
-
-            uint64_t sizeBytes = (!isFolder && S_ISREG(sizeStat.st_mode)) ? (uint64_t)sizeStat.st_size : 0u;
-            int64_t modifiedNs = 0;
-            NSString *dateStr = @"";
-            if (modDate != nil) {
-                NSTimeInterval sec = [modDate timeIntervalSince1970];
-                if (isfinite(sec) && sec > 0.0) {
-                    modifiedNs = (int64_t)(sec * 1e9);
-                    dateStr = [df stringFromDate:modDate] ?: @"";
-                }
-            } else if (sizeStat.st_mtimespec.tv_sec > 0) {
-                modifiedNs = (int64_t)sizeStat.st_mtimespec.tv_sec * 1000000000LL + (int64_t)sizeStat.st_mtimespec.tv_nsec;
-                NSDate *fd = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)sizeStat.st_mtimespec.tv_sec];
-                dateStr = [df stringFromDate:fd] ?: @"";
-            }
-            uint64_t durationSecs = 0u;
-            if (durNum != nil) {
-                double ds = [durNum doubleValue];
-                if (isfinite(ds) && ds > 0.0) {
-                    durationSecs = (uint64_t)llround(ds);
-                    if (durationSecs == 0u) durationSecs = 1u;
-                }
-            }
-
-            NSString *tagsCsv = @"";
-            if ([userTags isKindOfClass:[NSArray class]] && userTags.count > 0) {
-                NSMutableArray<NSString *> *cleanTags = [NSMutableArray arrayWithCapacity:userTags.count];
-                for (id t in userTags) {
-                    if ([t isKindOfClass:[NSString class]] && ((NSString *)t).length > 0) {
-                        [cleanTags addObject:search_clean_tsv((NSString *)t)];
-                    }
-                }
-                if (cleanTags.count > 0) {
-                    tagsCsv = [cleanTags componentsJoinedByString:@","];
-                }
-            }
-
-            // Pure Spotlight metadata scoring — NEVER opens or reads files on disk.
-            int64_t score = 1000;
-            int32_t isContentOnly = contentMode ? 1 : 0;
-
-            if (qLow.length > 0 && !contentMode) {
-                NSString *titleLow = [title lowercaseString];
-                if ([titleLow isEqualToString:qLow]) {
-                    score = 10000;
-                } else if ([titleLow hasPrefix:qLow]) {
-                    score = 7000;
-                } else if ([titleLow containsString:qLow]) {
-                    score = 5000;
-                } else {
-                    NSUInteger tokHits = 0u;
-                    for (NSString *t in tokensLow) {
-                        if ([titleLow containsString:t]) tokHits++;
-                    }
-                    score = 3000 + (int64_t)(tokHits * 250u);
-                }
-            } else {
-                score = modifiedNs / 1000000000LL;
-            }
-
-            CpSearchRow *row = [[CpSearchRow alloc] init];
-            row.kindCode = kindCode;
-            row.score = score;
-            row.modifiedNs = modifiedNs;
-            row.sizeBytes = sizeBytes;
-            row.durationSecs = durationSecs;
-            row.isScreenshot = isScreenshot ? 1 : 0;
-            row.isPdf = isPdf ? 1 : 0;
-            row.isContentOnly = isContentOnly;
-            row.isApp = isApp ? 1 : 0;
-            row.isPackage = isPkg ? 1 : 0;
-            row.matchStart = 0u;
-            row.matchLen = 0u;
-            row.title = search_clean_tsv(title);
-            row.path = search_clean_tsv(path);
-            row.dateStr = search_clean_tsv(dateStr);
-            row.matchLine = @"";
-            row.tagsCsv = tagsCsv;
-            [rows addObject:row];
+            if (cached == [NSNull null]) continue;
+            [rows addObject:(CpSearchRow *)cached];
 
             if (rows.count >= kSpotlightMaxEmit) {
                 if (i + 1 < limit || total > limit || !finished) {
@@ -591,6 +739,7 @@ static void search_stop_active_mdquery_on_queue(void) {
         g_active_mdq = NULL;
         g_active_mdq_gen = 0u;
     }
+    g_active_row_cache = nil;
 }
 
 static void search_mdquery_cb(
@@ -837,6 +986,44 @@ int32_t cp_search_poll_wake(void) {
     return (int32_t)atomic_exchange(&g_search_wake_bits, 0u);
 }
 
+// SEARCH_PROTECTED_* folders the latest search could not read (Spotlight hides their items).
+int32_t cp_search_protected_denied(void) {
+    return (int32_t)atomic_load(&g_protected_denied);
+}
+
+// Synchronously requests access to the protected folders that a search over scope would cover.
+int32_t cp_search_probe_protected(
+    const uint8_t *home_bytes, size_t home_len,
+    const uint8_t *scope_bytes, size_t scope_len,
+    int32_t is_everywhere
+) {
+    @autoreleasepool {
+        return search_request_protected_access(
+            search_nsstr(home_bytes, home_len),
+            search_nsstr(scope_bytes, scope_len),
+            is_everywhere != 0,
+            nil
+        );
+    }
+}
+
+// Writes the Spotlight predicate a search would run. Returns its byte length, or -1 when the
+// query builds no predicate or the buffer is too small.
+int32_t cp_search_query_predicate(
+    const uint8_t *query_bytes, size_t query_len,
+    int32_t match_mode,
+    uint8_t *out_buf, size_t out_cap
+) {
+    @autoreleasepool {
+        NSString *q = search_build_query_string(search_nsstr(query_bytes, query_len), match_mode,
+            SEARCH_KIND_ANY, SEARCH_DATE_ANY, SEARCH_SIZE_ANY);
+        NSData *utf8 = [q dataUsingEncoding:NSUTF8StringEncoding];
+        if (utf8 == nil || out_buf == NULL || utf8.length > out_cap) return -1;
+        memcpy(out_buf, utf8.bytes, utf8.length);
+        return (int32_t)utf8.length;
+    }
+}
+
 int32_t cp_search_scope_indexed(const uint8_t *path_bytes, size_t path_len) {
     @autoreleasepool {
         NSString *path = search_nsstr(path_bytes, path_len);
@@ -955,6 +1142,9 @@ int32_t cp_search_start(
                     return;
                 }
 
+                atomic_store(&g_protected_denied, search_request_protected_access(home, scope, is_everywhere != 0, search_protected_cache()));
+                if (atomic_load(&g_search_gen) != gen) return;
+
                 BOOL emptyQuery = ([query stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length == 0);
                 CFArrayRef sortAttrs = (emptyQuery || match_mode == SEARCH_MODE_CONTENTS)
                     ? (__bridge CFArrayRef)@[ (__bridge id)kMDItemContentModificationDate ]
@@ -963,7 +1153,7 @@ int32_t cp_search_start(
                 MDQueryRef mdq = MDQueryCreate(
                     kCFAllocatorDefault,
                     (__bridge CFStringRef)qstr,
-                    NULL,
+                    search_value_list_attrs(),
                     sortAttrs
                 );
                 if (mdq == NULL) {
@@ -995,10 +1185,10 @@ int32_t cp_search_start(
                 }
                 MDQuerySetMaxCount(mdq, kSpotlightMaxFetch);
                 MDQuerySetBatchingParameters(mdq, (MDQueryBatchingParams){
-                    .first_max_num = 40,
-                    .first_max_ms = 60,
-                    .progress_max_num = 100,
-                    .progress_max_ms = 120,
+                    .first_max_num = 50,
+                    .first_max_ms = 20,
+                    .progress_max_num = 250,
+                    .progress_max_ms = 100,
                     .update_max_num = 0,
                     .update_max_ms = 0,
                 });
@@ -1006,6 +1196,7 @@ int32_t cp_search_start(
 
                 g_active_mdq = mdq;
                 g_active_mdq_gen = gen;
+                g_active_row_cache = [NSMutableDictionary dictionary];
                 g_active_query_text = query;
                 g_active_scope_dir = scope;
                 g_active_home_dir = home;
@@ -1025,7 +1216,8 @@ int32_t cp_search_start(
                     CFNotificationSuspensionBehaviorDeliverImmediately
                 );
 
-                Boolean ok = MDQueryExecute(mdq, (CFOptionFlags)kMDQueryWantsUpdates);
+                // One-shot query: it is stopped at kMDQueryDidFinishNotification, so no live updates.
+                Boolean ok = MDQueryExecute(mdq, 0);
                 if (!ok) {
                     search_stop_active_mdquery_on_queue();
                     pthread_mutex_lock(&g_result_lock);
@@ -1155,6 +1347,9 @@ int32_t cp_search_tag_start(
                     search_signal_wake(SEARCH_WAKE_TAGS);
                     return;
                 }
+
+                (void)search_request_protected_access(home, @"/", YES, search_protected_cache());
+                if (atomic_load(&g_tag_gen_atomic) != gen) return;
 
                 NSString *esc = search_escape_md_token(tag);
                 NSString *qstr = [NSString stringWithFormat:@"(kMDItemUserTags == \"%@\"cd)", esc];

@@ -81,15 +81,63 @@ Familiar Mac features include **Icons** (`⌘1`), **List** (`⌘2`), **Group by 
 
 ## Benchmarks
 
-Directly observed measurements on Apple silicon (`arm64`) running the same 460-item benchmark directory (`1360x860` windows, no `--qa-port`) via `qa/memory_bench.py`, `footprint -p <pid> -f bytes --noCategories`, and macOS CoreGraphics window timing:
+Measured for CrimsonPath **0.1.3** on one Apple M4 Pro Mac (`arm64`, macOS 27.2), next to a 0.1.2 build made from the previous commit on the same machine. Nothing here is estimated: the commands under [Reproduce](#reproduce) regenerate the memory and search figures, and results will differ on other Macs.
 
-| Metric (macOS Apple silicon `arm64`) | CrimsonPath | macOS Finder | Notes |
+### Footprint and launch
+
+Same 460-item folder (`qa/finder_bench.py --make-fixture`), `1360x860` windows, no `--qa-port`, 10 s settle, via `qa/memory_bench.py --vs-finder` and `footprint -p <pid> -f bytes --noCategories`. Finder's figures are the whole Finder process, which also hosts the desktop and the user's own windows.
+
+| Metric | CrimsonPath 0.1.3 | macOS Finder | Notes |
 | --- | ---: | ---: | --- |
-| **Executable size (stripped `--release`)** | **12.5 MiB** (13,088,128 B) | System | `build/CrimsonPath.app/Contents/MacOS/CrimsonPath` |
-| **App bundle size (`.app`)** | **13.8 MiB** (14,160 KiB) | System | Includes `AppIcon.icns`, `Info.plist`, and notices |
-| **Idle RAM (1 window, settled)** | **74.8 MiB** List · **86.1 MiB** Icon (0.0% idle CPU) | **265.4 MiB** List · **260.6 MiB** Icon (+6.2 MiB window delta) | Peak 208.1–219.5 MiB vs Finder 265.6–280.6 MiB |
-| **Multi-window RAM (4 windows, settled)** | **170.8 MiB** List · **219.0 MiB** Icon | **298.2 MiB** List · **275.9 MiB** Icon (+20.0–38.7 MiB delta) | Measured at 15 s settle (List) / 10 s settle (Icon) |
-| **Cold launch to first window** | **617 ms** median (541–650 ms) | Persistent daemon | Measured across 5 launches without `--qa-port` (`instance.sock` ready in 165 ms) |
+| **Executable size (stripped `--release`)** | **12.8 MiB** (13,374,288 B) | System | `build/CrimsonPath.app/Contents/MacOS/CrimsonPath` |
+| **App bundle size (`.app`)** | **14.2 MiB** (14,544 KiB) | System | Includes `AppIcon.icns`, `Info.plist`, and notices |
+| **RAM, 1 window (settled)** | **70.8 MiB** List · **84.5 MiB** Icon (0.0% idle CPU) | **367.5 MiB** List · **384.2 MiB** Icon | Peak 205.0–219.8 MiB vs Finder 396.2–425.3 MiB |
+| **RAM, 4 windows (settled)** | **207.7 MiB** List · **215.8 MiB** Icon | **426.0 MiB** List · **406.8 MiB** Icon | Peak 403.3–411.0 MiB vs Finder 407.0–433.4 MiB |
+| **Cold launch to first window** | **585 ms** median (547–658 ms) | Persistent daemon | 6 launches without `--qa-port`, timed from spawn to the first on-screen window (`CGWindowListCopyWindowInfo`); `instance.sock` ready in 102 ms (median) |
+
+The 0.1.2 build measured within 1.4% of 0.1.3 on every RAM row.
+
+### Search speed
+
+Wall time from starting a search to the last result, median of the three runs after a first (cold) run, through the real app over `--qa-port` (`qa/search_bench.py`). The deep file and the 20-file prefix come from a throwaway fixture the script writes and Spotlight indexes first. CrimsonPath stops at 500 results; `mdfind` and `find` list every match.
+
+| Query (This Mac) | Hits | CrimsonPath 0.1.3 | CrimsonPath 0.1.2 | `mdfind -name` | `find ~ -iname` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full name of a test file 8 folders deep | 1 | **66 ms** | 146 ms | 44 ms | not found in 60 s |
+| 25-character prefix shared by 20 files | 20 | **50 ms** | 227 ms | 38 ms | not found in 60 s |
+| `readme` (broad) | 500 shown | **68 ms** (first rows at 34 ms) | 2.28 s | 135 ms for 8,220 | over 60 s |
+
+Searching inside a single folder (the prefix query in this repository, about 250 entries), CrimsonPath's search engine took 26 ms (0.1.2: 192 ms), `mdfind -onlyin` 37 ms, and `find` 6 ms: in a small folder, walking it directly is quicker than asking Spotlight. The first This Mac search after launch also asks macOS for access to Desktop, Documents and Downloads; it took 95 ms in the measured app because access was already decided.
+
+### Search memory
+
+Physical footprint of the app (same tool, sampled every 20 ms for peaks), started on the fixture folder over `--qa-port`, then searching `readme` (500 results).
+
+| Phase | CrimsonPath 0.1.3 | CrimsonPath 0.1.2 |
+| --- | ---: | ---: |
+| Settled, before searching | 65.1 MiB | 60.0 MiB |
+| Peak during the first search (brief) | 240.6 MiB | 239.3 MiB |
+| Showing 500 results, 3 s later | 105.9 MiB | 106.2 MiB |
+| Peak across 11 more searches | 246.9 MiB | 256.8 MiB |
+| After those 11 searches | 112.2 MiB | 122.0 MiB |
+| After leaving search | 98.2 MiB | 104.3 MiB |
+
+Finder, showing the same search as a saved search, grew from 364.3 MiB to 381.7 MiB (+17.4 MiB, peak +21.1 MiB).
+
+### Reproduce
+
+```bash
+./bin/app                                                    # builds build/CrimsonPath.app
+python3 qa/search_bench.py --runs 4 --baseline-ref HEAD \
+    --app build/CrimsonPath.app --baseline-app /path/to/older/CrimsonPath.app
+python3 qa/search_bench.py --skip-speed --memory --finder-memory \
+    --app build/CrimsonPath.app --baseline-app /path/to/older/CrimsonPath.app
+python3 qa/finder_bench.py --make-fixture /tmp/cp2bench/Documents
+python3 qa/memory_bench.py build/CrimsonPath.app --vs-finder --fixture /tmp/cp2bench/Documents --profile-dir /tmp/cpmb
+python3 qa/memory_bench.py build/CrimsonPath.app --multi --fixture /tmp/cp2bench/Documents --profile-dir /tmp/cpmb
+```
+
+`qa/search_bench.py --target FILE --folder DIR` times your own files instead of the fixture. Apps launched from a terminal inherit its privacy permissions. `qa/memory_bench.py` needs a short `--profile-dir` when the checkout path is long (macOS limits socket paths to 104 bytes).
 
 ---
 

@@ -209,7 +209,7 @@ test "render overlays confirmations and qa dispatch" {
 
         let ping = handle_qa_line(mut s, mut cmds, "{\"cmd\":\"ping\"}")
         assert ping.contains("crimsonpath")
-        assert ping.contains("\"version\":\"0.1.2\"")
+        assert ping.contains("\"version\":\"0.1.3\"")
         let st = handle_qa_line(mut s, mut cmds, "{\"cmd\":\"state\"}")
         assert st.contains("\"ok\":true")
     }

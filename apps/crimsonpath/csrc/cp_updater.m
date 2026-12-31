@@ -302,7 +302,7 @@ static void cp_check(BOOL manual) {
     g_manual = manual;
     g_busy = YES;
     NSBundle *bundle = NSBundle.mainBundle;
-    NSString *version = cp_string(bundle.infoDictionary[@"CFBundleShortVersionString"]) ?: @"0.1.2";
+    NSString *version = cp_string(bundle.infoDictionary[@"CFBundleShortVersionString"]) ?: @"0.1.3";
     struct stat st;
     NSString *path = bundle.bundlePath;
     g_target = cp_directory(path, &st) ? path.stringByResolvingSymlinksInPath : nil;

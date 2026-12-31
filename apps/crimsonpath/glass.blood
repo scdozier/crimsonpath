@@ -414,6 +414,20 @@ pub fn glass_apply_simple_event(
     need_all
 }
 
+// Text for a toolbar search submit. The typed-text and submit events share one native text slot,
+// so when both are queued in the same turn the typed-text event takes it first (taken_len < 0);
+// that event stored the same text as the draft query. A query already showing is not re-run.
+pub fn glass_submit_query(taken: str, taken_len: i32, draft_query: str, active_query: str) -> Option<str> {
+    if taken_len > 0 {
+        return .Some(taken.clone())
+    }
+    let draft = draft_query.trim()
+    if taken_len < 0 && !draft.is_empty() && draft != active_query.trim() {
+        return .Some(draft)
+    }
+    .None
+}
+
 pub fn drain_glass_bridge_events(
     mut state: AppState,
     mut r: ui.app.Runner<WinId, AppMsg>,
@@ -450,9 +464,10 @@ pub fn drain_glass_bridge_events(
         } else if ev.kind == GLASS_EVT_SEARCH_SUBMIT {
             let fbuf = std.Vec.zeroed_u8(1024u64)
             let flen = CpGlass.take_filter_text(mut fbuf.view_of_mut())
-            if flen > 0 {
-                let text = std.text.from_utf8_lossy(fbuf.view_of()[..flen.to_u64()])
-                let mode = if ev.arg1 == 1 { SearchMatchMode.Contents } else { SearchMatchMode.Name }
+            let taken = if flen > 0 { std.text.from_utf8_lossy(fbuf.view_of()[..flen.to_u64()]) } else { "" }
+            let mode = if ev.arg1 == 1 { SearchMatchMode.Contents } else { SearchMatchMode.Name }
+            let active = if state.search_open { state.search_query.clone() } else { "" }
+            if glass_submit_query(taken, flen, state.search.draft_query, active) is .Some(text) {
                 update(mut state, .Search(.SubmitToolbarSearch { query: text, mode }), mut cmds)
             }
         } else if ev.kind == GLASS_EVT_TOGGLE_TAG {

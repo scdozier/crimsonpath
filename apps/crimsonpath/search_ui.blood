@@ -3,6 +3,10 @@ namespace crimsonpath
 pub const SEARCH_WAKE_RESULTS: i32 = 1
 pub const SEARCH_WAKE_TAGS: i32 = 2
 pub const SEARCH_RESULT_CAP: u64 = 500u64
+// Protected home folders macOS keeps out of Spotlight results until CrimsonPath is allowed in.
+pub const SEARCH_PROTECTED_DESKTOP: i32 = 1
+pub const SEARCH_PROTECTED_DOCUMENTS: i32 = 2
+pub const SEARCH_PROTECTED_DOWNLOADS: i32 = 4
 
 pub fn finder_search_uri() -> str { "finder://search" }
 
@@ -10,6 +14,9 @@ extern service CpSearch {
     fn init() -> i32 = "cp_search_init"
     fn poll_wake() -> i32 = "cp_search_poll_wake"
     fn scope_indexed(path: [u8]) -> i32 = "cp_search_scope_indexed"
+    fn protected_denied() -> i32 = "cp_search_protected_denied"
+    fn probe_protected(home: [u8], scope: [u8], is_everywhere: i32) -> i32 = "cp_search_probe_protected"
+    fn query_predicate(query: [u8], match_mode: i32, mut out_buf: [u8]) -> i32 = "cp_search_query_predicate"
     fn cancel(new_gen: u64) -> i32 = "cp_search_cancel"
     fn start(
         gen: u64,
@@ -110,6 +117,8 @@ pub struct SearchRuntime {
     pub used_fallback: bool = false
     pub truncated: bool = false
     pub unindexed_location: bool = false
+    // SEARCH_PROTECTED_* folders whose items Spotlight withheld from the current results
+    pub protected_denied: i32 = 0
     pub result_cap: u64 = SEARCH_RESULT_CAP
     pub query_gen: u64 = 0u64
     pub active_scope_dir: str = ""
@@ -346,6 +355,18 @@ pub fn search_format_duration(secs: u64) -> str {
     }
 }
 
+pub fn search_protected_folder_names(mask: i32) -> str {
+    let names: Vec<str> = []
+    if (mask & SEARCH_PROTECTED_DESKTOP) != 0 { names.push("Desktop") }
+    if (mask & SEARCH_PROTECTED_DOCUMENTS) != 0 { names.push("Documents") }
+    if (mask & SEARCH_PROTECTED_DOWNLOADS) != 0 { names.push("Downloads") }
+    std.text.join(names, ", ")
+}
+
+pub fn search_protected_notice(mask: i32) -> str {
+    "macOS hides results in ${search_protected_folder_names(mask)} until CrimsonPath is allowed access in Privacy & Security."
+}
+
 priv fn search_path_has_hidden_component(path: str) -> bool {
     let parts = path.split("/")
     for p in parts {
@@ -519,6 +540,8 @@ pub fn search_apply_hits_to_pane(mut s: AppState) {
             s.panes[idx].empty_notice = "This location isn't indexed by Spotlight — content search uses Spotlight's index only."
         } else if !search_should_run(s.search_query, s.search) {
             s.panes[idx].empty_notice = "Type a search query or choose a Kind, Date, or Size filter above."
+        } else if s.search.protected_denied != 0 {
+            s.panes[idx].empty_notice = "No matching items. ${search_protected_notice(s.search.protected_denied)}"
         } else {
             s.panes[idx].empty_notice = "No matching items"
         }
@@ -727,6 +750,7 @@ pub fn search_trigger_query(mut s: AppState) needs { std.sys.Fs } {
     s.search_cursor = 0u64
     s.search.truncated = false
     s.search.unindexed_location = false
+    s.search.protected_denied = 0
 
     if !search_should_run(s.search_query, s.search) {
         s.search_hits = []
@@ -891,6 +915,17 @@ priv fn search_walk_filtered_entries(
             if seen.contains(full) { continue }
             seen.insert(full.clone(), true)
 
+            // The listing already says which entries are directories, so walking needs no stat and
+            // entries whose names cannot match are skipped before the (comparatively slow) stat.
+            let listed_dir = ent.kind == .Dir
+            let listed_pkg = listed_dir && (name.ends_with(".app") || cp.core.is_known_package_ext(cp.core.file_extension(name)))
+            if listed_dir && depth + 1u64 < 6u64 && !listed_pkg {
+                queue.push((full.clone(), depth + 1u64))
+            }
+            if !query_low.is_empty() && !cp.core.ascii_lower(name).contains(query_low) {
+                continue
+            }
+
             let st_opt: Option<std.sys.Stat> = try {
                 Option.Some(std.sys.Fs.stat(full)?)
             } catch {
@@ -900,9 +935,6 @@ priv fn search_walk_filtered_entries(
             let is_dir = st.kind == .Dir
             let is_app = is_dir && name.ends_with(".app")
             let is_pkg = is_app || (is_dir && cp.core.is_known_package_ext(cp.core.file_extension(name)))
-            if is_dir && depth + 1u64 < 6u64 && !is_pkg {
-                queue.push((full.clone(), depth + 1u64))
-            }
 
             let (cat, _) = cp.core.classify_file(name, is_dir && !is_pkg)
             let ext = cp.core.file_extension(name)
@@ -1272,7 +1304,7 @@ pub fn flush_search_runtime(
     mut s: AppState,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, CpSearch, CpCloud } {
     let visual = false
-    let _ = CpSearch.poll_wake()
+    let wake = CpSearch.poll_wake()
 
     // 1. Apply pending search cancel
     if s.search.pending_cancel_gen > 0u64 {
@@ -1328,8 +1360,8 @@ pub fn flush_search_runtime(
         }
     }
 
-    // 3. Poll streaming Spotlight search snapshots
-    if s.search_open {
+    // 3. Poll streaming Spotlight search snapshots (only while a query runs or results woke us)
+    if s.search_open && (s.search.gathering || (wake & SEARCH_WAKE_RESULTS) != 0) {
         let out_gen: u64 = 0u64
         let out_gathering: i32 = 0
         let out_truncated: i32 = 0
@@ -1354,6 +1386,7 @@ pub fn flush_search_runtime(
             s.search_hits = combined
             s.search.gathering = out_gathering != 0
             s.search.truncated = out_truncated != 0
+            s.search.protected_denied = CpSearch.protected_denied()
             if s.search_hits.is_empty() {
                 s.search_cursor = 0u64
             } else if s.search_cursor >= s.search_hits.len() {
@@ -1483,7 +1516,7 @@ pub fn search_bar_reserved_height(s: AppState, idx: u64) -> f32 {
     }
     let h: f32 = 38.0
     if s.search.open_menu != 0u8 { h += 34.0 }
-    if s.search.truncated || s.search.unindexed_location { h += 28.0 }
+    if s.search.truncated || s.search.unindexed_location || s.search.protected_denied != 0 { h += 28.0 }
     h
 }
 
@@ -1654,11 +1687,13 @@ pub fn draw_pane_search_bar(
         }
 
         // Honesty banner for unindexed location or capped results
-        if rt.unindexed_location || rt.truncated {
+        if rt.unindexed_location || rt.truncated || rt.protected_denied != 0 {
             let banner_bg = v.style(ui.Style { bg: .Some(th.warning_soft) })
             let msg_st = search_type(s, mut v, 11.0, ui.FACE_MEDIUM, th.warning)
             v.row("search_notice", ui.Box { style: banner_bg, h: ui.Sizing.fixed(26.0), align: .Center, justify: .SpaceBetween, gap: 8.0, pad: ui.Insets.xy(12.0, 2.0) }) { mut v =>
-                let notice = if rt.unindexed_location {
+                let notice = if rt.protected_denied != 0 {
+                    search_protected_notice(rt.protected_denied)
+                } else if rt.unindexed_location {
                     if rt.match_mode == .Contents {
                         "This location isn't indexed by Spotlight — content search uses Spotlight's index only."
                     } else {
@@ -1668,7 +1703,11 @@ pub fn draw_pane_search_bar(
                     "Showing first ${rt.result_cap} results — refine your search."
                 }
                 v.text("notice_txt", notice, msg_st)
-                if rt.unindexed_location && rt.scope_filter == .ThisFolder {
+                if rt.protected_denied != 0 {
+                    let pv_st = search_chip_style(s, mut v, true)
+                    v.button_styled("open_privacy", "Privacy Settings…", pv_st, .OpenSpecialMacLocation("fda_settings"))
+                    v.describe(0u8, "Open Privacy & Security settings")
+                } else if rt.unindexed_location && rt.scope_filter == .ThisFolder {
                     let sw_st = search_chip_style(s, mut v, true)
                     v.button_styled("switch_this_mac", "Search This Mac", sw_st, .Search(.SetScope(.Everywhere)))
                     v.describe(0u8, "Switch search scope to This Mac")

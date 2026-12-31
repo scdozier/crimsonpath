@@ -4,7 +4,7 @@
 
 # CrimsonPath
 
-A fast, native Mac file manager that doesn't eat half your RAM for breakfast. Organize Downloads, edit Markdown and code, peek inside files, and keep tabs on your coding projects—all without leaving your file browser.
+A fast, friendly native Mac file manager built to stay light on memory. Organize Downloads, edit Markdown and code, peek inside files, and keep tabs on your coding projects—all without leaving your file browser.
 
 <p align="center">
   <a href="https://scdozier.github.io/crimsonpath/"><b>Website</b></a> &middot;
